@@ -1,8 +1,8 @@
 # UnBox
 
-Rust rewrite skeleton for `agent-sandbox`. This is the main UnBox repository. Nothing runs yet. This tree exists to settle the structure before porting behavior.
+Rust rewrite of `agent-sandbox`. This is the main UnBox repository. The workspace is still a skeleton, but the plan is locked.
 
-The Python implementation in the `agent-sandbox` repository stays as the reference until each Rust slice passes the same tests.
+The Python implementation in the `agent-sandbox` repository stays as the reference until each parity gate passes.
 
 ## Documentation
 
@@ -15,37 +15,51 @@ Read [docs/PLAN.md](docs/PLAN.md) first. The full set:
 - [Testing](docs/TESTING.md)
 - [Dependencies](docs/DEPENDENCIES.md)
 
-## Layout
+## Target layout
 
-| Crate | Responsibility | Old code |
-|---|---|---|
-| `unbox-core` | Session state, paths, grants, resolution, shared errors | `agent-sandbox` state and helpers |
-| `unbox-sway` | Sway IPC, window tree, events, launch verification | `agent-sandbox` and `compute-use-mcp` Sway code |
-| `unbox-input` | Virtual pointer and keyboard clients | `src/vptr.c`, `src/vkey.c` |
-| `unbox-mcp` | MCP JSON-RPC server, tool registry, tool handlers | `compute-use-mcp` |
-| `unbox-cli` | `unbox` command-line tool | `agent-sandbox` CLI |
-| `unbox-broker` | Live-grant FUSE broker and policy | New code for the home access modes |
-| `unbox-ax` | AT-SPI bridge | `axbridge.py` |
+| Crate | Responsibility |
+|---|---|
+| `unbox-core` | Policy, grants, state, paths, mount plan, shared errors |
+| `unbox-platform` | Bubblewrap, namespaces, live mounts, Sway IPC, Wayland input, capture, AX adapter |
+| `unbox-mcp` | MCP JSON-RPC server, tool schemas, tool handlers |
+| `unbox` | CLI, `mcp` subcommand, approval command |
+
+One binary:
+
+```text
+unbox start
+unbox stop
+unbox status
+unbox exec
+unbox windows
+unbox shot
+unbox grant
+unbox mcp
+```
+
+The current skeleton still has separate `unbox-sway`, `unbox-input`, `unbox-broker`, and `unbox-ax` crates, plus separate `unbox-mcp` and `unbox-broker` binaries. Phase 1 merges them into the target layout. `unbox-broker` and FUSE are removed.
 
 ## Rules
 
 - Keep files small. Split by domain, not by type. Treat 500 lines as a warning, not a target.
-- Put reusable behavior in library crates. Binaries only parse arguments and call libraries.
+- Put reusable behavior in library crates. The binary parses arguments and calls libraries.
 - Use typed errors. Do not add string-prefix error handling.
 - Every first-party crate uses `#![forbid(unsafe_code)]`. Do not add `unsafe`. If a feature seems to need it, redesign or use a safe dependency.
 - Test the binaries through the MCP and CLI interfaces. Do not rewrite the Python test suite first.
 - No `unwrap` in library code outside tests.
 - Add packages with `cargo add -p <crate> <package>`. Do not hand-edit dependency versions.
 - Refresh the lockfile with `cargo update`. The workspace uses the installed Rust toolchain; there is no fixed MSRV.
+- No FUSE broker. Live grants use kernel bind mounts.
 
 ## Migration order
 
-1. `unbox-core` and `unbox-cli` for `start`, `stop`, `status`, `exec`, `windows`, and `shot`.
-2. Home access modes in core and CLI.
-3. `unbox-mcp` with the same tool schemas and the new access modes.
-4. `unbox-broker` for live grants.
-5. `unbox-input`, replacing the C helpers.
-6. `unbox-ax`, or keep the Python bridge as a sidecar.
+1. Freeze the Python version as the oracle, write the threat model, and add `unbox doctor`.
+2. `unbox-core` policy plus CLI, with static `read`, `tmpfs`, and `write` modes.
+3. Rust controller under the Python MCP, with live grants through kernel bind mounts.
+4. Rust MCP parity with the Python suites.
+5. Rust input, replacing the C helpers.
+6. Rust AX bridge or a recorded sidecar decision.
+7. Minimal root, cgroup supervision, staged writes, and release.
 
 ## Toolchain and dependencies
 
@@ -75,4 +89,4 @@ cargo run -p unbox-cli -- --help
 cargo run -p unbox-mcp
 ```
 
-`unbox-mcp` currently answers `initialize` and `tools/list` with one placeholder tool. Every other call returns `not implemented`.
+The current `unbox-mcp` binary answers `initialize` and `tools/list` with one placeholder tool. Every other call returns `not implemented`.

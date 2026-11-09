@@ -1,79 +1,97 @@
 # Architecture
 
-## Shape
+## Target shape
 
-UnBox is a Rust workspace with library crates and three binaries.
+UnBox is one binary with four library crates.
 
 ```text
-unbox (CLI)
-  └── unbox-core
-        ├── unbox-sway
-        ├── unbox-input
-        └── unbox-ax
-
-unbox-mcp
-  └── unbox-core
-        ├── unbox-sway
-        ├── unbox-input
-        └── unbox-ax
-
-unbox-broker
-  └── unbox-core
+unbox (binary)
+  ├── unbox-mcp
+  │     ├── unbox-core
+  │     └── unbox-platform
+  ├── unbox-core
+  └── unbox-platform
+        └── unbox-core
 ```
 
-The broker is separate because it owns the FUSE mount and the grant policy. The MCP server and CLI do not mount anything.
+```text
+unbox start
+unbox stop
+unbox status
+unbox exec
+unbox windows
+unbox shot
+unbox grant
+unbox mcp
+```
+
+The current skeleton has separate `unbox-sway`, `unbox-input`, `unbox-broker`, and `unbox-ax` crates plus separate `unbox-mcp` and `unbox-broker` binaries. Phase 1 merges them into this target. `unbox-broker` and FUSE are removed.
 
 ## Crates
 
 ### `unbox-core`
 
-Domain types and shared behavior:
+Domain types and policy:
 
 - `SessionState`
 - `SessionPaths`
 - `Resolution`
 - `Grant`
 - `GrantMode`
+- `MountPlan`
 - typed errors
 - path validation
+- most-specific-wins resolution
 - state file permissions
 
-It does not know about Sway, Wayland, FUSE, or MCP. It has no process-spawning code.
+It does not know about Sway, Wayland, live mounts, or MCP. It does not spawn processes. It may use `rustix` for checked filesystem calls.
 
-### `unbox-sway`
+### `unbox-platform`
 
-Direct Sway IPC:
+External interfaces:
 
-- connect to the Sway socket
-- `get_tree`
-- window list and focused window
-- focus, close, resize, move, fullscreen, float, tile
-- `exec`
-- output resolution
-- window events
+```text
+src/
+  bwrap.rs
+  namespace.rs
+  mounts.rs
+  seccomp.rs
+  cgroup.rs
+  sway/
+    client.rs
+    events.rs
+    window.rs
+  wayland/
+    pointer.rs
+    keyboard.rs
+    capture.rs
+    clipboard.rs
+  ax/
+    bridge.rs
+    python.rs
+```
 
-It does not use `swaymsg`. It does not parse command output. It speaks the IPC protocol and uses typed response structs.
+Responsibilities:
 
-### `unbox-input`
+- bubblewrap argv and lifecycle
+- namespace descriptors and identity
+- live bind mounts and overlays
+- seccomp filter
+- optional cgroup scope
+- Sway IPC
+- Wayland input and capture
+- AX adapter
 
-Wayland input:
-
-- `Pointer` trait for move, click, drag, scroll, and stroke
-- `Keyboard` trait for tap, down, up, hotkey, text, and release all
-- Wayland virtual pointer client
-- Wayland virtual keyboard client
-- xkbcommon keymap handling
-
-The trait boundary lets tests use a fake input backend.
+Each file stays small. A module that passes 500 lines is split.
 
 ### `unbox-mcp`
 
 MCP server:
 
-- JSON-RPC transport over stdio
+- JSON-RPC over stdio
 - request and response types
 - tool registry
-- tool schemas and annotations
+- schemas generated with `schemars`
 - `initialize`, `tools/list`, `tools/call`
 - domain handlers
 
@@ -89,58 +107,52 @@ src/tools/
   control.rs
 ```
 
-Each module owns its tools and its tests. The server does not grow into one file.
+### `unbox`
 
-### `unbox-cli`
+The binary:
 
-The `unbox` binary:
+- `start`, `stop`, `status`, `exec`, `windows`, `shot`, `grant`, `mcp`
+- argument parsing
+- process exit codes
+- top-level error reporting with `anyhow`
 
-- `start`
-- `stop`
-- `status`
-- `exec`
-- `windows`
-- `shot`
-- `grant`
-
-Argument parsing only. The command implementations call libraries.
-
-### `unbox-broker`
-
-The host-side FUSE broker:
-
-- grant policy
-- access requests
-- approval state
-- FUSE filesystem
-- read, write, and tmpfs modes
-- policy updates without a restart
-
-It does not run inside the sandbox. It does not expose mount privileges to the sandbox.
-
-### `unbox-ax`
-
-AT-SPI bridge:
-
-- tree snapshot
-- refs
-- actions
-- set value
-- waits
-- diffs
-
-The first implementation can spawn the Python bridge. The Rust `atspi` implementation replaces it only after parity.
+Command implementations call `unbox-core` and `unbox-platform`. The binary does not own policy logic.
 
 ## Dependency direction
 
-- `unbox-core` currently depends on `serde` and `thiserror` only. It may add `rustix` for checked filesystem calls, but it never spawns a process.
-- Adapter crates depend on `unbox-core` types, not on each other.
-- `unbox-mcp` depends on `unbox-core` and the adapters it exposes.
-- `unbox-cli` depends on `unbox-core` and the adapters it exposes.
-- `unbox-broker` depends on `unbox-core` only.
-- No crate depends on a binary crate.
+- `unbox-core` has no adapter dependencies.
+- `unbox-platform` depends on `unbox-core` for domain types.
+- `unbox-mcp` depends on `unbox-core` and `unbox-platform`.
+- `unbox` depends on all three.
+- No library depends on the binary.
 
-This keeps the dependency graph a tree, not a mesh.
+The graph stays a tree.
+
+## Session state
+
+The state file is the source of truth for a running session:
+
+- state version
+- session id
+- boot id
+- PID and PID start time
+- process group and start time
+- user namespace descriptor path
+- mount namespace descriptor path
+- Sway socket
+- helper sockets
+- cgroup path, if used
+- work, out, input, and shots paths
+- resolution
+- GPU and network flags
+- `pass_env` names for CLI-started sessions only
+- grants
+
+The state file is written atomically with mode `0600`.
+
+`pass_env` is not an MCP input. The MCP only reports it from a CLI-started session.
+
+The namespace descriptors are opened and pinned at start. Live grants never resolve a PID again.
 
 ## Data flow
 
@@ -148,11 +160,12 @@ This keeps the dependency graph a tree, not a mesh.
 
 ```text
 unbox start --read ~/project --write ~/build
-  → unbox-core validates grants and resolution
-  → unbox-core creates session paths and state
-  → bwrap adapter builds typed argv
+  → unbox-core validates grants, paths, aliases, and resolution
+  → unbox-core builds a mount plan
+  → unbox-platform builds typed bwrap argv
   → bwrap starts Sway and the helpers
-  → unbox-sway connects to the IPC socket
+  → unbox-platform opens and pins the user and mount namespace fds
+  → unbox-platform connects to Sway
   → unbox-core writes state with 0600
 ```
 
@@ -161,66 +174,58 @@ unbox start --read ~/project --write ~/build
 ```text
 JSON-RPC request
   → unbox-mcp parses and validates the tool arguments
-  → tool handler calls unbox-core or an adapter
+  → tool handler calls unbox-core or unbox-platform
   → adapter returns a typed result or error
   → unbox-mcp serializes a stable response
 ```
 
+### Start-time grant
+
+```text
+read  → --ro-bind source target
+write → --bind source target
+tmpfs → --overlay-src source --tmp-overlay target
+```
+
+The scratch `$HOME` is a writable tmpfs. Host data is absent unless a grant mounts it.
+
 ### Live grant
 
 ```text
-agent requests access
-  → unbox-mcp creates an access request
-  → host user approves with `unbox grant <id>`
-  → unbox-broker updates the policy
-  → the running app sees the new path
+agent calls request_access
+  → unbox-mcp creates a request
+  → host user approves out of band
+  → host controller opens the pinned user namespace
+  → controller joins the owning user namespace
+  → controller joins the mount namespace
+  → controller opens the source with openat2
+  → controller open_tree and move_mount at a staging path
+  → read: mount_remount read-only, then move to the target
+  → tmpfs: mount tmpfs, create upper and work, mount overlay, move to the target
+  → the running app sees the target
 ```
 
-The MCP server does not own the approval. The broker does not accept an approval from the model.
+`setns` and `mount` happen in one process with no `exec`. The mount code is not reachable from an MCP tool.
 
-## State
+## Live mount model
 
-The state file is the source of truth for a running session:
-
-- session id
-- PID and start time
-- process group and namespace identity
-- Sway socket
-- helper sockets
-- work, out, input, and shots paths
-- resolution
-- GPU and network flags
-- grants
-
-It is written atomically and has mode `0600`.
-
-The state file is trusted. A corrupt state file is an error, not a reason to guess.
-
-## Errors
-
-Library crates use `thiserror` and typed error enums.
-
-Binary crates may use `anyhow` for top-level reporting, but they do not pass `anyhow::Error` through the library API.
-
-MCP errors have:
-
-- a stable code
-- a short message
-- structured details when useful
-
-The MCP layer does not parse prose to decide what happened. It matches on the error variant.
+- Pin namespace descriptors at start.
+- Join the user namespace that owns the mount namespace, then the mount namespace.
+- Use `rustix::thread::move_into_link_name_space` and `move_into_thread_name_spaces`.
+- Use `rustix::mount::open_tree`, `move_mount`, `mount_bind`, `mount_remount`, and `mount`.
+- `rustix` does not expose `mount_setattr`. Use staging plus remount for read-only mounts.
+- Use `rustix::fs::openat2` with `RESOLVE_BENEATH` and `RESOLVE_NO_MAGICLINKS`.
+- Never use a path string check for access.
+- The mount controller is trusted host code. The sandbox gets no mount capability.
 
 ## External process adapters
-
-Every external binary has one adapter.
 
 ### Bubblewrap
 
 - absolute path resolved at start
 - argv array, never a shell string
-- `--args` file descriptor for large command lines
+- `--args` file descriptor passed with `command-fds`
 - cleared environment
-- only required variables passed
 - close-on-exec for every other descriptor
 - `PR_SET_NO_NEW_PRIVS`
 - `PR_SET_PDEATHSIG`
@@ -231,7 +236,7 @@ Every external binary has one adapter.
 - spawned by the bwrap adapter
 - controlled by direct IPC
 - socket path is known
-- the IPC socket is not visible to sandbox apps
+- the IPC socket is hidden from sandbox apps
 
 ### D-Bus
 
@@ -239,45 +244,43 @@ Every external binary has one adapter.
 - private bus only
 - `zbus` connects to the private socket
 
-### FUSE
-
-- `fuser` library
-- `fusermount3` helper for non-root mounts
-- broker runs as the user
-- no `mount` shell command
-
 ### AT-SPI
 
 - private D-Bus session
+- Python sidecar until the Rust bridge passes parity
 - `atspi` and `zbus` when the Rust bridge is ready
-- Python sidecar until then
+
+### Input
+
+- C helpers are sidecars until the Rust input path passes parity
+- Rust input uses Wayland virtual pointer and keyboard protocols
+- clipboard ownership stays in a long-lived process, not a short-lived CLI call
 
 ## Concurrency
 
 The default is blocking std.
 
-- No async runtime in the core, CLI, or broker.
+- No async runtime in core, CLI, or platform.
 - The MCP stdio loop is blocking.
 - Sway events use a dedicated connection or a timed read.
-- FUSE uses the `fuser` model and isolates shared policy behind a lock.
-- The broker policy is updated atomically.
-
-If a dependency requires an async runtime, it stays inside that adapter and is wrapped in a blocking API. `tokio` does not leak into `unbox-core`.
+- Live mount operations run in the host controller, serialized per session.
+- The state file is updated atomically.
+- If a dependency requires an async runtime, it stays inside that adapter and is wrapped in a blocking API.
 
 ## Testing seams
 
 - `Pointer` and `Keyboard` traits let input tests use fakes.
 - `SwayClient` can point at a fake Unix socket server.
 - `unbox-core` has no process spawning, so grant and path tests are pure.
-- `unbox-mcp` can be tested over stdio without a sandbox.
-- The broker can be tested in a temporary directory.
+- The live mount code can be tested against a real throwaway sandbox.
+- `unbox-mcp` can be tested over stdio without a full desktop.
 - The Python suite tests the binary as a black box.
 
-## What stays out of the architecture
+## Rejected alternatives
 
-- No shell command builder.
-- No global mutable state.
-- No stringly typed error matching.
-- No `unsafe`.
-- No direct filesystem access from tool handlers without the path policy.
-- No approval path from the model to the broker.
+- FUSE broker. It adds a userspace filesystem between apps and the home directory, breaks inotify and inode expectations, and creates a new daemon to secure.
+- `swaymsg` command parsing. Direct IPC is typed and avoids text parsing.
+- `pre_exec` for descriptor passing. It needs `unsafe`. Use `command-fds`.
+- Treating the model as an approver. The model can request, never approve.
+- A general deny list. The top-level policy is allowlist only. Write guards are a separate write-mode default.
+- A single 3,000-line `main.rs`. The crate and module boundaries are the point.

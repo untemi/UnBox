@@ -4,7 +4,9 @@
 
 A feature is not done when it compiles. It is done when a test fails without it.
 
-The Python implementation is the oracle during the port. The Rust binary runs the same black-box tests before any Python code is removed.
+The Python implementation is the oracle during the port. The Rust binary runs the relevant Python suites before any Python code is removed.
+
+The Python smoke suite is not enough on its own. It makes four CLI calls and about fifty MCP calls. The Rust CLI needs its own tests for every command.
 
 ## Test layers
 
@@ -17,13 +19,27 @@ Cover:
 - `Resolution` parsing and range checks
 - `Grant` validation
 - path containment
-- overlap resolution
+- overlap resolution and most-specific-wins
+- mount plan generation
 - error mapping
 - Sway IPC request and response encoding
 - MCP request and response encoding
 - tool schema serialization
-- policy read and write decisions
 - approval state transitions
+- write guard selection
+
+### Policy differential tests
+
+This is the main test for the home model.
+
+- Generate random grant sets.
+- Run the policy crate against each path.
+- Start a real sandbox with the same grants.
+- Check whether the path is readable, writable, or absent.
+- Compare the policy answer to the real result.
+- Include nested grants, file grants, aliases, symlinks, `..`, missing paths, and write guards.
+
+A policy answer that disagrees with the sandbox is a failure, even if both look plausible.
 
 ### Adapter tests
 
@@ -31,9 +47,10 @@ Each external interface gets a fake or a local fixture.
 
 - Sway: a fake Unix socket server that speaks the IPC framing and returns a fixed tree.
 - Bubblewrap: a command builder test that asserts the argv, environment, and file descriptors without starting a sandbox.
+- Live mounts: a throwaway sandbox with a pinned namespace.
 - Wayland input: a fake `Pointer` and `Keyboard` backend for tool tests.
 - D-Bus and AX: a private session bus and a test AT-SPI app.
-- FUSE: a temporary mount point and a temporary policy.
+- Seccomp: a small probe that attempts blocked syscalls.
 
 ### CLI tests
 
@@ -44,11 +61,15 @@ Cover:
 - help and version
 - invalid arguments
 - `start` with each grant mode
+- `start` with aliases and file grants
+- `start` with write guards
 - `stop` with no session
 - `status` before and after start
 - `exec` exit behavior
 - `windows` output shape
 - `shot` output path and format
+- `grant` with a valid and invalid request
+- `doctor` with each missing tool and each version mismatch
 
 ### MCP tests
 
@@ -68,7 +89,9 @@ Cover:
 - `notifications/initialized`
 - `ping`
 
-The existing Python `compute_use` and `fuzz` suites are the primary protocol tests during the port. They run against the Rust binary via the MCP binary path.
+The Python `compute_use` and `fuzz` suites are the primary protocol tests during the port. They run against the Rust binary through the MCP binary path.
+
+The C input helpers and Python AX bridge remain sidecars during Phase 3. The MCP parity gate does not require Rust input or Rust AX.
 
 ### Security tests
 
@@ -77,19 +100,43 @@ These are negative tests. They must fail closed.
 - `read` grant write returns `Read-only file system`.
 - `write` grant changes the host file.
 - `tmpfs` grant leaves the host file unchanged.
-- a non-granted path is absent.
+- a non-granted host path is absent.
+- the scratch home is writable and discarded.
+- `--strict-home` rejects non-granted writes.
 - `..` is rejected.
 - a symlink escape is rejected.
 - a policy file inside a grant is rejected.
 - an input or output directory inside a grant is rejected.
+- a write guard path is read-only.
 - a helper socket with the wrong UID is rejected.
 - a helper socket without the session token is rejected.
 - a model request cannot approve itself.
 - an expired approval does nothing.
-- a revoked grant is no longer served.
-- a broker crash leaves host files unchanged.
+- a revoked grant stops serving.
+- a live `read` mount is read-only.
+- a live `tmpfs` mount is discarded.
+- a live mount survives an open file and a rename test.
 - a failed start leaves no processes.
 - a failed stop keeps state for recovery.
+- the seccomp filter kills a non-native ABI attempt.
+- the seccomp filter blocks x32 and `int 0x80` bypasses.
+
+### Live mount tests
+
+- Pin the user and mount namespace descriptors.
+- Join the owning user namespace, then the mount namespace.
+- Attach a read-only source at a staging path.
+- Remount read-only.
+- Move it to the target.
+- Confirm the app sees it.
+- Confirm writes fail.
+- Repeat with `write`.
+- Repeat with `tmpfs`.
+- Confirm inotify works.
+- Confirm git can read and write inside a `write` grant.
+- Confirm rename and delete behavior.
+- Confirm revoke behavior with an open file.
+- Confirm the sandbox has no mount capability.
 
 ### Property tests
 
@@ -97,9 +144,11 @@ Use `proptest` for:
 
 - path containment
 - grant overlap and most-specific-wins
-- grant mode implication (`write` and `tmpfs` imply read)
+- grant mode implication
+- mount plan ordering
 - MCP request and response round trips
 - resolution parsing
+- approval state transitions
 
 ### Fuzz tests
 
@@ -111,6 +160,7 @@ Use `cargo fuzz` for:
 - Sway IPC parsing
 - AX bridge message parsing
 - path strings
+- seccomp policy input
 
 A fuzz target must not panic, must not allocate without a limit, and must return a structured error.
 
@@ -119,11 +169,12 @@ A fuzz target must not panic, must not allocate without a limit, and must return
 - 10,000 batched clicks
 - 10,000 pointer moves
 - 1,000 screenshot frames with hash reuse
-- 24 hours of start, stop, and restart cycles
+- repeated start, stop, and restart cycles
 - repeated live grant and revoke cycles
-- repeated broker crash and recovery cycles
+- controller crash and recovery
+- cgroup cleanup tests
 
-Use the existing Python reliability and soak tests as the baseline.
+Run the 24-hour soak nightly after 1.0. Do not put it on every pull request.
 
 ### Performance tests
 
@@ -139,6 +190,9 @@ Track:
 - `wait text` latency
 - 100 clicks in one batch
 - two identical screenshots
+- live mount latency
+- file read and write latency through a live grant
+- FUSE is not benchmarked because it is not used
 
 The Rust implementation should meet or beat the current Python numbers on the same host. Record the host, resolution, GPU mode, and Sway version with every result.
 
@@ -149,22 +203,30 @@ The Python suite is the black-box oracle.
 During Phase 1:
 
 - run the smoke suite against the Rust CLI
+- add CLI tests for the gaps
 - keep the Python CLI available for comparison
+
+During Phase 2:
+
+- keep the Python MCP as the front end
+- route lifecycle, windows, and grants to the Rust controller
+- test live grants through the existing MCP tools
 
 During Phase 3:
 
 - set `SANDBOX_MCP` to the Rust binary
 - run `compute_use` and `fuzz`
 - compare tool names, schemas, error codes, and effects
-- do not change the test to match a Rust-only behavior without recording the reason
+- keep the C input helpers and Python AX bridge as sidecars
+- do not change a test to match a Rust-only behavior without recording the reason
 
-During Phase 5:
+During Phase 4:
 
 - run the input tests against Rust `vptr` and `vkey`
 - check Blender modifier combos and long text
 - remove the C helpers only after the Rust path passes
 
-During Phase 6:
+During Phase 5:
 
 - run the AX tests against the Rust bridge or the Python sidecar
 - keep the sidecar until parity is proven
@@ -174,14 +236,15 @@ During Phase 6:
 | Dimension | Values |
 |---|---|
 | Rust | current stable |
-| Architecture | x86_64 first |
+| Architecture | x86_64 first, aarch64 later |
 | Session | GPU off, GPU on |
 | Network | off, on |
 | Apps | GTK, terminal, Flatpak, Blender |
-| Home modes | read, write, tmpfs, absent |
+| Home modes | read, write, tmpfs, scratch, absent |
 | Runtime grants | none, read, tmpfs, write, revoke |
-| Broker | normal, crash, restart |
+| Controller | normal, crash, restart |
 | Filesystem | ext4, btrfs if available |
+| Seccomp | native, 32-bit, x32 if available |
 
 Test on at least two distributions before 1.0. Record the distribution, Sway version, bubblewrap version, Flatpak version, and kernel version.
 
@@ -200,14 +263,22 @@ cargo geiger
 
 `cargo geiger` is a report, not a pass or fail. A first-party `unsafe` block is a hard failure. A dependency with `unsafe` is reviewed and recorded.
 
+The external tool tests need a runner that can:
+
+- create user namespaces
+- run bubblewrap
+- run a headless Sway session
+- run AT-SPI
+- run a live bind mount proof
+
+GitHub hosted runners may not allow all of that. Use a self-hosted Arch runner or a small VM. A CI plan that cannot run bubblewrap and Sway is not a real parity gate.
+
 Optional checks:
 
 ```sh
 cargo llvm-cov --workspace
 cargo fuzz run <target>
 ```
-
-Run the CLI and MCP black-box suites in a job that has bubblewrap, Sway, and a headless session.
 
 ## Coverage
 
@@ -219,8 +290,9 @@ Use coverage to find gaps in:
 - grant modes
 - path rejection
 - socket rejection
-- broker update paths
+- live mount updates
 - MCP validation
+- approval state
 
 Require:
 
@@ -228,6 +300,7 @@ Require:
 - every error variant is reachable in a test
 - every security rule has a negative test
 - every grant mode has a positive and a negative test
+- the policy differential test covers every grant mode and overlap direction
 
 ## Artifacts
 
