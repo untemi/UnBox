@@ -1,0 +1,17 @@
+[package]
+name = "unbox-mcp"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "unbox_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "unbox-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+unbox-core.workspace = true

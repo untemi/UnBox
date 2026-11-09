@@ -1,0 +1,13 @@
+[package]
+name = "unbox-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "unbox"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive"] }
+unbox-core.workspace = true
