@@ -4,6 +4,17 @@ Rust rewrite skeleton for `agent-sandbox`. This is the main UnBox repository. No
 
 The Python implementation in the `agent-sandbox` repository stays as the reference until each Rust slice passes the same tests.
 
+## Documentation
+
+Read [docs/PLAN.md](docs/PLAN.md) first. The full set:
+
+- [Plan](docs/PLAN.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Safety](docs/SAFETY.md)
+- [Home access](docs/HOME_ACCESS.md)
+- [Testing](docs/TESTING.md)
+- [Dependencies](docs/DEPENDENCIES.md)
+
 ## Layout
 
 | Crate | Responsibility | Old code |
@@ -21,7 +32,7 @@ The Python implementation in the `agent-sandbox` repository stays as the referen
 - Keep files small. Split by domain, not by type. Treat 500 lines as a warning, not a target.
 - Put reusable behavior in library crates. Binaries only parse arguments and call libraries.
 - Use typed errors. Do not add string-prefix error handling.
-- Forbid `unsafe` in these crates. If a future crate needs raw FFI, document why and isolate it.
+- Every first-party crate uses `#![forbid(unsafe_code)]`. Do not add `unsafe`. If a feature seems to need it, redesign or use a safe dependency.
 - Test the binaries through the MCP and CLI interfaces. Do not rewrite the Python test suite first.
 - No `unwrap` in library code outside tests.
 - Add packages with `cargo add -p <crate> <package>`. Do not hand-edit dependency versions.
@@ -30,10 +41,10 @@ The Python implementation in the `agent-sandbox` repository stays as the referen
 ## Migration order
 
 1. `unbox-core` and `unbox-cli` for `start`, `stop`, `status`, `exec`, `windows`, and `shot`.
-2. `unbox-mcp` with the same tool schemas.
-3. Home access modes in core, CLI, and MCP.
-4. `unbox-input`, replacing the C helpers.
-5. `unbox-broker` for live grants.
+2. Home access modes in core and CLI.
+3. `unbox-mcp` with the same tool schemas and the new access modes.
+4. `unbox-broker` for live grants.
+5. `unbox-input`, replacing the C helpers.
 6. `unbox-ax`, or keep the Python bridge as a sidecar.
 
 ## Toolchain and dependencies
