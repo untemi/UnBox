@@ -1,6 +1,6 @@
-# Release 1.3.0
+# Release 1.4.0
 
-UnBox 1.3.0 is the 1.0.0 release gate plus the runtime, input, and grant
+UnBox 1.4.0 is the 1.0.0 release gate plus the runtime, input, and grant
 improvements reported by the first GUI control run.
 
 ## Artifacts
@@ -11,11 +11,11 @@ Build the source release and the binary release with:
 cargo build --release --workspace --locked
 cd ..
 tar --exclude=UnBox/target --exclude=UnBox/.git \
-  --transform 's,^UnBox,UnBox-1.3.0,' \
-  -czf UnBox-1.3.0-src.tar.gz UnBox
-tar -czf UnBox-1.3.0-x86_64-linux.tar.gz \
+  --transform 's,^UnBox,UnBox-1.4.0,' \
+  -czf UnBox-1.4.0-src.tar.gz UnBox
+tar -czf UnBox-1.4.0-x86_64-linux.tar.gz \
   -C UnBox/target/release unbox unbox-approval
-sha256sum UnBox-1.3.0-src.tar.gz UnBox-1.3.0-x86_64-linux.tar.gz
+sha256sum UnBox-1.4.0-src.tar.gz UnBox-1.4.0-x86_64-linux.tar.gz
 ```
 
 Checksums are published next to the artifacts in `SHA256SUMS`.
@@ -26,6 +26,17 @@ The binary archive contains:
 - `unbox-approval`
 
 Install both in the same directory.
+
+## Changes since 1.3.0
+
+- `type delay_ms` spaces key events and defaults to 12 ms.
+- Blender text fields use clipboard paste by default in `type` auto mode.
+- `screenshot grid:N` draws a labeled coordinate grid.
+- `screenshot mark:[x,y]` draws a crosshair for click diagnostics.
+- `copy_out` gives an explicit pid priority, searches all app roots when
+  `app_id` does not match, and falls back to the sandbox root.
+- The Blender recipe covers X11 launch, popup windows, paste search, and
+  Workbench Object Color.
 
 ## Changes since 1.2.0
 

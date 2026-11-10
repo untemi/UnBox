@@ -185,6 +185,16 @@ verification command. An unchecked item is not verified on this host.
 - [x] `app launch display: "x11"` and X11 `xdotool` fallback.
 - [x] Legacy schema references removed from the active skill and MCP docs.
 
+## Third agent feedback pass
+
+- [x] `type delay_ms` with a 12 ms default for keys mode.
+- [x] Blender text fields use clipboard paste automatically in auto mode.
+- [x] `copy_out` pid priority and all-root fallback for Flatpak namespaces.
+- [x] Screenshot coordinate grid and click crosshair mark.
+- [x] Blender recipe in the skill and MCP guide.
+- [x] Popup and file-dialog guidance for Blender.
+- [x] Save-dialog guidance: target the popup window or press Return.
+
 ## Recorded deviations
 
 - The plan says one binary and four crates. Shipped: `unbox` and

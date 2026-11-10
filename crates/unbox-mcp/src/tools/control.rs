@@ -100,7 +100,7 @@ pub fn register(registry: &mut ToolRegistry) {
         input_schema: json!({
             "type": "object",
             "properties": {
-                "topic": {"type": "string", "enum": ["targeting", "accessibility", "input", "batching", "screenshots", "recovery", "reference"], "default": "targeting"}
+                "topic": {"type": "string", "enum": ["targeting", "accessibility", "input", "batching", "screenshots", "blender", "recovery", "reference"], "default": "targeting"}
             }
         }),
         annotations: ToolAnnotations {
@@ -161,6 +161,7 @@ pub fn register(registry: &mut ToolRegistry) {
                             "interval_ms": {"type": "integer"},
                             "settle_ms": {"type": "integer"},
                             "method": {"type": "string", "enum": ["auto", "keys", "paste"]},
+                            "delay_ms": {"type": "integer"},
                             "modifiers": {"type": ["string", "array"], "items": {"type": "string"}},
                             "verify": {"type": "string", "enum": ["auto", "none", "pixels", "window"]},
                             "button": {"type": "integer"},
@@ -184,6 +185,8 @@ pub fn register(registry: &mut ToolRegistry) {
                             "scale": {"type": "number"},
                             "region": {"type": "array", "items": {"type": "integer"}},
                             "include_popups": {"type": "boolean"},
+                            "grid": {"type": "integer"},
+                            "mark": {"type": "array", "items": {"type": "integer"}},
                             "path": {"type": "string"},
                             "force": {"type": "boolean"}
                         }

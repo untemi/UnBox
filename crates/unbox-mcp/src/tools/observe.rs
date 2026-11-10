@@ -46,6 +46,8 @@ pub fn register(registry: &mut ToolRegistry) {
                 "quality": {"type": "integer", "minimum": 1, "maximum": 100, "default": 80},
                 "region": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "[x, y, width, height], relative to the window when window is set."},
                 "include_popups": {"type": "boolean", "default": false, "description": "With window, return the full screen so separate popup and dialog windows are included."},
+                "grid": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Draw a labeled coordinate grid every N pixels."},
+                "mark": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "Draw a crosshair and coordinate label at [x, y] in the captured image."},
                 "path": {"type": "string", "description": "File name, /tmp/out/<name>, or an absolute path directly inside the session out dir."},
                 "force": {"type": "boolean", "default": false, "description": "Attach even when the image matches the previous capture."}
             }

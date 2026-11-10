@@ -92,11 +92,12 @@ captures use a fresh full-screen `grim` frame and crop it on the host, so the
 image cannot go stale, and report `method: "grim-crop"`. X11 window captures
 fall back to `import -window` and report `method: "x11-import"`. Set
 `include_popups: true` with a window to return the full screen instead, which
-includes separate popup and dialog windows. `quality` applies to JPEG. `path`
-may be a plain name, `/tmp/out/name`, or an absolute path directly inside the
-session out dir. `force` attaches a frame even when its digest matches the
-previous capture. A symlink destination is replaced atomically, never
-followed.
+includes separate popup and dialog windows. `quality` applies to JPEG. `grid: N` draws a labeled coordinate grid every N
+pixels. `mark: [x, y]` draws a crosshair and label in the captured image.
+`path` may be a plain name, `/tmp/out/name`, or an absolute path directly
+inside the session out dir. `force` attaches a frame even when its digest
+matches the previous capture. A symlink destination is replaced atomically,
+never followed.
 
 ### Apps and windows
 
@@ -143,7 +144,9 @@ Named keys are resolved with `xkbcli` and a fallback table. Text under 4,096
 ASCII characters is sent as key events; longer or non-ASCII text uses the
 sandbox clipboard and the correct paste shortcut for the focused terminal or
 app. `method=keys` forces direct keys and rejects non-ASCII. `method=paste`
-forces the clipboard path.
+forces the clipboard path. `delay_ms` defaults to 12 and spaces key events in
+keys mode. When the target identity contains `blender`, `method=auto` uses
+clipboard paste even for short ASCII text.
 
 X11 windows automatically use `xdotool` inside the sandbox, because several X11
 applications ignore virtual-keyboard events. Some Wayland applications, notably
@@ -186,7 +189,7 @@ selections, and can list MIME types. The host clipboard is untouched.
 |---|---|---|
 | `set_value` | `ref`, `value` | AX action result |
 | `run` | `actions`, 1 to 200 steps | Each step result, plus the last screenshot image |
-| `guide` | `topic` targeting/accessibility/input/batching/screenshots/recovery/reference | Guidance text |
+| `guide` | `topic` targeting/accessibility/input/batching/screenshots/blender/recovery/reference | Guidance text |
 
 `set_value` sets a numeric value or editable text value. `run` supports
 `click`, `move`, `type`, `key`, `hotkey`, `scroll`, `stroke`, `drag`,

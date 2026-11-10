@@ -879,6 +879,7 @@ impl Server {
                     &bytes,
                     None,
                     "grim-full",
+                    (state.resolution.width, state.resolution.height),
                 );
             }
             let origin_x = window.rect.x + window.window_rect.x;
@@ -927,6 +928,7 @@ impl Server {
                     &cropped,
                     None,
                     "grim-crop",
+                    (absolute.width, absolute.height),
                 );
             }
             if region.is_none()
@@ -966,6 +968,7 @@ impl Server {
                                     &bytes,
                                     None,
                                     "x11-import",
+                                    (width, height),
                                 );
                             }
                             break;
@@ -985,12 +988,16 @@ impl Server {
                 &bytes,
                 Some(absolute),
                 "grim-region",
+                (absolute.width, absolute.height),
             );
         }
         let path = screenshot_path(&state, arguments.get("path"), &format)?;
         let bytes = capture::capture(&state, &format, scale as f32, quality, region)
             .map_err(|error| error.to_string())?;
-        self.finish_screenshot(arguments, &path, &format, &bytes, region, "grim")
+        let size = region
+            .map(|region| (region.width, region.height))
+            .unwrap_or((state.resolution.width, state.resolution.height));
+        self.finish_screenshot(arguments, &path, &format, &bytes, region, "grim", size)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1002,7 +1009,13 @@ impl Server {
         bytes: &[u8],
         region: Option<capture::Region>,
         method: &str,
+        size: (u32, u32),
     ) -> Result<ToolOutput, String> {
+        let grid = uint_arg(arguments, "grid", 0, 0, 1000)?;
+        let mark = parse_mark(arguments.get("mark"), size)?;
+        let bytes = annotate_image(bytes, format, size, grid, mark)
+            .map_err(|error| format!("could not annotate the screenshot: {error}"))?;
+        let bytes = bytes.as_slice();
         let scale = if method == "x11-import" || method == "grim-crop" {
             1.0
         } else {
@@ -1177,7 +1190,8 @@ impl Server {
             .into_iter()
             .filter(|pid| !unbox_platform::process::is_infrastructure(*pid))
             .collect::<Vec<_>>();
-        let mut pid_warning = None;
+        let mut warning = None;
+        let mut pid_selected = false;
         if let Some(wanted) = wanted_pid {
             let filtered = candidates
                 .iter()
@@ -1187,26 +1201,40 @@ impl Server {
                 })
                 .collect::<Vec<_>>();
             if filtered.is_empty() {
-                pid_warning = Some(format!(
+                warning = Some(format!(
                     "pid {wanted} was not found in this sandbox PID namespace; searched all app roots"
                 ));
             } else {
                 candidates = filtered;
+                pid_selected = true;
             }
         }
-        if !app_id.is_empty() {
-            candidates.retain(|pid| {
-                let command = unbox_platform::process::read_cmdline(*pid).to_lowercase();
-                if command.contains(&app_id) {
-                    return true;
-                }
-                unbox_platform::process::open_in_root(*pid, "/.flatpak-info")
-                    .and_then(|mut file| {
-                        let mut text = String::new();
-                        file.read_to_string(&mut text).ok().map(|_| text)
-                    })
-                    .is_some_and(|text| text.to_lowercase().contains(&app_id))
-            });
+        if !pid_selected && !app_id.is_empty() {
+            let filtered = candidates
+                .iter()
+                .copied()
+                .filter(|pid| {
+                    let command = unbox_platform::process::read_cmdline(*pid).to_lowercase();
+                    if command.contains(&app_id) {
+                        return true;
+                    }
+                    unbox_platform::process::open_in_root(*pid, "/.flatpak-info")
+                        .and_then(|mut file| {
+                            let mut text = String::new();
+                            file.read_to_string(&mut text).ok().map(|_| text)
+                        })
+                        .is_some_and(|text| text.to_lowercase().contains(&app_id))
+                })
+                .collect::<Vec<_>>();
+            if filtered.is_empty() {
+                let message = format!("app_id {app_id} matched no process; searched all app roots");
+                warning = Some(match warning {
+                    Some(existing) => format!("{existing}; {message}"),
+                    None => message,
+                });
+            } else {
+                candidates = filtered;
+            }
         }
 
         let mut selected = None;
@@ -1230,9 +1258,16 @@ impl Server {
                 }
             }
         }
+        if reader.is_none()
+            && let Some(sandbox_pid) = state.sandbox_pid
+            && let Some(file) = unbox_platform::process::open_in_root(sandbox_pid, source)
+        {
+            selected = Some(sandbox_pid);
+            reader = Some(file);
+        }
         let Some(pid) = selected else {
             return Err(
-                "copy_out_failed: file not found in the sandbox app namespace; keep the app running"
+                "copy_out_failed: file not found in the sandbox app namespace; keep the app running. If the file is inside Blender, save it under /tmp/out or copy it there with sandbox_exec."
                     .into(),
             );
         };
@@ -1262,7 +1297,7 @@ impl Server {
             "sandbox_path": format!("/tmp/out/{dest}"),
             "bytes": bytes.len(),
             "pid": pid,
-            "warning": pid_warning,
+            "warning": warning,
         }))
     }
 
@@ -1372,6 +1407,33 @@ impl Server {
         Ok(selected.filter(|window| window.x11_id.is_some()))
     }
 
+    fn window_identity(&self, arguments: &Value) -> Result<String, String> {
+        let state = self.live_state()?;
+        let socket = state
+            .sway_sock
+            .clone()
+            .ok_or_else(|| "state has no Sway socket".to_string())?;
+        let client =
+            unbox_platform::sway::SwayClient::connect(socket).map_err(|error| error.to_string())?;
+        let window = match arguments.get("window") {
+            Some(selector) => Some(select_window(&client, selector)?),
+            None => client
+                .windows()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|window| window.focused),
+        };
+        Ok(window
+            .map(|window| {
+                format!(
+                    "{} {} {} {}",
+                    window.app_id, window.class, window.instance, window.title
+                )
+                .to_lowercase()
+            })
+            .unwrap_or_default())
+    }
+
     fn x11_exec(&self, command: &str) -> Result<(), String> {
         let state = self.live_state()?;
         let socket = state
@@ -1414,10 +1476,15 @@ impl Server {
         self.x11_exec(&format!("xdotool key --clearmodifiers {combo}"))
     }
 
-    fn x11_type(&self, window: &unbox_platform::sway::Window, text: &str) -> Result<(), String> {
+    fn x11_type(
+        &self,
+        window: &unbox_platform::sway::Window,
+        text: &str,
+        delay_ms: u64,
+    ) -> Result<(), String> {
         self.x11_focus(window)?;
         let text = unbox_platform::sway::shell_quote(text);
-        self.x11_exec(&format!("xdotool type --delay 0 -- {text}"))
+        self.x11_exec(&format!("xdotool type --delay {delay_ms} -- {text}"))
     }
 
     fn press_modifiers(&self, modifiers: &[String]) -> Result<(), String> {
@@ -1910,8 +1977,11 @@ impl Server {
         if method == "keys" && non_ascii {
             return Err("method=keys is US-keymap only; use auto or paste for non-ASCII".into());
         }
+        let delay_ms = uint_arg(arguments, "delay_ms", 12, 0, 1000)?;
         let long = text.chars().count() > 4096;
-        let paste = method == "paste" || (method == "auto" && (long || non_ascii));
+        let identity = self.window_identity(arguments).unwrap_or_default();
+        let paste = method == "paste"
+            || (method == "auto" && (long || non_ascii || identity.contains("blender")));
         if paste {
             let display = state
                 .wayland
@@ -1949,10 +2019,12 @@ impl Server {
             return Ok(result);
         }
         if let Some(window) = self.x11_target(arguments)? {
-            self.x11_type(&window, text)?;
+            self.x11_type(&window, text, delay_ms)?;
         } else {
             self.with_keyboard(|keyboard| {
-                keyboard.type_text(text).map_err(|error| error.to_string())
+                keyboard
+                    .type_text(text, delay_ms)
+                    .map_err(|error| error.to_string())
             })?;
         }
         Ok(json!({
@@ -2211,6 +2283,9 @@ impl Server {
             }
             "screenshots" => {
                 "screenshot returns an image block and a host path. JPEG is the default for lower cost; use PNG for text-heavy frames. region is [x, y, width, height]. scale divides coordinates in the returned image, and quality applies to JPEG. Set path to save under the session out dir and force to attach an unchanged frame."
+            }
+            "blender" => {
+                "Launch Flatpak Blender with app action=launch, command set to flatpak run org.blender.Blender, display=x11, and wait_ms around 15000. Dismiss Quick Setup with a window-relative click. For search fields, type uses clipboard paste automatically when the target identity contains blender; method=keys with delay_ms=12 is the fallback. Use Workbench and Object Color for simple colored models. File dialogs and popups are separate X11 windows: list windows, target the popup window id, or press Return to confirm. screenshot include_popups true shows them."
             }
             "recovery" => {
                 "If an app fails, call sandbox_log. If input is stuck, call releasekeys. If the session is stale, sandbox_stop then sandbox_start. Host access is never granted by these calls; use request_access and the user's approval."
@@ -3340,6 +3415,109 @@ fn grant_warning(path: &Path, mode: GrantMode, write_guards: bool) -> Option<Str
         .map(|_| {
             "this path may contain credentials or secrets; grant only what the task needs".into()
         })
+}
+
+fn parse_mark(value: Option<&Value>, size: (u32, u32)) -> Result<Option<(i32, i32)>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let array = value
+        .as_array()
+        .ok_or_else(|| "mark must be [x, y]".to_string())?;
+    if array.len() != 2 {
+        return Err("mark must be [x, y]".into());
+    }
+    let x = array[0]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| "mark x must be an integer".to_string())?;
+    let y = array[1]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| "mark y must be an integer".to_string())?;
+    if x < 0 || y < 0 || x >= size.0 as i32 || y >= size.1 as i32 {
+        return Err("mark must be inside the captured image".into());
+    }
+    Ok(Some((x, y)))
+}
+
+fn annotate_image(
+    bytes: &[u8],
+    _format: &str,
+    size: (u32, u32),
+    grid: u64,
+    mark: Option<(i32, i32)>,
+) -> Result<Vec<u8>, String> {
+    if grid == 0 && mark.is_none() {
+        return Ok(bytes.to_vec());
+    }
+    let (width, height) = (size.0 as i32, size.1 as i32);
+    let step = grid.max(20) as i32;
+    let mut draws = Vec::new();
+    let mut labels = Vec::new();
+    if grid > 0 {
+        for x in (step..width).step_by(step as usize) {
+            draws.push(format!("line {x},0 {x},{height}"));
+            labels.push((x + 2, 14, x.to_string()));
+        }
+        for y in (step..height).step_by(step as usize) {
+            draws.push(format!("line 0,{y} {width},{y}"));
+            labels.push((2, y + 14, y.to_string()));
+        }
+    }
+    if let Some((x, y)) = mark {
+        draws.push(format!("line {},{} {},{y}", x - 12, y, x + 12));
+        draws.push(format!("line {x},{} {x},{}", y - 12, y + 12));
+        draws.push(format!("circle {x},{y} {},{}", x + 10, y));
+        labels.push((x + 14, (y - 10).max(14), format!("{x},{y}")));
+    }
+    let mut command = Command::new("convert");
+    command
+        .arg("-")
+        .arg("-stroke")
+        .arg("#ff3b30")
+        .arg("-strokewidth")
+        .arg("1")
+        .arg("-fill")
+        .arg("none");
+    for draw in draws {
+        command.arg("-draw").arg(draw);
+    }
+    if !labels.is_empty() {
+        command
+            .arg("-stroke")
+            .arg("none")
+            .arg("-fill")
+            .arg("#ffd60a")
+            .arg("-pointsize")
+            .arg("14");
+        for (x, y, text) in labels {
+            command.arg("-annotate").arg(format!("+{x}+{y}")).arg(text);
+        }
+    }
+    command
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("ImageMagick convert failed: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|error| format!("ImageMagick convert failed: {error}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("ImageMagick convert failed: {error}"))?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(format!(
+            "ImageMagick convert failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
 }
 
 fn crop_bytes(bytes: &[u8], format: &str, region: capture::Region) -> Result<Vec<u8>, String> {
