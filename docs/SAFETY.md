@@ -237,23 +237,46 @@ Rules:
 The approval dialog is a user-experience boundary, not a same-UID security
 boundary. If the agent can run commands as the user, it can also:
 
-- run any `unbox` command, although every apply now opens the dialog;
-- synthesize input with `wtype`, `ydotool`, or `/dev/uinput` and click the
-  dialog;
-- replace a user-owned binary or edit the source before it runs;
+- synthesize input with `wtype` and approve the dialog. This was verified on
+  the target host: `wtype` sent Tab and Return to a zenity question dialog and
+  it returned Approve. `wtype` uses the Wayland virtual-keyboard protocol, so
+  removing the `input` group does not stop it.
+- run the grant helper with `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` pointing at
+  a nested compositor it controls, then approve the dialog there. The user never
+  sees it. The helper inherits those variables and cannot tell the difference.
+- write a custom mount helper. The agent is the same user that created the
+  sandbox user namespace, so it can join that namespace, unshare a mount
+  namespace, bind the host source, call `open_tree`, join the sandbox mount
+  namespace, and call `move_mount`. The `unbox` helper is a convenience, not a
+  kernel boundary.
+- use the AT-SPI accessibility bus to invoke the Approve button. The dialog now
+  runs with `NO_AT_BRIDGE=1` and `GTK_A11Y=none`, which closes this path for the
+  shipped dialog, but a modified dialog or binary would not be closed.
+- replace the user-owned binary or edit the source before it runs.
 - read the request and state files, and signal the dialog process.
 
-The command path is blocked: no apply command grants without a click. The input
-and binary paths are not blocked by user-space code. To make the dialog
-meaningful, one of these must hold:
+What the build does block:
+
+- every apply path in `unbox`, including `grant add` and the hidden helper,
+  opens the dialog; there is no silent command apply;
+- `/usr/bin/zenity` is used directly, so `PATH` cannot redirect the dialog;
+- the dialog runs on the Wayland backend with the accessibility bridge disabled;
+- the dialog is modal, Deny is the default button, and the timeout is bounded.
+
+Removing the `input` group stops `ydotool`, direct `/dev/uinput` writes, and
+keylogging through `/dev/input` after the next login. It does not stop `wtype`,
+a fake display, or a custom namespace helper.
+
+To make the dialog meaningful, one of these must hold:
 
 - the agent has no host shell, only the MCP tools;
-- the agent runs as a different UID without the Wayland socket, D-Bus session,
-  `input` group, or `/dev/uinput`;
+- the agent runs as a different UID or in a VM/container without the Wayland
+  socket, D-Bus session, `input` group, or `/dev/uinput`;
 - approval happens outside the host, such as a phone or hardware token.
 
 If the harness gives the model a host shell as the user, assume the model can
-approve any user-space dialog and can read anything that user can read.
+approve any user-space dialog, can read anything that user can read, and can
+mount any host path that user can read into the sandbox.
 
 ## Seccomp
 

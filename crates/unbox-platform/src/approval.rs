@@ -27,7 +27,11 @@ pub enum Decision {
 pub fn ask(request: &AccessRequest) -> Decision {
     let text = dialog_text(request);
     let timeout = approval_timeout();
-    let status = Command::new("zenity")
+    let status = Command::new("/usr/bin/zenity")
+        .env("PATH", "/usr/bin:/bin")
+        .env("NO_AT_BRIDGE", "1")
+        .env("GTK_A11Y", "none")
+        .env("GDK_BACKEND", "wayland")
         .arg("--question")
         .arg("--title=UnBox access request")
         .arg("--no-markup")
@@ -64,7 +68,11 @@ fn approval_timeout() -> u64 {
 }
 
 pub fn no_session() {
-    let _ = Command::new("zenity")
+    let _ = Command::new("/usr/bin/zenity")
+        .env("PATH", "/usr/bin:/bin")
+        .env("NO_AT_BRIDGE", "1")
+        .env("GTK_A11Y", "none")
+        .env("GDK_BACKEND", "wayland")
         .arg("--info")
         .arg("--title=UnBox")
         .arg("--no-markup")

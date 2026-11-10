@@ -11,8 +11,10 @@ use crate::tools::{ToolRegistry, control, lifecycle};
 const SERVER_INSTRUCTIONS: &str = "\
 UnBox sandbox control. The agent can inspect the sandbox and ask the user for \
 home access. request_access opens a modal Approve/Deny dialog on the user's \
-desktop. The agent cannot approve it. Do not claim access was granted until \
-the tool returns decision approved and applied true.";
+desktop. The agent must not run commands, synthesize input, or use namespace \
+tools to approve it. Do not claim access was granted until the tool returns \
+decision approved and applied true. If the user has a host shell, the dialog \
+is not a same-UID security boundary.";
 
 pub struct Server {
     tools: ToolRegistry,

@@ -222,6 +222,12 @@ No FUSE. No broker daemon. No stage inside the sandbox.
 safe `setns` and `unshare`. The three missing syscall wrappers live in the
 reviewed `unbox-sys` crate.
 
+The dialog uses `/usr/bin/zenity` directly, with `NO_AT_BRIDGE=1`,
+`GTK_A11Y=none`, and `GDK_BACKEND=wayland`. Those settings close the `PATH` and
+AT-SPI paths, not the same-UID input path. See the same-UID section in
+`SAFETY.md`: an agent with a host shell can still use `wtype`, a fake display,
+or a custom mount helper.
+
 `/proc/<bwrap-pid>/ns/mnt` is the monitor's host namespace, not the sandbox.
 `/proc/<child-pid>/ns/mnt` is the sandbox; `NS_GET_USERNS` on it returns the
 setup user namespace. `/proc/<child-pid>/ns/user` is the inner namespace and is
