@@ -87,13 +87,16 @@ window has no accessibility tree, `none` returns the error instead, and
 `always` attaches a screenshot even when AX succeeds.
 
 `screenshot` defaults to JPEG. `region` is `[x, y, width, height]` in session
-pixels, or relative to a `window` id when one is given. For X11 windows it tries
-`import -window` first and reports `method: "x11-import"`, which also captures
-popups reliably; otherwise it uses `grim` on the window region. `quality`
-applies to JPEG. `path` may be a plain name, `/tmp/out/name`, or an absolute
-path directly inside the session out dir. `force` attaches a frame even when
-its digest matches the previous capture. A symlink destination is replaced
-atomically, never followed.
+pixels, or relative to a `window` id or selector when one is given. Window
+captures use a fresh full-screen `grim` frame and crop it on the host, so the
+image cannot go stale, and report `method: "grim-crop"`. X11 window captures
+fall back to `import -window` and report `method: "x11-import"`. Set
+`include_popups: true` with a window to return the full screen instead, which
+includes separate popup and dialog windows. `quality` applies to JPEG. `path`
+may be a plain name, `/tmp/out/name`, or an absolute path directly inside the
+session out dir. `force` attaches a frame even when its digest matches the
+previous capture. A symlink destination is replaced atomically, never
+followed.
 
 ### Apps and windows
 
@@ -148,8 +151,11 @@ Blender, also reject the virtual keyboard. Launch them with `display: "x11"`
 and the X11 path becomes available.
 
 `move`, `click`, `scroll`, `drag`, `stroke`, `type`, `key`, and `hotkey` accept
-a `window` id. Coordinates are then relative to that window client area, not
-the screen or the Sway title bar. The tool focuses the window first.
+a `window` id or a title/app selector. Coordinates are then relative to that
+window client area, not the screen or the Sway title bar. The tool focuses the
+window first, including the Sway focus and the X11 focus. `click` returns
+`input`, `screen`, and `coordinateFrame` so the resolved frame is explicit.
+The same selector works inside a `run` action.
 
 The pointer position persists between calls. `click` with a ref uses the AX
 action for a plain left click and falls back to the pointer for other
@@ -168,7 +174,9 @@ combinations. `verify=auto` compares the focused window before and after;
 `copy_in` writes one UTF-8 text file up to 1 MiB into the shared input dir.
 The sandbox reads it at `/tmp/in/name`. `copy_out` copies up to 1 GiB from a
 running sandbox application's mount namespace into the session out dir. It
-rejects symlink and special-file sources and destinations.
+rejects symlink and special-file sources and destinations. If `pid` comes from
+a nested Flatpak PID namespace and does not resolve, it searches all app roots
+and returns a warning instead of failing.
 `clipboard` uses the sandbox compositor, supports the regular and primary
 selections, and can list MIME types. The host clipboard is untouched.
 
@@ -177,14 +185,16 @@ selections, and can list MIME types. The host clipboard is untouched.
 | Tool | Arguments | Result |
 |---|---|---|
 | `set_value` | `ref`, `value` | AX action result |
-| `run` | `actions`, 1 to 200 steps | Each step result |
+| `run` | `actions`, 1 to 200 steps | Each step result, plus the last screenshot image |
 | `guide` | `topic` targeting/accessibility/input/batching/screenshots/recovery/reference | Guidance text |
 
 `set_value` sets a numeric value or editable text value. `run` supports
 `click`, `move`, `type`, `key`, `hotkey`, `scroll`, `stroke`, `drag`,
-`set_value`, and `wait`. Batch clicks default to `verify=none`, and a batch
-`wait` defaults to `kind=time`. The batch stops at the first failure and
-returns the completed steps.
+`set_value`, `wait`, and `screenshot`. Batch clicks default to `verify=none`,
+and a batch `wait` defaults to `kind=time`. The batch stops at the first
+failure and returns the completed steps. A screenshot step writes the image
+path and metadata into the step result, and the last screenshot image is
+attached to the batch response.
 
 ### Host access
 

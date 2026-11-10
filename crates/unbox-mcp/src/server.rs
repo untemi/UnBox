@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -258,7 +259,7 @@ impl Server {
             "window" => self.window(arguments).map(text),
             "app" => self.app(arguments).map(text),
             "set_value" => self.set_value(arguments).map(text),
-            "run" => self.run_actions(arguments).map(text),
+            "run" => self.run_actions(arguments),
             "screenshot" => self.screenshot(arguments),
             "observe" => self.observe(arguments),
             "copy_in" => self.copy_in(arguments).map(text),
@@ -855,23 +856,79 @@ impl Server {
         }
         let scale = float_arg(arguments, "scale", 1.0, 0.1, 4.0)?;
         let quality = uint_arg(arguments, "quality", 80, 1, 100)? as u8;
-        let mut region = parse_region(arguments.get("region"))?;
+        let region = parse_region(arguments.get("region"))?;
         let state = self.live_state()?;
-        let window_id = arguments.get("window").and_then(Value::as_u64);
-        let mut method = "grim";
-        if let Some(window_id) = window_id {
+        let window_selector = arguments.get("window");
+        if let Some(selector) = window_selector {
             let socket = state
                 .sway_sock
                 .clone()
                 .ok_or_else(|| "state has no Sway socket".to_string())?;
             let client = unbox_platform::sway::SwayClient::connect(socket)
                 .map_err(|error| error.to_string())?;
-            let window = client
-                .windows()
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .find(|window| window.id.0 == window_id)
-                .ok_or_else(|| format!("window_not_found: {window_id}"))?;
+            let window = select_window(&client, selector)?;
+            let include_popups = bool_arg(arguments, "include_popups", false)?;
+            if include_popups {
+                let path = screenshot_path(&state, arguments.get("path"), &format)?;
+                let bytes = capture::capture(&state, &format, scale as f32, quality, None)
+                    .map_err(|error| error.to_string())?;
+                return self.finish_screenshot(
+                    arguments,
+                    &path,
+                    &format,
+                    &bytes,
+                    None,
+                    "grim-full",
+                );
+            }
+            let origin_x = window.rect.x + window.window_rect.x;
+            let origin_y = window.rect.y + window.window_rect.y;
+            let width = if window.window_rect.width > 0 {
+                window.window_rect.width
+            } else {
+                window.rect.width
+            };
+            let height = if window.window_rect.height > 0 {
+                window.window_rect.height
+            } else {
+                window.rect.height
+            };
+            let absolute = match region {
+                Some(region) => {
+                    if region.x < 0
+                        || region.y < 0
+                        || region.x as u32 + region.width > width
+                        || region.y as u32 + region.height > height
+                    {
+                        return Err("region must be inside the window".into());
+                    }
+                    capture::Region {
+                        x: origin_x + region.x,
+                        y: origin_y + region.y,
+                        width: region.width,
+                        height: region.height,
+                    }
+                }
+                None => capture::Region {
+                    x: origin_x,
+                    y: origin_y,
+                    width,
+                    height,
+                },
+            };
+            let path = screenshot_path(&state, arguments.get("path"), &format)?;
+            if let Ok(full) = capture::capture(&state, &format, 1.0, quality, None)
+                && let Ok(cropped) = crop_bytes(&full, &format, absolute)
+            {
+                return self.finish_screenshot(
+                    arguments,
+                    &path,
+                    &format,
+                    &cropped,
+                    None,
+                    "grim-crop",
+                );
+            }
             if region.is_none()
                 && let Some(x11_id) = window.x11_id
             {
@@ -901,10 +958,14 @@ impl Server {
                             {
                                 let _ = fs::remove_file(&host_path);
                                 format = "png".into();
-                                method = "x11-import";
                                 let path = screenshot_path(&state, arguments.get("path"), &format)?;
                                 return self.finish_screenshot(
-                                    arguments, &path, &format, &bytes, None, method,
+                                    arguments,
+                                    &path,
+                                    &format,
+                                    &bytes,
+                                    None,
+                                    "x11-import",
                                 );
                             }
                             break;
@@ -915,46 +976,21 @@ impl Server {
                 }
                 let _ = fs::remove_file(&host_path);
             }
-            let origin_x = window.rect.x + window.window_rect.x;
-            let origin_y = window.rect.y + window.window_rect.y;
-            let width = if window.window_rect.width > 0 {
-                window.window_rect.width
-            } else {
-                window.rect.width
-            };
-            let height = if window.window_rect.height > 0 {
-                window.window_rect.height
-            } else {
-                window.rect.height
-            };
-            region = Some(match region {
-                Some(region) => {
-                    if region.x < 0
-                        || region.y < 0
-                        || region.x as u32 + region.width > width
-                        || region.y as u32 + region.height > height
-                    {
-                        return Err("region must be inside the window".into());
-                    }
-                    capture::Region {
-                        x: origin_x + region.x,
-                        y: origin_y + region.y,
-                        width: region.width,
-                        height: region.height,
-                    }
-                }
-                None => capture::Region {
-                    x: origin_x,
-                    y: origin_y,
-                    width,
-                    height,
-                },
-            });
+            let bytes = capture::capture(&state, &format, 1.0, quality, Some(absolute))
+                .map_err(|error| error.to_string())?;
+            return self.finish_screenshot(
+                arguments,
+                &path,
+                &format,
+                &bytes,
+                Some(absolute),
+                "grim-region",
+            );
         }
         let path = screenshot_path(&state, arguments.get("path"), &format)?;
         let bytes = capture::capture(&state, &format, scale as f32, quality, region)
             .map_err(|error| error.to_string())?;
-        self.finish_screenshot(arguments, &path, &format, &bytes, region, method)
+        self.finish_screenshot(arguments, &path, &format, &bytes, region, "grim")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -967,7 +1003,7 @@ impl Server {
         region: Option<capture::Region>,
         method: &str,
     ) -> Result<ToolOutput, String> {
-        let scale = if method == "x11-import" {
+        let scale = if method == "x11-import" || method == "grim-crop" {
             1.0
         } else {
             float_arg(arguments, "scale", 1.0, 0.1, 4.0)?
@@ -979,6 +1015,7 @@ impl Server {
         }
         let digest = format!("{:x}", Sha256::digest(bytes));
         let key = serde_json::to_string(&json!([
+            arguments.get("window"),
             region.map(|region| [
                 region.x as i64,
                 region.y as i64,
@@ -987,7 +1024,8 @@ impl Server {
             ]),
             scale,
             format,
-            quality
+            quality,
+            method
         ]))
         .unwrap_or_default();
         let unchanged = {
@@ -1139,12 +1177,21 @@ impl Server {
             .into_iter()
             .filter(|pid| !unbox_platform::process::is_infrastructure(*pid))
             .collect::<Vec<_>>();
+        let mut pid_warning = None;
         if let Some(wanted) = wanted_pid {
-            candidates.retain(|pid| {
-                *pid == wanted || unbox_platform::process::ns_pids(*pid).contains(&wanted)
-            });
-            if candidates.is_empty() {
-                return Err("invalid_args: pid is not in this sandbox".into());
+            let filtered = candidates
+                .iter()
+                .copied()
+                .filter(|pid| {
+                    *pid == wanted || unbox_platform::process::ns_pids(*pid).contains(&wanted)
+                })
+                .collect::<Vec<_>>();
+            if filtered.is_empty() {
+                pid_warning = Some(format!(
+                    "pid {wanted} was not found in this sandbox PID namespace; searched all app roots"
+                ));
+            } else {
+                candidates = filtered;
             }
         }
         if !app_id.is_empty() {
@@ -1215,6 +1262,7 @@ impl Server {
             "sandbox_path": format!("/tmp/out/{dest}"),
             "bytes": bytes.len(),
             "pid": pid,
+            "warning": pid_warning,
         }))
     }
 
@@ -1308,14 +1356,19 @@ impl Server {
             .sway_sock
             .clone()
             .ok_or_else(|| "state has no Sway socket".to_string())?;
-        let windows = unbox_platform::sway::SwayClient::connect(socket)
-            .map_err(|error| error.to_string())?
-            .windows()
-            .map_err(|error| error.to_string())?;
-        let selected = match arguments.get("window").and_then(Value::as_u64) {
-            Some(id) => windows.into_iter().find(|window| window.id.0 == id),
-            None => windows.into_iter().find(|window| window.focused),
+        let client =
+            unbox_platform::sway::SwayClient::connect(socket).map_err(|error| error.to_string())?;
+        let selected = match arguments.get("window") {
+            Some(selector) => Some(select_window(&client, selector)?),
+            None => client
+                .windows()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|window| window.focused),
         };
+        if let Some(window) = &selected {
+            focus_window(&client, window)?;
+        }
         Ok(selected.filter(|window| window.x11_id.is_some()))
     }
 
@@ -1417,7 +1470,7 @@ impl Server {
     }
 
     fn window_origin(&self, arguments: &Value) -> Result<Option<(i32, i32, u32, u32)>, String> {
-        let Some(id) = arguments.get("window").and_then(Value::as_u64) else {
+        let Some(selector) = arguments.get("window") else {
             return Ok(None);
         };
         let state = self.live_state()?;
@@ -1427,18 +1480,8 @@ impl Server {
             .ok_or_else(|| "state has no Sway socket".to_string())?;
         let client =
             unbox_platform::sway::SwayClient::connect(socket).map_err(|error| error.to_string())?;
-        let window = client
-            .windows()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|window| window.id.0 == id)
-            .ok_or_else(|| format!("window_not_found: {id}"))?;
-        if !window.focused {
-            client
-                .run(&format!("[con_id={id}] focus"))
-                .map_err(|error| error.to_string())?;
-            thread::sleep(Duration::from_millis(150));
-        }
+        let window = select_window(&client, selector)?;
+        focus_window(&client, &window)?;
         let width = if window.window_rect.width > 0 {
             window.window_rect.width
         } else {
@@ -1526,6 +1569,7 @@ impl Server {
             Some(reference) => ax::pointer_at_ref(&state, reference)?,
             None => (integer(arguments, "x")?, integer(arguments, "y")?),
         };
+        let input = (x, y);
         if reference.is_none()
             && let Some((origin_x, origin_y, _, _)) = self.window_origin(arguments)?
         {
@@ -1538,6 +1582,15 @@ impl Server {
         let mut result = outcome?;
         released?;
         result["count"] = json!(count);
+        result["input"] = json!([input.0, input.1]);
+        result["screen"] = json!([x, y]);
+        result["coordinateFrame"] = if reference.is_some() {
+            json!("ax")
+        } else if arguments.get("window").is_some() {
+            json!("window")
+        } else {
+            json!("screen")
+        };
         if !modifiers.is_empty() {
             result["modifiers"] = json!(modifiers);
         }
@@ -2618,7 +2671,7 @@ impl Server {
         Ok(response)
     }
 
-    fn run_actions(&self, arguments: &Value) -> Result<Value, String> {
+    fn run_actions(&self, arguments: &Value) -> Result<ToolOutput, String> {
         let actions = arguments
             .get("actions")
             .and_then(Value::as_array)
@@ -2627,6 +2680,7 @@ impl Server {
             return Err("actions must contain 1 to 200 steps".into());
         }
         let mut results = Vec::with_capacity(actions.len());
+        let mut last_image = None;
         for (index, action) in actions.iter().enumerate() {
             let step = action
                 .get("action")
@@ -2634,7 +2688,7 @@ impl Server {
                 .ok_or_else(|| format!("step {index} has no action"))?;
             let tool = match step {
                 "click" | "move" | "type" | "key" | "hotkey" | "scroll" | "stroke" | "drag"
-                | "set_value" | "wait" => step,
+                | "set_value" | "wait" | "screenshot" => step,
                 other => return Err(format!("step {index}: unknown action {other}")),
             };
             let mut step_arguments = action.clone();
@@ -2661,6 +2715,10 @@ impl Server {
                 "drag" => self.pointer_drag(&step_arguments),
                 "set_value" => self.set_value(&step_arguments),
                 "wait" => self.wait(&step_arguments),
+                "screenshot" => self.screenshot(&step_arguments).map(|output| {
+                    last_image = output.image;
+                    output.text
+                }),
                 _ => unreachable!(),
             };
             match outcome {
@@ -2688,12 +2746,15 @@ impl Server {
                 }
             }
         }
-        Ok(json!({
-            "ok": true,
-            "steps": results.len(),
-            "actions": results,
-            "results": results,
-        }))
+        Ok(ToolOutput {
+            text: json!({
+                "ok": true,
+                "steps": results.len(),
+                "actions": results,
+                "results": results,
+            }),
+            image: last_image,
+        })
     }
 
     fn set_value(&self, arguments: &Value) -> Result<Value, String> {
@@ -3114,6 +3175,56 @@ fn parse_point(value: &Value) -> Result<(i32, i32), String> {
     Ok((x, y))
 }
 
+fn select_window(
+    client: &unbox_platform::sway::SwayClient,
+    selector: &Value,
+) -> Result<unbox_platform::sway::Window, String> {
+    let windows = client.windows().map_err(|error| error.to_string())?;
+    if let Some(id) = selector.as_u64() {
+        return windows
+            .into_iter()
+            .find(|window| window.id.0 == id)
+            .ok_or_else(|| format!("window_not_found: {id}"));
+    }
+    let Some(name) = selector.as_str().filter(|name| !name.trim().is_empty()) else {
+        return Err("window must be a Sway id or a title/app selector".into());
+    };
+    let name = name.to_lowercase();
+    let mut matches = windows
+        .into_iter()
+        .filter(|window| {
+            matches_window(window, Some(&name), None) || window.title.to_lowercase().contains(&name)
+        })
+        .collect::<Vec<_>>();
+    if matches.is_empty() {
+        matches = client
+            .windows()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|window| window.title.to_lowercase().contains(&name))
+            .collect();
+    }
+    matches
+        .iter()
+        .find(|window| window.focused)
+        .cloned()
+        .or_else(|| matches.into_iter().next())
+        .ok_or_else(|| format!("window_not_found: {name}"))
+}
+
+fn focus_window(
+    client: &unbox_platform::sway::SwayClient,
+    window: &unbox_platform::sway::Window,
+) -> Result<(), String> {
+    if !window.focused {
+        client
+            .run(&format!("[con_id={}] focus", window.id.0))
+            .map_err(|error| error.to_string())?;
+        thread::sleep(Duration::from_millis(150));
+    }
+    Ok(())
+}
+
 fn launch_expected(command: &str) -> Vec<String> {
     let tokens: Vec<String> = command.split_whitespace().map(str::to_string).collect();
     let Some(first) = tokens.first() else {
@@ -3229,6 +3340,41 @@ fn grant_warning(path: &Path, mode: GrantMode, write_guards: bool) -> Option<Str
         .map(|_| {
             "this path may contain credentials or secrets; grant only what the task needs".into()
         })
+}
+
+fn crop_bytes(bytes: &[u8], format: &str, region: capture::Region) -> Result<Vec<u8>, String> {
+    let mut child = Command::new("convert")
+        .args([
+            "-",
+            "-crop",
+            &format!(
+                "{}x{}+{}+{}",
+                region.width, region.height, region.x, region.y
+            ),
+            "+repage",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not crop the window image: {error}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|error| format!("could not crop the window image: {error}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("could not crop the window image: {error}"))?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(format!(
+            "could not crop the window image: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let _ = format;
+    Ok(output.stdout)
 }
 
 fn read_limited(path: &std::path::Path, limit: usize) -> String {

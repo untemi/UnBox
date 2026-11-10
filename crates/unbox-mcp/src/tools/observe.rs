@@ -40,11 +40,12 @@ pub fn register(registry: &mut ToolRegistry) {
         input_schema: json!({
             "type": "object",
             "properties": {
-                "window": {"type": "integer", "description": "Sway window id. region is then relative to the window client area, and X11 windows use import(1) first."},
+                "window": {"type": ["integer", "string"], "description": "Sway window id or title/app selector. region is then relative to the window client area, and X11 windows use import(1) first."},
                 "format": {"type": "string", "enum": ["jpeg", "png"], "default": "jpeg"},
                 "scale": {"type": "number", "minimum": 0.1, "maximum": 4.0, "default": 1.0},
                 "quality": {"type": "integer", "minimum": 1, "maximum": 100, "default": 80},
                 "region": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "[x, y, width, height], relative to the window when window is set."},
+                "include_popups": {"type": "boolean", "default": false, "description": "With window, return the full screen so separate popup and dialog windows are included."},
                 "path": {"type": "string", "description": "File name, /tmp/out/<name>, or an absolute path directly inside the session out dir."},
                 "force": {"type": "boolean", "default": false, "description": "Attach even when the image matches the previous capture."}
             }

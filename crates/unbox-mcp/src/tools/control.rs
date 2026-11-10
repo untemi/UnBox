@@ -134,7 +134,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(ToolSpec {
         name: "run",
         title: "Run batch",
-        description: "Run up to 200 actions in order. Stops at the first failure and reports each step. Batch clicks default to verify=none. Use wait instead of sleeping between steps.",
+        description: "Run up to 200 actions in order. Stops at the first failure and reports each step. Batch clicks default to verify=none. A screenshot step attaches the last captured image. Use wait instead of sleeping between steps.",
         input_schema: json!({
             "type": "object",
             "required": ["actions"],
@@ -147,7 +147,7 @@ pub fn register(registry: &mut ToolRegistry) {
                         "type": "object",
                         "required": ["action"],
                         "properties": {
-                            "action": {"type": "string", "enum": ["click", "move", "type", "key", "hotkey", "scroll", "stroke", "drag", "set_value", "wait"]},
+                            "action": {"type": "string", "enum": ["click", "move", "type", "key", "hotkey", "scroll", "stroke", "drag", "set_value", "wait", "screenshot"]},
                             "ref": {"type": "string"},
                             "x": {"type": "integer"},
                             "y": {"type": "integer"},
@@ -174,11 +174,18 @@ pub fn register(registry: &mut ToolRegistry) {
                             "role": {"type": "string"},
                             "name": {"type": "string"},
                             "app": {"type": "string"},
-                            "window": {"type": "string"},
+                            "window": {"type": ["integer", "string"], "description": "Sway window id or title/app selector."},
                             "app_id": {"type": "string"},
                             "title": {"type": "string"},
                             "timeout_ms": {"type": "integer"},
-                            "quiet_ms": {"type": "integer"}
+                            "quiet_ms": {"type": "integer"},
+                            "format": {"type": "string", "enum": ["jpeg", "png"]},
+                            "quality": {"type": "integer"},
+                            "scale": {"type": "number"},
+                            "region": {"type": "array", "items": {"type": "integer"}},
+                            "include_popups": {"type": "boolean"},
+                            "path": {"type": "string"},
+                            "force": {"type": "boolean"}
                         }
                     }
                 }

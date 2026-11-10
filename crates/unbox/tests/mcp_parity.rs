@@ -220,7 +220,7 @@ fn mcp_parity_lifecycle_ax_input_files_and_negative_arguments() {
     )
     .unwrap();
     assert_eq!(
-        window_meta["method"], "grim",
+        window_meta["method"], "grim-crop",
         "window screenshot: {window_meta}"
     );
 
@@ -320,6 +320,17 @@ fn mcp_parity_lifecycle_ax_input_files_and_negative_arguments() {
         json!({"path": "/tmp/private.txt", "dest": "private.txt"}),
     );
     assert_eq!(copied["ok"], true, "copy_out: {copied}");
+    let fallback = mcp.text(
+        "copy_out",
+        json!({"path": "/tmp/private.txt", "dest": "private-fallback.txt", "pid": 999999}),
+    );
+    assert_eq!(fallback["ok"], true, "copy_out pid fallback: {fallback}");
+    assert!(
+        fallback["warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("PID namespace")),
+        "copy_out pid fallback: {fallback}"
+    );
 
     let write = mcp.text(
         "clipboard",
@@ -423,6 +434,15 @@ fn mcp_parity_lifecycle_ax_input_files_and_negative_arguments() {
         json!({"command": "sleep 5", "capture": true, "timeout_ms": 300}),
     );
     assert_eq!(timed["timedOut"], true, "capture timeout: {timed}");
+
+    let batch_shot = mcp.call(
+        "run",
+        json!({"actions": [{"action": "screenshot", "format": "png", "region": [0, 0, 60, 40]}]}),
+    );
+    assert_eq!(batch_shot["result"]["content"][1]["type"], "image");
+    let batch_meta: Value =
+        serde_json::from_str(batch_shot["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_meta["ok"], true, "batch screenshot: {batch_meta}");
 
     let restarted = mcp.text(
         "sandbox_restart",

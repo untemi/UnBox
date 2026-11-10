@@ -170,6 +170,21 @@ verification command. An unchecked item is not verified on this host.
 - [x] Legacy implementation references removed from the skill, MCP docs,
   README, and runtime docs.
 
+## Second agent feedback pass
+
+- [x] Window selector is an id or a title/app string in single tools and
+  `run` actions.
+- [x] `click` returns `input`, `screen`, and `coordinateFrame`.
+- [x] Window screenshots use a fresh full-screen crop, not a cached or stale
+  window surface.
+- [x] `screenshot include_popups: true` for separate X11 popup windows.
+- [x] `run` supports `screenshot` and attaches the last image.
+- [x] Keyboard routing focuses the Sway and X11 window before sending keys, so
+  a second window such as a render window does not steal the target.
+- [x] `copy_out` handles nested Flatpak pids with a warning and all-root search.
+- [x] `app launch display: "x11"` and X11 `xdotool` fallback.
+- [x] Legacy schema references removed from the active skill and MCP docs.
+
 ## Recorded deviations
 
 - The plan says one binary and four crates. Shipped: `unbox` and

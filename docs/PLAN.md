@@ -8,7 +8,7 @@ UnBox is the only implementation.
 
 ## Status
 
-Version 1.2.0 is implemented on Arch. The current state is tracked in
+Version 1.3.0 is implemented on Arch. The current state is tracked in
 `CHECKLIST.md`.
 
 - The workspace builds, formats, and tests in the six-crate layout.
@@ -428,4 +428,4 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 - The AX bridge stays a Python AT-SPI sidecar behind the typed Rust client.
 - The default root hide list stays `/mnt`, `/media`, and `/run/media`.
 - Keyboard input is a Rust virtual-keyboard client, not `wtype`.
-- The version is 1.2.0, with the 1.0.0 release gate plus the grant and diagnostics improvements.
+- The version is 1.3.0, with the 1.0.0 release gate plus the grant and diagnostics improvements.

@@ -1,6 +1,6 @@
-# Release 1.2.0
+# Release 1.3.0
 
-UnBox 1.2.0 is the 1.0.0 release gate plus the runtime, input, and grant
+UnBox 1.3.0 is the 1.0.0 release gate plus the runtime, input, and grant
 improvements reported by the first GUI control run.
 
 ## Artifacts
@@ -11,11 +11,11 @@ Build the source release and the binary release with:
 cargo build --release --workspace --locked
 cd ..
 tar --exclude=UnBox/target --exclude=UnBox/.git \
-  --transform 's,^UnBox,UnBox-1.2.0,' \
-  -czf UnBox-1.2.0-src.tar.gz UnBox
-tar -czf UnBox-1.2.0-x86_64-linux.tar.gz \
+  --transform 's,^UnBox,UnBox-1.3.0,' \
+  -czf UnBox-1.3.0-src.tar.gz UnBox
+tar -czf UnBox-1.3.0-x86_64-linux.tar.gz \
   -C UnBox/target/release unbox unbox-approval
-sha256sum UnBox-1.2.0-src.tar.gz UnBox-1.2.0-x86_64-linux.tar.gz
+sha256sum UnBox-1.3.0-src.tar.gz UnBox-1.3.0-x86_64-linux.tar.gz
 ```
 
 Checksums are published next to the artifacts in `SHA256SUMS`.
@@ -26,6 +26,19 @@ The binary archive contains:
 - `unbox-approval`
 
 Install both in the same directory.
+
+## Changes since 1.2.0
+
+- Window selectors accept an id or a title/app string in single tools and in
+  `run`.
+- `click` reports `input`, `screen`, and `coordinateFrame`.
+- Window screenshots crop a fresh full-screen capture and no longer go stale.
+- `screenshot include_popups: true` returns the full screen for popups.
+- `run` supports a `screenshot` step and attaches the last image.
+- X11 keyboard routing focuses the Sway and X11 windows before sending keys.
+- `copy_out` falls back to all app roots when a nested Flatpak pid does not
+  resolve, with a warning.
+- Persistent virtual keyboard and window-targeted input remain.
 
 ## Changes since 1.1.0
 
