@@ -9,12 +9,14 @@ use crate::protocol::{Request, Response};
 use crate::tools::{ToolRegistry, control, lifecycle};
 
 const SERVER_INSTRUCTIONS: &str = "\
+ONLY THE USER CAN APPROVE. The agent must never approve access. \
 UnBox sandbox control. The agent can inspect the sandbox and ask the user for \
-home access. request_access opens a modal Approve/Deny dialog on the user's \
-desktop. The agent must not run commands, synthesize input, or use namespace \
-tools to approve it. Do not claim access was granted until the tool returns \
-decision approved and applied true. If the user has a host shell, the dialog \
-is not a same-UID security boundary.";
+home access. request_access only opens a modal Approve/Deny dialog for the user. \
+Never run commands, synthesize input, use namespace tools, or touch the dialog \
+to approve. Do not claim access was granted until the tool returns decision \
+approved and applied true. Only the user can approve. The agent must never \
+approve. If the user has a host shell, the dialog is not a same-UID security \
+boundary.";
 
 pub struct Server {
     tools: ToolRegistry,

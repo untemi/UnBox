@@ -234,6 +234,9 @@ Rules:
 
 ## Same-UID agents
 
+Only the user can approve. The agent must never approve. This is an
+instruction rule, not a technical boundary.
+
 The approval dialog is a user-experience boundary, not a same-UID security
 boundary. If the agent can run commands as the user, it can also:
 

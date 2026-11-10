@@ -131,6 +131,8 @@ The policy implements this and the tests cover both directions: write over read 
 
 The agent can request more access at any time while the session is running. The agent cannot approve the request.
 
+**Only the user can approve. The agent must never approve.**
+
 1. The agent calls `request_access` with path, mode, and reason.
 2. The MCP records a pending request and spawns the grant helper, which opens a
    modal Approve/Deny dialog on the user's desktop.
