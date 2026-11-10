@@ -13,8 +13,9 @@ The controller slice works on Arch.
 - The workspace builds, formats, and tests in the six-crate layout.
 - The approval prompt is a separate GTK4 app (`unbox-approval`), with zenity as
   a fallback.
-- `unbox mcp` answers `initialize`, `tools/list`, and `tools/call` for
-  `sandbox_status`, `grants`, and `request_access`.
+- `unbox mcp` answers lifecycle, exec, windows, wait, window control,
+  screenshot, log, file staging, grants, and request_access. Host access still
+  requires the user.
 - The `unbox` binary exposes `start`, `stop`, `status`, `exec`, `windows`,
   `shot`, `grant`, `doctor`, and `mcp`.
 - `start`, `status`, `exec`, `windows`, `shot`, and `stop` were verified against

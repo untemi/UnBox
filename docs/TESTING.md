@@ -69,6 +69,8 @@ Cover:
 - `windows` output shape
 - `shot` output path and format
 - `grant add`, `grant list`, and `grant revoke` for each mode
+- MCP `sandbox_start`/`stop`, `sandbox_exec`, `windows`, `wait_window`,
+  `window`, `screenshot`, `sandbox_log`, `copy_in`, and `copy_out`
 - `request_access` records a request and creates no grant in headless mode
 - the approval dialog text names the path, mode, and reason
 - only one approval dialog can be open
@@ -188,6 +190,13 @@ unbox stop
 
 The same run checked that no sandbox processes remain after `stop`, and that a
 second `start` refuses while a session is running.
+
+The MCP control path was verified in one fresh process: `sandbox_start`,
+`sandbox_exec foot`, `wait_window`, `windows`, `screenshot`, `copy_in`,
+`sandbox_exec` to copy the staged file to `/tmp/out`, `copy_out`,
+`sandbox_log`, `sandbox_stop`, and a final `sandbox_status`. The screenshot
+returned an `image/jpeg` content block, the copied text round-tripped, and no
+processes were left behind.
 - Confirm the sandbox has no mount capability.
 
 ### Input tests

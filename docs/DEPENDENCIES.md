@@ -28,6 +28,7 @@ Cargo writes `Cargo.lock`. Treat it as generated state. `cargo update` refreshes
 | `libc` | unbox-sys only | Raw syscall and ioctl numbers |
 | `unbox-sys` | platform | `open_tree`, `move_mount`, `NS_GET_USERNS` |
 | `gtk4` | `unbox-approval` | Native approval dialog |
+| `base64` | `unbox-mcp` | Image content blocks for screenshots |
 | `glib` | `unbox-approval` | GTK main loop and timeouts |
 
 `seccompiler` was evaluated and is not used. The filter is a small hand-built
@@ -82,6 +83,7 @@ ioctl live in `unbox-sys`.
 
 - `serde`
 - `serde_json`
+- `base64` for screenshot image blocks
 - `schemars`
 - `thiserror`
 - `tracing`

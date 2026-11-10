@@ -6,15 +6,87 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(ToolSpec {
         name: "sandbox_status",
         title: "Sandbox status",
-        description: "Report whether a session is running.",
+        description: "Report whether a session is running, its resolution, flags, and active grants.",
         input_schema: json!({"type": "object", "properties": {}}),
         annotations: ToolAnnotations {
             title: "Sandbox status",
             read_only_hint: true,
             destructive_hint: false,
-            open_world_hint: true,
+            open_world_hint: false,
         },
     });
 
-    // TODO: sandbox_start, sandbox_stop, resolution.
+    registry.register(ToolSpec {
+        name: "sandbox_start",
+        title: "Start sandbox",
+        description: "Start a headless Sway sandbox. This does not grant host access; use request_access for that.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "res": {"type": "string", "description": "Resolution as WIDTHxHEIGHT.", "default": "1920x1080"},
+                "gpu": {"type": "boolean", "description": "Expose /dev/dri and use the GL renderer.", "default": false},
+                "net": {"type": "boolean", "description": "Keep the host network namespace.", "default": false},
+                "allow_32bit": {"type": "boolean", "description": "Allow the i386 seccomp ABI. x32 stays killed.", "default": false},
+                "pass_env": {"type": "array", "items": {"type": "string"}, "description": "Host environment variable names to pass."},
+                "strict_home": {"type": "boolean", "description": "Remount the scratch home read-only after grants.", "default": false},
+                "hide_system_paths": {"type": "boolean", "description": "Hide /srv, /root, and /var/log.", "default": false}
+            }
+        }),
+        annotations: ToolAnnotations {
+            title: "Start sandbox",
+            read_only_hint: false,
+            destructive_hint: false,
+            open_world_hint: false,
+        },
+    });
+
+    registry.register(ToolSpec {
+        name: "sandbox_stop",
+        title: "Stop sandbox",
+        description: "Stop the running sandbox, kill its process group, and remove its work directory.",
+        input_schema: json!({"type": "object", "properties": {}}),
+        annotations: ToolAnnotations {
+            title: "Stop sandbox",
+            read_only_hint: false,
+            destructive_hint: true,
+            open_world_hint: false,
+        },
+    });
+
+    registry.register(ToolSpec {
+        name: "sandbox_exec",
+        title: "Run a command in the sandbox",
+        description: "Run a shell command inside the sandbox through Sway exec. It is asynchronous: use windows or wait_window to verify the result.",
+        input_schema: json!({
+            "type": "object",
+            "required": ["command"],
+            "properties": {
+                "command": {"type": "string", "description": "Shell command to run inside the sandbox."}
+            }
+        }),
+        annotations: ToolAnnotations {
+            title: "Run a command in the sandbox",
+            read_only_hint: false,
+            destructive_hint: false,
+            open_world_hint: false,
+        },
+    });
+
+    registry.register(ToolSpec {
+        name: "sandbox_log",
+        title: "Read the sandbox log",
+        description: "Return the tail of the sandbox log.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "lines": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200}
+            }
+        }),
+        annotations: ToolAnnotations {
+            title: "Read the sandbox log",
+            read_only_hint: true,
+            destructive_hint: false,
+            open_world_hint: false,
+        },
+    });
 }

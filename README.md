@@ -104,6 +104,8 @@ cargo run -p unbox -- --help
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"review","version":"1"}}}' | cargo run -p unbox -- mcp
 ```
 
-`unbox mcp` answers `initialize`, `tools/list`, and `tools/call` for
-`sandbox_status`, `grants`, and `request_access`. `request_access` records a
-pending request only; the user must run `unbox grant add` to approve it.
+`unbox mcp` exposes sandbox control: `sandbox_start`, `sandbox_stop`,
+`sandbox_status`, `sandbox_exec`, `sandbox_log`, `windows`, `wait_window`,
+`window`, `screenshot`, `copy_in`, `copy_out`, `grants`, and `request_access`.
+Host access is the only user-gated part: `request_access` opens the approval
+dialog and only the user can click Approve.
