@@ -338,7 +338,7 @@ Every helper socket:
 - closes idle clients
 - returns one response per request
 
-The Sway IPC socket is not visible to sandbox apps. The controller uses it from the host. The AX bridge is visible to apps by design, so it is treated as an untrusted helper interface and carries the owning Sway window id on every ref action.
+The Sway IPC socket is not visible to sandbox apps. The controller uses it from the host. The AX bridge is visible to apps by design, so it is treated as an untrusted helper interface. Refs resolve only inside the bridge snapshot set, and `ref_window` returns the owning Sway window id used for focus.
 
 The live mount control socket is not visible to sandbox apps. The MCP server does not have a mount tool.
 
