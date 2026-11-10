@@ -19,8 +19,8 @@ The controller slice works on Arch.
   a real headless Sway session, including a screenshot with a running app.
 - Live `read`, `write`, and `tmpfs` grants work while an app is running.
   Revoke removes the mount.
-- `request_access` is notification-only, capped at five pending requests, and
-  has no approval path in MCP.
+- `request_access` opens a modal Approve/Deny dialog, capped at five pending
+  requests, and has no approval path in MCP.
 - The policy fixes and tests for most-specific-wins and component containment
   are in place.
 - Input and AX remain placeholders. Firefox, Chromium, Electron, and Flatpak
@@ -241,7 +241,7 @@ Scope:
 - Implement `read` live grants first.
 - Implement `write` live grants next.
 - Implement `tmpfs` live grants after the overlay path is proven.
-- Add `request_access` as a notification-only request. Cap pending requests at five.
+- Add `request_access` with a modal user approval dialog. Cap pending requests at five.
 - Add the `grants` tool with active grants and pending requests.
 - Add the append-only audit log for grant add and revoke.
 - Use the reviewed `unbox-sys` crate for `NS_GET_USERNS`.
@@ -249,7 +249,7 @@ Scope:
 Acceptance gate:
 
 - The agent can request a path while an app is running.
-- The user runs `unbox grant add` to approve it.
+- The user clicks Approve in the dialog.
 - The app sees the new path without a restart.
 - `read`, `write`, and `tmpfs` modes work after approval.
 - Pending requests change nothing until the user acts.
@@ -390,7 +390,7 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 | Write grants can plant code | Write guards for hooks, editor tasks, and direnv |
 | Seccomp fails open | Hand-build cBPF, fail closed on non-native ABIs, and test `int 0x80` |
 | A dependency adds unsafe code | Review, isolate, and run `cargo geiger`, `cargo deny`, and `cargo audit` |
-| A request is mistaken for a grant | Requests are notification-only, pending requests are capped, and the user runs `unbox grant add` |
+| A request is mistaken for a grant | Requests open a modal dialog, only a click applies the grant, and pending requests are capped |
 | The policy and the mount disagree | Differential tests against a real sandbox |
 | The tool schema changes during the port | Freeze the schema at Phase 3 and version later changes |
 

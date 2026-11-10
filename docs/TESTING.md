@@ -69,7 +69,10 @@ Cover:
 - `windows` output shape
 - `shot` output path and format
 - `grant add`, `grant list`, and `grant revoke` for each mode
-- `request_access` records a request and creates no grant
+- `request_access` records a request and creates no grant in headless mode
+- the approval dialog text names the path, mode, and reason
+- only one approval dialog can be open
+- clicking Approve applies the grant and clicking Deny changes nothing
 - `grant` with a valid and invalid request
 - `doctor` with each missing tool and each version mismatch
 

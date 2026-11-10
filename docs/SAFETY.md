@@ -202,20 +202,26 @@ plus remount; the descriptor moves live in `unbox-sys`.
 The flow is:
 
 1. The model calls `request_access` with path, mode, and reason.
-2. The MCP writes a pending request. It changes no grant.
-3. The `grants` tool lists active grants and pending requests.
-4. The user runs `unbox grant add PATH --mode MODE`.
-5. The host controller validates the path and applies the mount.
+2. The MCP records a pending request and opens a modal Approve/Deny dialog.
+3. The user clicks Approve or Deny.
+4. On Approve, the MCP validates the path and applies the mount. On Deny, it
+   records the denial and changes nothing.
 
 Rules:
 
-- The request is notification-only. It sends a desktop notification through
-  `org.freedesktop.Notifications`; the notification has no approval action.
+- The request is a user decision. It opens a modal dialog; it never grants by
+  itself.
+- The agent has no approval tool and no approval argument. It cannot click the
+  dialog.
+- If no graphical session is available, the request falls back to a desktop
+  notification and the pending list.
+- Only one approval dialog can be open at a time.
 - Cap pending requests at five.
 - The reason is shown as untrusted text.
 - No approval flag in the MCP tool.
 - No approval token in a model-visible field.
-- The audit log records request, grant, revoke, time, and mode.
+- The audit log records request, approve, deny, timeout, grant, revoke, time,
+  and mode.
 - A matching request becomes `approved` on grant and `revoked` on revoke. The
   status is informational; the live mount and the state file are the truth.
 - `unbox grant add` alone is not out of band if the model has a host shell.

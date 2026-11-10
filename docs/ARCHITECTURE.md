@@ -209,10 +209,11 @@ The scratch `$HOME` is a writable tmpfs. Host data is absent unless a grant moun
 
 ```text
 agent calls request_access
-  → unbox-mcp writes a pending request, no grant
-  → user runs `unbox grant add PATH --mode MODE`
-  → the CLI locks the session and validates the request
-  → the CLI spawns a short-lived `unbox internal-grant add` helper
+  → unbox-mcp records a pending request
+  → unbox-mcp opens a modal Approve/Deny dialog
+  → the user clicks Approve
+  → unbox-mcp locks the session and validates the request
+  → unbox-mcp spawns a short-lived `unbox internal-grant add` helper
   → the helper opens the sandbox child mount namespace
   → the helper gets the owning user namespace
   → the helper joins that user namespace
@@ -222,12 +223,13 @@ agent calls request_access
   → the helper joins the sandbox mount namespace
   → the helper creates the mountpoint and attaches the clone with move_mount
   → the running app sees the target
-  → the CLI writes the updated state
+  → unbox-mcp writes the updated state
 ```
 
 `setns` and `mount` happen in the helper with no `exec` after `setns`. The
-mount code is not reachable from an MCP tool. There is no stage inside the
-sandbox.
+mount code is reachable from MCP only through a user-approved request; there is
+no approve argument and no way for the agent to click the dialog. There is no
+stage inside the sandbox.
 
 ## Live mount model
 

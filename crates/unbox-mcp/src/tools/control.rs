@@ -20,9 +20,9 @@ pub fn register(registry: &mut ToolRegistry) {
         name: "request_access",
         title: "Request home access",
         description: "Ask the user for access to a path under their home directory. \
-                      This records a request and shows a desktop notification. It \
-                      never grants access; the user must approve it with the unbox \
-                      CLI on the host.",
+                      This opens a modal Approve/Deny dialog on the user's desktop. \
+                      The agent cannot approve it. The request only becomes a grant \
+                      when the user clicks Approve.",
         input_schema: json!({
             "type": "object",
             "required": ["path", "mode"],

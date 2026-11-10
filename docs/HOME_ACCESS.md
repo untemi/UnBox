@@ -132,14 +132,24 @@ The policy implements this and the tests cover both directions: write over read 
 The agent can request more access at any time while the session is running. The agent cannot approve the request.
 
 1. The agent calls `request_access` with path, mode, and reason.
-2. The MCP writes a pending request and sends a desktop notification. It
-   changes no grant. If no notification service is running, the request is
-   still recorded and `unbox grant list` remains the fallback.
-3. The `grants` tool lists active grants and pending requests.
-4. The user runs `unbox grant add PATH --mode MODE`.
-5. The CLI validates the path and spawns a short-lived mount helper.
-6. The helper joins the sandbox namespaces and attaches the mount.
-7. The CLI writes the updated state; the app sees the new path without a restart.
+2. The MCP records a pending request and opens a modal Approve/Deny dialog on
+   the user's desktop.
+3. The user clicks Approve or Deny. The agent cannot click the dialog and the
+   MCP has no approval argument.
+4. On Approve, the MCP applies the grant to the running session, marks the
+   request `approved`, and the app sees the path without a restart. On Deny,
+   the request becomes `denied` and nothing is mounted.
+5. The `grants` tool lists the result.
+
+Only one approval dialog can be open at a time. Pending requests are capped at
+five. If no graphical session is available, the MCP falls back to a desktop
+notification and the pending list.
+
+The CLI remains available for a manual grant:
+
+```sh
+unbox grant add PATH --mode MODE
+```
 
 Pending requests are capped at five. The reason is shown as untrusted model text.
 A request moves to `approved` when a matching grant is added and to `revoked`
@@ -156,9 +166,10 @@ There are no approval tiers, TTLs, or rate-limit machinery in v1.
 
 ## Approval text
 
-`unbox grant add` must show the canonical path, the mode, and the recursive
-scope before it acts. The command itself is the approval; it is explicit and
-non-interactive so it can be scripted by the user.
+The GUI dialog must show the canonical path, the mode, the recursive scope, and
+the reason as untrusted text. The buttons are Approve and Deny, with Deny as
+the default. The dialog is the approval. `unbox grant add` shows the same text
+for a manual grant, but the command is explicit and non-interactive.
 
 For `read`:
 
@@ -190,6 +201,7 @@ No FUSE. No broker daemon. No stage inside the sandbox.
   - `tmpfs`: mount a size-capped tmpfs, create upper and work directories,
     mount the overlay with `userxattr`.
 - Add write guards as read-only bind mounts before cloning.
+- The MCP calls the same grant path only after the user clicks Approve.
 - Clone the finished tree with `open_tree`.
 - Join the sandbox mount namespace, create the mountpoint, and attach the clone
   with `move_mount`.

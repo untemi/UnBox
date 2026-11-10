@@ -1,0 +1,132 @@
+//! Graphical approval for access requests.
+//!
+//! The MCP server records a request and then opens a modal Approve/Deny
+//! dialog on the user's desktop. The dialog is the approval. The MCP has no
+//! tool that approves a request, so the agent cannot make the decision for the
+//! user.
+//!
+//! This uses `zenity` instead of linking a GUI toolkit. It is a real window
+//! with a real button click, and it is already present on the target desktops.
+//! If `zenity` is unavailable, the caller falls back to the pending-request
+//! list and a notification.
+
+use std::process::{Command, Stdio};
+
+use unbox_core::GrantMode;
+
+use crate::requests::AccessRequest;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Approved,
+    Denied,
+    TimedOut,
+    Unavailable(String),
+}
+
+pub fn ask(request: &AccessRequest) -> Decision {
+    let text = dialog_text(request);
+    let status = Command::new("zenity")
+        .arg("--question")
+        .arg("--title=UnBox access request")
+        .arg("--no-markup")
+        .arg("--modal")
+        .arg("--default-cancel")
+        .arg("--ok-label=Approve")
+        .arg("--cancel-label=Deny")
+        .arg("--width=560")
+        .arg("--timeout=180")
+        .arg("--icon=dialog-question")
+        .arg(format!("--text={text}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    match status {
+        Ok(status) if status.success() => Decision::Approved,
+        Ok(status) => match status.code() {
+            Some(1) => Decision::Denied,
+            Some(5) => Decision::TimedOut,
+            other => Decision::Unavailable(format!("zenity exited with {other:?}")),
+        },
+        Err(error) => Decision::Unavailable(error.to_string()),
+    }
+}
+
+pub fn no_session() {
+    let _ = Command::new("zenity")
+        .arg("--info")
+        .arg("--title=UnBox")
+        .arg("--no-markup")
+        .arg("--modal")
+        .arg("--width=480")
+        .arg("--timeout=30")
+        .arg("--icon=dialog-information")
+        .arg("--text=No sandbox session is running.\n\nStart one with:\nunbox start\n\nThen ask the agent to request access again.")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn dialog_text(request: &AccessRequest) -> String {
+    let scope = match request.mode {
+        GrantMode::Read => "The agent can read this path and everything under it.",
+        GrantMode::Tmpfs => {
+            "The agent can write here, but host files are not changed and changes disappear at stop."
+        }
+        GrantMode::Write => {
+            "The agent can modify or delete the real files here. This persists after stop."
+        }
+    };
+    format!(
+        "The agent is asking for {} access.\n\nPath:\n{}\n\n{}\n\nReason (untrusted text):\n{}\n\nRequest: {}\n\nApprove this request?",
+        request.mode.as_str(),
+        request.path.display(),
+        scope,
+        request.reason,
+        request.id
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dialog_text;
+    use crate::requests::AccessRequest;
+    use unbox_core::GrantMode;
+
+    fn request(mode: GrantMode) -> AccessRequest {
+        AccessRequest {
+            id: "req-1".into(),
+            time: 1,
+            path: "/home/u/project".into(),
+            mode,
+            reason: "build the project".into(),
+            status: "pending".into(),
+        }
+    }
+
+    #[test]
+    fn dialog_names_the_path_mode_and_reason() {
+        let text = dialog_text(&request(GrantMode::Read));
+        assert!(text.contains("/home/u/project"));
+        assert!(text.contains("read access"));
+        assert!(text.contains("build the project"));
+        assert!(text.contains("read this path"));
+    }
+
+    #[test]
+    fn dialog_warns_about_persistent_writes() {
+        let text = dialog_text(&request(GrantMode::Write));
+        assert!(text.contains("modify or delete"));
+        assert!(text.contains("persists after stop"));
+    }
+
+    #[test]
+    fn dialog_explains_tmpfs() {
+        let text = dialog_text(&request(GrantMode::Tmpfs));
+        assert!(text.contains("not changed"));
+        assert!(text.contains("disappear at stop"));
+    }
+}

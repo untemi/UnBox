@@ -1,34 +1,48 @@
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use unbox_core::{Grant, GrantMode};
-use unbox_platform::{audit, notify, requests, session};
+use unbox_platform::{approval, audit, grants as live_grants, notify, requests, session};
 
 use crate::protocol::{Request, Response};
 use crate::tools::{ToolRegistry, control, lifecycle};
 
 const SERVER_INSTRUCTIONS: &str = "\
 UnBox sandbox control. The agent can inspect the sandbox and ask the user for \
-home access. request_access never grants access: the user must run \
-`unbox grant add PATH --mode MODE` on the host. Do not claim a request was \
-approved until the grants tool shows the grant.";
+home access. request_access opens a modal Approve/Deny dialog on the user's \
+desktop. The agent cannot approve it. Do not claim access was granted until \
+the tool returns decision approved and applied true.";
 
 pub struct Server {
     tools: ToolRegistry,
     base: PathBuf,
+    interactive: bool,
 }
 
 impl Server {
     pub fn new() -> Self {
-        Self::with_base(unbox_platform::base())
+        Self::with_interactive(unbox_platform::base(), true)
     }
 
     pub fn with_base(base: PathBuf) -> Self {
+        Self::with_interactive(base, true)
+    }
+
+    fn with_interactive(base: PathBuf, interactive: bool) -> Self {
         let mut tools = ToolRegistry::new();
         lifecycle::register(&mut tools);
         control::register(&mut tools);
-        Self { tools, base }
+        Self {
+            tools,
+            base,
+            interactive,
+        }
+    }
+
+    #[cfg(test)]
+    fn test_server(base: PathBuf) -> Self {
+        Self::with_interactive(base, false)
     }
 
     pub fn tools(&self) -> &ToolRegistry {
@@ -144,7 +158,7 @@ impl Server {
         Ok(json!({
             "grants": grants,
             "requests": pending,
-            "note": "Only the user can approve a request with unbox grant add.",
+            "note": "The agent cannot approve a request. The user must click Approve in the desktop dialog.",
         }))
     }
 
@@ -168,7 +182,10 @@ impl Server {
         if !path.is_absolute() {
             return Err("path must be absolute".into());
         }
-        let grant = Grant::new(path, mode).map_err(|error| error.to_string())?;
+        Grant::new(path.clone(), mode).map_err(|error| error.to_string())?;
+        let canonical = std::fs::canonicalize(&path)
+            .map_err(|error| format!("path does not exist: {}: {error}", path.display()))?;
+        let grant = Grant::new(canonical, mode).map_err(|error| error.to_string())?;
         let home = std::env::var_os("HOME").map(PathBuf::from);
         match home {
             Some(home) if !grant.path.starts_with(&home) || grant.path == home => {
@@ -181,15 +198,8 @@ impl Server {
             _ => {}
         }
 
-        let request = requests::add(&self.base, &grant.path, mode, reason)
+        let mut request = requests::add(&self.base, &grant.path, mode, reason)
             .map_err(|error| error.to_string())?;
-        let notified = match notify::access_request(&request) {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!("warning: {error}");
-                false
-            }
-        };
         audit::record(
             &self.base,
             "request",
@@ -199,18 +209,132 @@ impl Server {
             Some(reason),
         )
         .map_err(|error| error.to_string())?;
-        Ok(json!({
-            "status": request.status,
-            "request": request,
-            "notified": notified,
-            "note": "This is a request, not a grant. The user must run unbox grant add on the host.",
-        }))
+
+        if !self.interactive {
+            return Ok(json!({
+                "status": request.status,
+                "decision": "pending",
+                "applied": false,
+                "request": request,
+                "note": "Headless mode: no approval dialog was opened.",
+            }));
+        }
+
+        let _approval = match requests::try_approval_lock(&self.base) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return Ok(json!({
+                    "status": "busy",
+                    "decision": "busy",
+                    "applied": false,
+                    "request": request,
+                    "note": "Another approval dialog is already open.",
+                }));
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+
+        let running = session::load(&self.base)
+            .map_err(|error| error.to_string())?
+            .is_some_and(|state| session::is_alive(&state));
+        if !running {
+            approval::no_session();
+            return Ok(json!({
+                "status": "pending",
+                "decision": "no_session",
+                "applied": false,
+                "request": request,
+                "note": "No sandbox session is running. Start one with unbox start and request again.",
+            }));
+        }
+
+        match approval::ask(&request) {
+            approval::Decision::Approved => {
+                let decision_grant =
+                    Grant::new(grant.path.clone(), mode).map_err(|error| error.to_string())?;
+                match live_grants::add(&self.base, decision_grant) {
+                    Ok(state) => {
+                        let applied = state
+                            .grants
+                            .iter()
+                            .find(|item| item.path == grant.path && item.mode == mode)
+                            .cloned();
+                        request.status = "approved".into();
+                        Ok(json!({
+                            "status": "approved",
+                            "decision": "approved",
+                            "applied": true,
+                            "request": request,
+                            "grant": applied,
+                            "note": "The user clicked Approve in the desktop dialog.",
+                        }))
+                    }
+                    Err(error) => {
+                        let _ = requests::set_status(&self.base, &grant.path, Some(mode), "error");
+                        Err(format!(
+                            "the user approved the request, but the grant failed: {error}"
+                        ))
+                    }
+                }
+            }
+            approval::Decision::Denied => {
+                requests::set_status(&self.base, &grant.path, Some(mode), "denied")
+                    .map_err(|error| error.to_string())?;
+                request.status = "denied".into();
+                report_audit(&self.base, "deny", &grant.path, mode);
+                Ok(json!({
+                    "status": "denied",
+                    "decision": "denied",
+                    "applied": false,
+                    "request": request,
+                    "note": "The user clicked Deny in the desktop dialog.",
+                }))
+            }
+            approval::Decision::TimedOut => {
+                requests::set_status(&self.base, &grant.path, Some(mode), "expired")
+                    .map_err(|error| error.to_string())?;
+                request.status = "expired".into();
+                report_audit(&self.base, "expire", &grant.path, mode);
+                Ok(json!({
+                    "status": "expired",
+                    "decision": "timed_out",
+                    "applied": false,
+                    "request": request,
+                    "note": "The approval dialog timed out.",
+                }))
+            }
+            approval::Decision::Unavailable(error) => {
+                let notified = match notify::access_request(&request) {
+                    Ok(()) => true,
+                    Err(notify_error) => {
+                        eprintln!("warning: {notify_error}");
+                        false
+                    }
+                };
+                Ok(json!({
+                    "status": "pending",
+                    "decision": "unavailable",
+                    "applied": false,
+                    "request": request,
+                    "notified": notified,
+                    "note": format!(
+                        "Could not open the approval dialog: {error}. The request is pending."
+                    ),
+                }))
+            }
+        }
     }
 
     fn write_response(&self, out: &mut impl Write, response: &Response) -> io::Result<()> {
         let encoded = serde_json::to_string(response).map_err(io::Error::other)?;
         writeln!(out, "{encoded}")?;
         out.flush()
+    }
+}
+
+fn report_audit(base: &Path, action: &str, path: &Path, mode: GrantMode) {
+    if let Err(error) = audit::record(base, action, path, Some(mode), "user", None) {
+        eprintln!("warning: could not write the audit log: {error}");
     }
 }
 
@@ -282,7 +406,7 @@ mod tests {
     #[test]
     fn status_reports_no_session() {
         let base = temp_base();
-        let mut server = Server::with_base(base.clone());
+        let mut server = Server::test_server(base.clone());
         let result = call(&mut server, "sandbox_status", json!({}));
         assert_eq!(result["isError"], json!(false));
         let text = result["content"][0]["text"].as_str().unwrap();
@@ -294,8 +418,17 @@ mod tests {
     fn request_access_does_not_create_a_grant() {
         let base = temp_base();
         let home = std::env::var("HOME").unwrap();
-        let path = format!("{home}/unbox-mcp-request-test");
-        let mut server = Server::with_base(base.clone());
+        let path = std::path::PathBuf::from(home).join(format!(
+            ".unbox-mcp-request-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        let path = path.display().to_string();
+        let mut server = Server::test_server(base.clone());
         let result = call(
             &mut server,
             "request_access",
@@ -306,13 +439,14 @@ mod tests {
         let text = grants["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("\"grants\": []"));
         assert!(text.contains("\"status\": \"pending\""));
+        std::fs::remove_dir_all(path.as_str()).unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn request_access_rejects_paths_outside_home() {
         let base = temp_base();
-        let mut server = Server::with_base(base.clone());
+        let mut server = Server::test_server(base.clone());
         let result = call(
             &mut server,
             "request_access",
@@ -327,7 +461,7 @@ mod tests {
         let base = temp_base();
         let home = std::env::var("HOME").unwrap();
         let path = format!("{home}/../etc");
-        let mut server = Server::with_base(base.clone());
+        let mut server = Server::test_server(base.clone());
         let result = call(
             &mut server,
             "request_access",

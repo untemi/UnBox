@@ -4,12 +4,13 @@
 //! and read the list, but there is no code path that turns a request into a
 //! grant. Only `unbox grant add` does that.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use unbox_core::{Error, Grant, GrantMode, Result};
 
@@ -26,6 +27,50 @@ pub struct AccessRequest {
     pub mode: GrantMode,
     pub reason: String,
     pub status: String,
+}
+
+pub struct ApprovalLock {
+    file: File,
+}
+
+impl Drop for ApprovalLock {
+    fn drop(&mut self) {
+        let _ = flock(&self.file, FlockOperation::Unlock);
+    }
+}
+
+/// Try to take the single approval-dialog slot for this base.
+///
+/// Returns `None` when another request is already waiting for the user. This
+/// keeps an agent from filling the desktop with approval dialogs.
+pub fn try_approval_lock(base: &Path) -> Result<Option<ApprovalLock>> {
+    create_private_dir(base)?;
+    let path = base.join("approval.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|source| Error::Io {
+            path: path.clone(),
+            source,
+        })?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(ApprovalLock { file })),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+        Err(error) => Err(Error::Io {
+            path,
+            source: error.into(),
+        }),
+    }
+}
+
+/// Set the status of matching requests while taking the session lock.
+pub fn set_status(base: &Path, path: &Path, mode: Option<GrantMode>, status: &str) -> Result<()> {
+    let _lock = session::lock(base)?;
+    mark_status_unlocked(base, path, mode, status)
 }
 
 pub fn list(base: &Path) -> Result<Vec<AccessRequest>> {
@@ -238,6 +283,18 @@ mod tests {
         assert_eq!(requests[0].status, "approved");
         super::mark_status_unlocked(&base, path, None, "revoked").unwrap();
         assert_eq!(list(&base).unwrap()[0].status, "revoked");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn only_one_approval_dialog_can_be_open() {
+        let base = base();
+        let first = super::try_approval_lock(&base)
+            .unwrap()
+            .expect("first lock");
+        assert!(super::try_approval_lock(&base).unwrap().is_none());
+        drop(first);
+        assert!(super::try_approval_lock(&base).unwrap().is_some());
         std::fs::remove_dir_all(base).unwrap();
     }
 
