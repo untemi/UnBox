@@ -124,8 +124,17 @@ pub fn add_requested(
     };
 
     let result = run_add_helper(&job);
+    let deny_reason = fs::read_to_string(job.scratch.join("deny-reason"))
+        .ok()
+        .map(|reason| reason.trim().to_string())
+        .filter(|reason| !reason.is_empty());
     let _ = fs::remove_dir_all(&scratch);
-    result?;
+    result.map_err(|error| match error {
+        Error::ApprovalDenied { .. } => Error::ApprovalDenied {
+            reason: deny_reason,
+        },
+        other => other,
+    })?;
 
     let path = grant.path.clone();
     let mode = grant.mode;
@@ -245,7 +254,9 @@ fn run_add_helper(job: &GrantJob) -> Result<()> {
         .arg("--reason")
         .arg(&job.reason)
         .arg("--request-id")
-        .arg(&job.request_id);
+        .arg(&job.request_id)
+        .arg("--deny-reason")
+        .arg(job.scratch.join("deny-reason"));
     run_helper(command)
 }
 
@@ -279,7 +290,7 @@ fn run_helper(mut command: Command) -> Result<()> {
         return Ok(());
     }
     match output.status.code() {
-        Some(EXIT_DENIED) => return Err(Error::ApprovalDenied),
+        Some(EXIT_DENIED) => return Err(Error::ApprovalDenied { reason: None }),
         Some(EXIT_TIMED_OUT) => return Err(Error::ApprovalTimedOut),
         Some(EXIT_BUSY) => return Err(Error::ApprovalBusy),
         Some(EXIT_UNAVAILABLE) => {

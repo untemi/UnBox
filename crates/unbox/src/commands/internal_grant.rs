@@ -37,6 +37,8 @@ pub enum InternalGrantAction {
         reason: String,
         #[arg(long, default_value = "manual")]
         request_id: String,
+        #[arg(long)]
+        deny_reason: PathBuf,
     },
     Remove {
         #[arg(long)]
@@ -60,6 +62,7 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
             base,
             reason,
             request_id,
+            deny_reason,
         } => {
             let mode: GrantMode = mode.parse().context("invalid grant mode")?;
             let job = GrantJob {
@@ -89,10 +92,16 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
                 mode,
                 reason,
                 status: "pending".into(),
+                deny_reason: None,
             };
             match approval::ask(&request) {
                 approval::Decision::Approved => grants::apply_job(&job)?,
-                approval::Decision::Denied => std::process::exit(EXIT_DENIED),
+                approval::Decision::Denied { reason } => {
+                    if let Some(reason) = reason {
+                        let _ = std::fs::write(&deny_reason, reason);
+                    }
+                    std::process::exit(EXIT_DENIED);
+                }
                 approval::Decision::TimedOut => std::process::exit(EXIT_TIMED_OUT),
                 approval::Decision::Unavailable(error) => {
                     eprintln!("{error}");

@@ -20,7 +20,7 @@ use crate::requests::AccessRequest;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Approved,
-    Denied,
+    Denied { reason: Option<String> },
     TimedOut,
     Unavailable(String),
 }
@@ -58,7 +58,16 @@ fn run_dialog(path: &Path, request: &AccessRequest, timeout: u64) -> Decision {
     match output {
         Ok(output) if output.status.success() => Decision::Approved,
         Ok(output) => match output.status.code() {
-            Some(1) => Decision::Denied,
+            Some(1) => {
+                let reason = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                Decision::Denied {
+                    reason: if reason.is_empty() {
+                        None
+                    } else {
+                        Some(reason)
+                    },
+                }
+            }
             Some(5) => Decision::TimedOut,
             other => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -100,7 +109,7 @@ fn zenity_ask(request: &AccessRequest, timeout: u64) -> Decision {
     match status {
         Ok(status) if status.success() => Decision::Approved,
         Ok(status) => match status.code() {
-            Some(1) => Decision::Denied,
+            Some(1) => Decision::Denied { reason: None },
             Some(5) => Decision::TimedOut,
             other => Decision::Unavailable(format!("zenity exited with {other:?}")),
         },
@@ -170,6 +179,7 @@ mod tests {
             mode,
             reason: "build the project".into(),
             status: "pending".into(),
+            deny_reason: None,
         }
     }
 

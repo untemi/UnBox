@@ -23,7 +23,8 @@ pub fn register(registry: &mut ToolRegistry) {
                       This opens a modal Approve/Deny dialog on the user's desktop. \
                       Only the user can approve. The agent must never approve through a \
                       command, input injection, or namespace tool. The request only \
-                      becomes a grant when the user clicks Approve.",
+                      becomes a grant when the user clicks Approve. A denial may include \
+                      an optional reason.",
         input_schema: json!({
             "type": "object",
             "required": ["path", "mode"],

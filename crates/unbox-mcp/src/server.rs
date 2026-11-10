@@ -259,24 +259,30 @@ impl Server {
                     "note": "The user clicked Approve in the desktop dialog.",
                 }))
             }
-            Err(Error::ApprovalDenied) => {
-                requests::set_status(&self.base, &grant.path, Some(mode), "denied")
+            Err(Error::ApprovalDenied { reason }) => {
+                requests::deny(&self.base, &grant.path, Some(mode), reason.as_deref())
                     .map_err(|error| error.to_string())?;
                 request.status = "denied".into();
-                report_audit(&self.base, "deny", &grant.path, mode);
+                request.deny_reason = reason.clone();
+                report_audit(&self.base, "deny", &grant.path, mode, reason.as_deref());
+                let note = match &reason {
+                    Some(reason) => format!("The user denied the request: {reason}"),
+                    None => "The user denied the request without a reason.".into(),
+                };
                 Ok(json!({
                     "status": "denied",
                     "decision": "denied",
                     "applied": false,
+                    "denyReason": reason,
                     "request": request,
-                    "note": "The user clicked Deny in the desktop dialog.",
+                    "note": note,
                 }))
             }
             Err(Error::ApprovalTimedOut) => {
                 requests::set_status(&self.base, &grant.path, Some(mode), "expired")
                     .map_err(|error| error.to_string())?;
                 request.status = "expired".into();
-                report_audit(&self.base, "expire", &grant.path, mode);
+                report_audit(&self.base, "expire", &grant.path, mode, None);
                 Ok(json!({
                     "status": "expired",
                     "decision": "timed_out",
@@ -327,8 +333,8 @@ impl Server {
     }
 }
 
-fn report_audit(base: &Path, action: &str, path: &Path, mode: GrantMode) {
-    if let Err(error) = audit::record(base, action, path, Some(mode), "user", None) {
+fn report_audit(base: &Path, action: &str, path: &Path, mode: GrantMode, detail: Option<&str>) {
+    if let Err(error) = audit::record(base, action, path, Some(mode), "user", detail) {
         eprintln!("warning: could not write the audit log: {error}");
     }
 }

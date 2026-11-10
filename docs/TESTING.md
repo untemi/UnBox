@@ -73,6 +73,8 @@ Cover:
 - the approval dialog text names the path, mode, and reason
 - only one approval dialog can be open
 - clicking Approve applies the grant and clicking Deny changes nothing
+- a denial with a reason stores and returns the reason
+- a denial without a reason stores no reason
 - `unbox grant add` without a click times out and applies nothing
 - a direct helper call without a click times out and applies nothing
 - `wtype` on a real display approves a zenity question dialog (this is a

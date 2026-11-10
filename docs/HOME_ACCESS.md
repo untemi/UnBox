@@ -139,7 +139,8 @@ The agent can request more access at any time while the session is running. The 
 3. The user clicks Approve or Deny. The MCP has no approval argument.
 4. On Approve, the helper applies the grant to the running session, the MCP
    marks the request `approved`, and the app sees the path without a restart.
-   On Deny, the request becomes `denied` and nothing is mounted.
+   On Deny, the request becomes `denied` and nothing is mounted. The deny flow
+   accepts an optional reason, and the reason is shown to the agent.
 5. The `grants` tool lists the result.
 
 `unbox grant add` and the hidden helper use the same dialog. There is no

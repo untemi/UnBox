@@ -27,6 +27,8 @@ pub struct AccessRequest {
     pub mode: GrantMode,
     pub reason: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_reason: Option<String>,
 }
 
 pub struct ApprovalLock {
@@ -71,6 +73,34 @@ pub fn try_approval_lock(base: &Path) -> Result<Option<ApprovalLock>> {
 pub fn set_status(base: &Path, path: &Path, mode: Option<GrantMode>, status: &str) -> Result<()> {
     let _lock = session::lock(base)?;
     mark_status_unlocked(base, path, mode, status)
+}
+
+/// Mark matching requests denied and store the user's optional reason.
+pub fn deny(base: &Path, path: &Path, mode: Option<GrantMode>, reason: Option<&str>) -> Result<()> {
+    let _lock = session::lock(base)?;
+    deny_unlocked(base, path, mode, reason)
+}
+
+/// Same as [`deny`], but the caller must already hold the session lock.
+pub fn deny_unlocked(
+    base: &Path,
+    path: &Path,
+    mode: Option<GrantMode>,
+    reason: Option<&str>,
+) -> Result<()> {
+    let mut requests = list(base)?;
+    let mut changed = false;
+    for request in &mut requests {
+        if request.path == path && mode.is_none_or(|mode| request.mode == mode) {
+            request.status = "denied".into();
+            request.deny_reason = reason.map(str::to_string);
+            changed = true;
+        }
+    }
+    if changed {
+        write(base, &requests)?;
+    }
+    Ok(())
 }
 
 pub fn list(base: &Path) -> Result<Vec<AccessRequest>> {
@@ -121,6 +151,7 @@ pub fn add(base: &Path, path: &Path, mode: GrantMode, reason: &str) -> Result<Ac
         mode,
         reason,
         status: "pending".into(),
+        deny_reason: None,
     };
     requests.push(request.clone());
     write(base, &requests)?;
@@ -299,6 +330,18 @@ mod tests {
     }
 
     #[test]
+    fn deny_reason_is_stored_and_optional() {
+        let base = base();
+        let path = std::path::Path::new("/home/u/project");
+        add(&base, path, GrantMode::Write, "build").unwrap();
+        super::deny_unlocked(&base, path, Some(GrantMode::Write), Some("not needed")).unwrap();
+        let requests = list(&base).unwrap();
+        assert_eq!(requests[0].status, "denied");
+        assert_eq!(requests[0].deny_reason.as_deref(), Some("not needed"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn reasons_are_bounded_and_single_line() {
         assert_eq!(sanitize_reason("  ok\nnow  "), "ok now");
         let long = "x".repeat(MAX_PENDING * 1000);
@@ -314,6 +357,7 @@ mod tests {
             mode: GrantMode::Write,
             reason: "build".into(),
             status: "pending".into(),
+            deny_reason: None,
         };
         let text = serde_json::to_string(&request).unwrap();
         assert!(text.contains("\"status\":\"pending\""));

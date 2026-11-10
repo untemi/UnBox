@@ -19,7 +19,7 @@ pub enum Error {
     #[error("protocol error: {0}")]
     Protocol(String),
     #[error("the user denied the access request")]
-    ApprovalDenied,
+    ApprovalDenied { reason: Option<String> },
     #[error("the access request timed out")]
     ApprovalTimedOut,
     #[error("another approval dialog is already open")]

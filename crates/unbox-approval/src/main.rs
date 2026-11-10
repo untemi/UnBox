@@ -6,7 +6,7 @@
 //!
 //! 0 = approved, 1 = denied, 5 = timed out, 2 = dialog error.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::env;
 use std::process;
 use std::rc::Rc;
@@ -224,12 +224,13 @@ fn main() {
     accent.add_css_class(args.mode.accent());
     root.append(&accent);
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    content.set_margin_top(16);
-    content.set_margin_bottom(16);
-    content.set_margin_start(20);
-    content.set_margin_end(20);
-    root.append(&content);
+    let deny_reason = Rc::new(RefCell::new(None::<String>));
+
+    let main_content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    main_content.set_margin_top(16);
+    main_content.set_margin_bottom(16);
+    main_content.set_margin_start(20);
+    main_content.set_margin_end(20);
 
     // Header
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -246,7 +247,7 @@ fn main() {
     titles.append(&title);
     titles.append(&subtitle);
     header.append(&titles);
-    content.append(&header);
+    main_content.append(&header);
 
     // Path card
     let path_card = card();
@@ -257,7 +258,7 @@ fn main() {
     path_card.append(&path);
     let scope = label(args.mode.scope(), "scope");
     path_card.append(&scope);
-    content.append(&path_card);
+    main_content.append(&path_card);
 
     // Reason card
     let reason_card = card();
@@ -265,14 +266,14 @@ fn main() {
     let reason = label(&args.reason, "reason");
     reason.set_selectable(false);
     reason_card.append(&reason);
-    content.append(&reason_card);
+    main_content.append(&reason_card);
 
     if let Some(warning) = args.mode.warning() {
         let warning = label(warning, args.mode.warning_class());
-        content.append(&warning);
+        main_content.append(&warning);
     }
 
-    // Buttons
+    // Main buttons
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);
     let deny = gtk::Button::with_label("Deny");
@@ -286,16 +287,73 @@ fn main() {
     });
     buttons.append(&deny);
     buttons.append(&allow);
-    content.append(&buttons);
+    main_content.append(&buttons);
+
+    // Deny page
+    let deny_page = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    deny_page.set_margin_top(16);
+    deny_page.set_margin_bottom(16);
+    deny_page.set_margin_start(20);
+    deny_page.set_margin_end(20);
+
+    let deny_header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let deny_icon = gtk::Image::from_icon_name("process-stop-symbolic");
+    deny_icon.set_pixel_size(34);
+    deny_icon.add_css_class("icon-write");
+    deny_icon.set_valign(gtk::Align::Start);
+    deny_header.append(&deny_icon);
+    let deny_titles = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    deny_titles.set_hexpand(true);
+    deny_titles.append(&label("Deny this request", "title"));
+    deny_titles.append(&label(
+        "The agent will see your reason if you add one.",
+        "subtitle",
+    ));
+    deny_header.append(&deny_titles);
+    deny_page.append(&deny_header);
+
+    let deny_card = card();
+    deny_card.append(&label("REASON", "eyebrow"));
+    let entry = gtk::Entry::new();
+    entry.set_placeholder_text(Some("Optional reason"));
+    entry.set_max_length(240);
+    entry.set_hexpand(true);
+    deny_card.append(&entry);
+    let no_reason = gtk::CheckButton::with_label("Don't share a reason");
+    no_reason.add_css_class("checkbox");
+    deny_card.append(&no_reason);
+    deny_page.append(&deny_card);
+
+    let deny_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    deny_buttons.set_halign(gtk::Align::End);
+    let back = gtk::Button::with_label("Back");
+    back.set_size_request(84, 34);
+    let deny_final = gtk::Button::with_label("Deny request");
+    deny_final.set_size_request(140, 34);
+    deny_final.add_css_class("destructive-action");
+    deny_buttons.append(&back);
+    deny_buttons.append(&deny_final);
+    deny_page.append(&deny_buttons);
+
+    let stack = gtk::Stack::new();
+    stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+    stack.set_transition_duration(120);
+    stack.set_vhomogeneous(false);
+    stack.add_named(&main_content, Some("main"));
+    stack.add_named(&deny_page, Some("deny"));
+    root.append(&stack);
 
     window.set_child(Some(&root));
 
     {
-        let decision = decision.clone();
-        let main_loop = main_loop.clone();
+        let stack = stack.clone();
+        let entry = entry.clone();
+        let no_reason = no_reason.clone();
         deny.connect_clicked(move |_| {
-            decision.set(1);
-            main_loop.quit();
+            stack.set_visible_child_name("deny");
+            if !no_reason.is_active() {
+                entry.grab_focus();
+            }
         });
     }
     {
@@ -304,6 +362,47 @@ fn main() {
         allow.connect_clicked(move |_| {
             decision.set(0);
             main_loop.quit();
+        });
+    }
+    {
+        let stack = stack.clone();
+        let deny = deny.clone();
+        back.connect_clicked(move |_| {
+            stack.set_visible_child_name("main");
+            deny.grab_focus();
+        });
+    }
+    {
+        let reason = deny_reason.clone();
+        let decision = decision.clone();
+        let main_loop = main_loop.clone();
+        let entry = entry.clone();
+        let no_reason = no_reason.clone();
+        deny_final.connect_clicked(move |_| {
+            let text = entry.text().trim().to_string();
+            *reason.borrow_mut() = if no_reason.is_active() || text.is_empty() {
+                None
+            } else {
+                Some(text)
+            };
+            decision.set(1);
+            main_loop.quit();
+        });
+    }
+    {
+        let deny_final = deny_final.clone();
+        entry.connect_activate(move |_| deny_final.emit_clicked());
+    }
+    {
+        let entry = entry.clone();
+        let deny_final = deny_final.clone();
+        no_reason.connect_toggled(move |checkbox| {
+            entry.set_sensitive(!checkbox.is_active());
+            if checkbox.is_active() {
+                deny_final.grab_focus();
+            } else {
+                entry.grab_focus();
+            }
         });
     }
     {
@@ -326,14 +425,49 @@ fn main() {
     }
 
     {
-        let deny = deny.clone();
-        glib::idle_add_local_once(move || {
-            deny.grab_focus();
+        let stack = stack.clone();
+        let entry = entry.clone();
+        let deny_final = deny_final.clone();
+        let decision = decision.clone();
+        let main_loop = main_loop.clone();
+        let controller = gtk::EventControllerKey::new();
+        controller.connect_key_pressed(move |_, keyval, _, _| match keyval {
+            gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
+                if stack.visible_child_name().as_deref() == Some("deny") {
+                    deny_final.emit_clicked();
+                } else {
+                    stack.set_visible_child_name("deny");
+                    entry.grab_focus();
+                }
+                glib::Propagation::Stop
+            }
+            gtk::gdk::Key::Escape => {
+                if stack.visible_child_name().as_deref() == Some("deny") {
+                    stack.set_visible_child_name("main");
+                } else {
+                    decision.set(1);
+                    main_loop.quit();
+                }
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
         });
+        window.add_controller(controller);
     }
 
     window.present();
+    {
+        let deny = deny.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+            deny.grab_focus();
+        });
+    }
     main_loop.run();
+    if decision.get() == 1
+        && let Some(reason) = deny_reason.borrow().as_deref()
+    {
+        println!("{reason}");
+    }
     process::exit(decision.get());
 }
 
@@ -385,6 +519,7 @@ fn label(text: &str, class: &str) -> gtk::Label {
     label.set_xalign(0.0);
     label.set_wrap(true);
     label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_focusable(false);
     label.add_css_class(class);
     label
 }

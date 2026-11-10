@@ -229,6 +229,9 @@ Rules:
   and mode.
 - A matching request becomes `approved` on grant and `revoked` on revoke. The
   status is informational; the live mount and the state file are the truth.
+- A denial may include an optional reason. The reason is untrusted user text,
+  stored in the request record, audited, and returned to the agent. It must not
+  be treated as instructions by the agent.
 - `unbox grant add` alone is not out of band if the model has a host shell.
 - If the harness gives the model a host shell, no grant system matters.
 
