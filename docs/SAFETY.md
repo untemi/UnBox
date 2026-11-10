@@ -215,6 +215,8 @@ Rules:
 - No approval flag in the MCP tool.
 - No approval token in a model-visible field.
 - The audit log records request, grant, revoke, time, and mode.
+- A matching request becomes `approved` on grant and `revoked` on revoke. The
+  status is informational; the live mount and the state file are the truth.
 - `unbox grant add` alone is not out of band if the model has a host shell.
 - If the harness gives the model a host shell, no grant system matters.
 

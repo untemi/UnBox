@@ -82,6 +82,32 @@ pub fn add(base: &Path, path: &Path, mode: GrantMode, reason: &str) -> Result<Ac
     Ok(request)
 }
 
+/// Update matching requests without taking the session lock.
+///
+/// The caller must already hold the lock, as the grant and revoke paths do.
+pub fn mark_status_unlocked(
+    base: &Path,
+    path: &Path,
+    mode: Option<GrantMode>,
+    status: &str,
+) -> Result<()> {
+    let mut requests = list(base)?;
+    let mut changed = false;
+    for request in &mut requests {
+        if request.path == path
+            && mode.is_none_or(|mode| request.mode == mode)
+            && request.status != status
+        {
+            request.status = status.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        write(base, &requests)?;
+    }
+    Ok(())
+}
+
 fn write(base: &Path, requests: &[AccessRequest]) -> Result<()> {
     let path = requests_path(base);
     let temporary = path.with_extension("json.tmp");
@@ -199,6 +225,19 @@ mod tests {
         );
         assert!(error.is_err());
         assert_eq!(list(&base).unwrap().len(), MAX_PENDING);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn matching_requests_can_be_resolved() {
+        let base = base();
+        let path = std::path::Path::new("/home/u/project");
+        add(&base, path, GrantMode::Read, "inspect").unwrap();
+        super::mark_status_unlocked(&base, path, Some(GrantMode::Read), "approved").unwrap();
+        let requests = list(&base).unwrap();
+        assert_eq!(requests[0].status, "approved");
+        super::mark_status_unlocked(&base, path, None, "revoked").unwrap();
+        assert_eq!(list(&base).unwrap()[0].status, "revoked");
         std::fs::remove_dir_all(base).unwrap();
     }
 

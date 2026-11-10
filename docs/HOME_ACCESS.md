@@ -140,6 +140,8 @@ The agent can request more access at any time while the session is running. The 
 7. The CLI writes the updated state; the app sees the new path without a restart.
 
 Pending requests are capped at five. The reason is shown as untrusted model text.
+A request moves to `approved` when a matching grant is added and to `revoked`
+when that grant is removed. A request that the user ignores stays `pending`.
 
 A live grant may be added under an existing grant; the deeper mount wins. Adding
 a parent grant over an existing nested grant is rejected, because it would

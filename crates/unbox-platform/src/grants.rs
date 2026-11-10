@@ -28,6 +28,7 @@ use unbox_core::{Error, Grant, GrantMode, Result, SessionState};
 
 use crate::audit;
 use crate::bwrap::GUARDS;
+use crate::requests;
 use crate::session;
 
 pub struct GrantJob {
@@ -118,6 +119,9 @@ pub fn add(base: &Path, grant: Grant) -> Result<SessionState> {
         let _ = run_remove_helper(&detach);
         return Err(error);
     }
+    if let Err(error) = requests::mark_status_unlocked(base, &path, Some(mode), "approved") {
+        eprintln!("warning: could not update the pending request: {error}");
+    }
     report_audit(base, "grant", &path, Some(mode));
     Ok(state)
 }
@@ -151,6 +155,9 @@ pub fn revoke(base: &Path, path: &Path) -> Result<SessionState> {
         .grants
         .retain(|grant| grant.path != wanted && !prefix(&wanted, &grant.path));
     session::write_state(base, &state)?;
+    if let Err(error) = requests::mark_status_unlocked(base, &wanted, None, "revoked") {
+        eprintln!("warning: could not update the pending request: {error}");
+    }
     report_audit(base, "revoke", &wanted, mode);
     Ok(state)
 }
