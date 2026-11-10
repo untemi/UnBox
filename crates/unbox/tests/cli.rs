@@ -1,0 +1,240 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+fn base() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("unbox-cli-{}-{nanos:x}", std::process::id()))
+}
+
+fn run(args: &[&str], base: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_unbox"))
+        .args(args)
+        .env("AGENT_SANDBOX_BASE", base)
+        .output()
+        .expect("run unbox")
+}
+
+fn json(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).expect("valid JSON")
+}
+
+fn tool_available(name: &str, args: &[&str]) -> bool {
+    Command::new(name)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn start(base: &Path, extra: &[&str]) -> Value {
+    let mut args = vec!["start", "--res", "640x480"];
+    args.extend_from_slice(extra);
+    let output = run(&args, base);
+    assert!(
+        output.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    json(&output.stdout)
+}
+
+fn stop(base: &Path) {
+    let _ = run(&["stop"], base);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn status_without_session_is_false() {
+    let base = base();
+    let output = run(&["status"], &base);
+    assert!(output.status.success());
+    let value = json(&output.stdout);
+    assert_eq!(value["running"], false);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn grant_list_without_session_is_empty() {
+    let base = base();
+    let output = run(&["grant", "list"], &base);
+    assert!(output.status.success());
+    let value = json(&output.stdout);
+    assert_eq!(value["grants"].as_array().unwrap().len(), 0);
+    assert_eq!(value["requests"].as_array().unwrap().len(), 0);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn stop_without_session_is_false() {
+    let base = base();
+    let output = run(&["stop"], &base);
+    assert!(output.status.success());
+    assert_eq!(json(&output.stdout)["stopped"], false);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn exec_and_windows_without_session_fail_cleanly() {
+    let base = base();
+    let exec = run(&["exec", "true"], &base);
+    assert!(!exec.status.success());
+    let windows = run(&["windows"], &base);
+    assert!(!windows.status.success());
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn mcp_lists_the_control_tools() {
+    let base = base();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_unbox"))
+        .arg("mcp")
+        .env("AGENT_SANDBOX_BASE", &base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("mcp");
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().expect("stdin");
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}"
+        )
+        .unwrap();
+    }
+    child.stdin.take();
+    let output = child.wait_with_output().expect("mcp output");
+    assert!(
+        output.status.success(),
+        "mcp failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response = json(output.stdout.split(|byte| *byte == b'\n').next().unwrap());
+    let tools = response["result"]["tools"].as_array().expect("tools");
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for name in [
+        "sandbox_status",
+        "sandbox_start",
+        "sandbox_stop",
+        "sandbox_exec",
+        "windows",
+        "screenshot",
+        "move",
+        "click",
+        "type",
+        "key",
+        "copy_in",
+        "copy_out",
+        "grants",
+        "request_access",
+    ] {
+        assert!(names.contains(&name), "missing tool {name}");
+    }
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn start_status_stop_lifecycle() {
+    if !tool_available("bwrap", &["--version"]) || !tool_available("sway", &["--version"]) {
+        eprintln!("skipping: bwrap or sway is unavailable");
+        return;
+    }
+    let base = base();
+    let state = start(&base, &[]);
+    assert_eq!(state["running"], true);
+    let pid = state["pid"].as_u64().expect("pid");
+    let state_path = base.join("session.json");
+    let mode = fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "state file must be 0600");
+
+    let status = run(&["status"], &base);
+    assert!(status.status.success());
+    assert_eq!(json(&status.stdout)["running"], true);
+
+    let second = run(&["start"], &base);
+    assert!(!second.status.success(), "second start must fail");
+
+    let stopped = run(&["stop"], &base);
+    assert!(stopped.status.success());
+    assert_eq!(json(&stopped.stdout)["stopped"], true);
+    assert!(!state_path.exists());
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn allow_32bit_is_persisted() {
+    if !tool_available("bwrap", &["--version"]) || !tool_available("sway", &["--version"]) {
+        eprintln!("skipping: bwrap or sway is unavailable");
+        return;
+    }
+    let base = base();
+    start(&base, &["--allow-32bit"]);
+    let status = run(&["status"], &base);
+    let value = json(&status.stdout);
+    assert_eq!(value["allow_32bit"], true);
+    stop(&base);
+}
+
+#[test]
+fn exec_windows_and_screenshot() {
+    for tool in ["bwrap", "sway", "foot"] {
+        if !tool_available(tool, &["--version"]) {
+            eprintln!("skipping: {tool} is unavailable");
+            return;
+        }
+    }
+    if !tool_available("grim", &["-v"]) {
+        eprintln!("skipping: grim is unavailable");
+        return;
+    }
+    if !tool_available("foot", &["--version"]) {
+        eprintln!("skipping: foot is unavailable");
+        return;
+    }
+    let base = base();
+    start(&base, &[]);
+    let exec = run(&["exec", "foot"], &base);
+    assert!(
+        exec.status.success(),
+        "exec failed: {}",
+        String::from_utf8_lossy(&exec.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut found = false;
+    while Instant::now() < deadline {
+        let windows = run(&["windows"], &base);
+        if windows.status.success() {
+            let value = json(&windows.stdout);
+            if value.as_array().is_some_and(|windows| !windows.is_empty()) {
+                found = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(found, "foot did not produce a window");
+    let shot = base.join("shot.png");
+    let output = run(&["shot", "--format", "png", shot.to_str().unwrap()], &base);
+    assert!(
+        output.status.success(),
+        "shot failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = fs::read(&shot).expect("screenshot");
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    stop(&base);
+}

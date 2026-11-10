@@ -254,6 +254,9 @@ pub fn load(base: &Path) -> Result<Option<SessionState>> {
 }
 
 pub fn stop(base: &Path) -> Result<bool> {
+    if !state_path(base).exists() {
+        return Ok(false);
+    }
     let _lock = lock(base)?;
     let Some(state) = load(base)? else {
         return Ok(false);
