@@ -17,12 +17,7 @@ tar -czf UnBox-1.0.0-x86_64-linux.tar.gz \
 sha256sum UnBox-1.0.0-src.tar.gz UnBox-1.0.0-x86_64-linux.tar.gz
 ```
 
-Release checksums:
-
-```text
-85af6110f0c44c1b4c85e1c8121bf93266db4d2cd64205895989c0615a0bae18  UnBox-1.0.0-src.tar.gz
-a202b5203e1d5440457f7b1a4a5fea5a9af1d5ad31f055d376934a04de57f37b  UnBox-1.0.0-x86_64-linux.tar.gz
-```
+Checksums are published next to the artifacts in `SHA256SUMS`.
 
 The binary archive contains:
 
