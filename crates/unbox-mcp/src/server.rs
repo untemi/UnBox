@@ -243,6 +243,7 @@ impl Server {
         match name {
             "sandbox_status" => self.status().map(text),
             "sandbox_start" => self.start(arguments).map(text),
+            "sandbox_restart" => self.restart(arguments).map(text),
             "sandbox_stop" => self.stop().map(text),
             "sandbox_attach" => self.attach().map(text),
             "sandbox_exec" => self.exec(arguments).map(text),
@@ -301,6 +302,9 @@ impl Server {
                     "gpu": state.gpu,
                     "net": state.net,
                     "allow32Bit": state.allow_32bit,
+                    "allow32BitHint": (!state.allow_32bit).then_some(
+                        "32-bit apps are killed by seccomp; restart with allow_32bit=true"
+                    ),
                     "grants": state.grants,
                     "pointer": self.pointer_position().ok(),
                     "focused": focused.map(|window| window.title),
@@ -421,6 +425,48 @@ impl Server {
         Ok(value)
     }
 
+    fn restart(&self, arguments: &Value) -> Result<Value, String> {
+        let resolution = match arguments.get("res") {
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or_else(|| "res must be a string".to_string())?
+                    .parse::<Resolution>()
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
+        let optional_bool = |key: &str| -> Result<Option<bool>, String> {
+            arguments
+                .get(key)
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or_else(|| format!("{key} must be a boolean"))
+                })
+                .transpose()
+        };
+        let state = session::restart(
+            &self.base,
+            &session::RestartOptions {
+                resolution,
+                gpu: optional_bool("gpu")?,
+                net: optional_bool("net")?,
+                allow_32bit: optional_bool("allow_32bit")?,
+                strict_home: optional_bool("strict_home")?,
+                hide_system_paths: optional_bool("hide_system_paths")?,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let mut value = serde_json::to_value(&state).map_err(|error| error.to_string())?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("restarted".into(), json!(true));
+            object.insert("grantsPreserved".into(), json!(state.grants.len()));
+            add_state_compat(object, &state, self.pointer_position().ok());
+        }
+        Ok(value)
+    }
+
     fn stop(&self) -> Result<Value, String> {
         let stopped = session::stop(&self.base).map_err(|error| error.to_string())?;
         Ok(json!({"stopped": stopped}))
@@ -432,16 +478,94 @@ impl Server {
             .and_then(Value::as_str)
             .filter(|command| !command.trim().is_empty())
             .ok_or_else(|| "command is required".to_string())?;
+        let capture = bool_arg(arguments, "capture", false)?;
+        let timeout_ms = uint_arg(arguments, "timeout_ms", 30_000, 100, 300_000)?;
         let state = self.live_state()?;
         let socket = state
             .sway_sock
             .clone()
             .ok_or_else(|| "state has no Sway socket".to_string())?;
-        unbox_platform::sway::SwayClient::connect(socket)
-            .map_err(|error| error.to_string())?
-            .exec(command)
+        let client =
+            unbox_platform::sway::SwayClient::connect(socket).map_err(|error| error.to_string())?;
+        if !capture {
+            client
+                .exec_shell(command)
+                .map_err(|error| error.to_string())?;
+            return Ok(json!({"ok": true, "command": command, "captured": false}));
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let id = format!("{}-{nanos:x}", std::process::id());
+        let script_name = format!(".unbox-exec-{id}.sh");
+        let out_name = format!(".unbox-exec-{id}.out");
+        let err_name = format!(".unbox-exec-{id}.err");
+        let status_name = format!(".unbox-exec-{id}.status");
+        let script = state.paths.input.join(&script_name);
+        fs::write(&script, command)
+            .map_err(|error| format!("could not stage the command: {error}"))?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644))
+            .map_err(|error| format!("could not stage the command: {error}"))?;
+        let runner_name = format!(".unbox-exec-{id}.run.sh");
+        let runner = state.paths.input.join(&runner_name);
+        let seconds = timeout_ms.div_ceil(1000).max(1);
+        fs::write(
+            &runner,
+            format!(
+                "#!/bin/sh\ntimeout {seconds} sh /tmp/in/{script_name} > /tmp/out/{out_name} 2> /tmp/out/{err_name}\necho $? > /tmp/out/{status_name}\n"
+            ),
+        )
+        .map_err(|error| format!("could not stage the command: {error}"))?;
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o644))
+            .map_err(|error| format!("could not stage the command: {error}"))?;
+        client
+            .exec(&format!("sh /tmp/in/{runner_name}"))
             .map_err(|error| error.to_string())?;
-        Ok(json!({"ok": true, "command": command}))
+        let status_path = state.paths.out.join(&status_name);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms + 3_000);
+        while Instant::now() < deadline && !status_path.exists() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let stdout = read_limited(&state.paths.out.join(&out_name), 1024 * 1024);
+        let stderr = read_limited(&state.paths.out.join(&err_name), 1024 * 1024);
+        let status = fs::read_to_string(&status_path).ok();
+        let _ = fs::remove_file(&script);
+        let _ = fs::remove_file(&runner);
+        let _ = fs::remove_file(state.paths.out.join(&out_name));
+        let _ = fs::remove_file(state.paths.out.join(&err_name));
+        let _ = fs::remove_file(&status_path);
+        let Some(status) = status else {
+            return Ok(json!({
+                "ok": false,
+                "captured": true,
+                "timedOut": true,
+                "stdout": stdout,
+                "stderr": stderr,
+                "note": "the command is still running or the shell did not report a status",
+            }));
+        };
+        let exit_code = status.trim().parse::<i32>().unwrap_or(-1);
+        let timed_out = exit_code == 124;
+        let mut value = json!({
+            "ok": exit_code == 0 && !timed_out,
+            "captured": true,
+            "timedOut": timed_out,
+            "exitCode": exit_code,
+            "stdout": stdout,
+            "stderr": stderr,
+        });
+        if !state.allow_32bit
+            && matches!(exit_code, 159 | 137)
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert(
+                "hint".into(),
+                json!("the command was killed; 32-bit execution is disabled by seccomp. Restart with allow_32bit=true if this is a 32-bit app."),
+            );
+        }
+        Ok(value)
     }
 
     fn log(&self, arguments: &Value) -> Result<Value, String> {
@@ -1927,7 +2051,7 @@ impl Server {
                 if command.contains('\0') {
                     return Err("command must not contain NUL".into());
                 }
-                let wait = uint_arg(arguments, "wait_ms", 0, 0, 60_000)?;
+                let wait = uint_arg(arguments, "wait_ms", 0, 0, 120_000)?;
                 let expected = launch_expected(command);
                 let info_only = launch_is_info_only(command);
                 let before: Vec<_> = client.windows().map_err(|error| error.to_string())?;
@@ -1977,9 +2101,28 @@ impl Server {
                         }
                     }
                     if Instant::now() >= deadline {
-                        return Err(format!(
-                            "launch_failed: no window after {wait} ms; the command may not exist, exited immediately, or was masked"
-                        ));
+                        thread::sleep(Duration::from_millis(750));
+                        let windows = client.windows().map_err(|error| error.to_string())?;
+                        if let Some(window) = windows.iter().find(|window| {
+                            !before_ids.contains(&window.id.0)
+                                && matches_window(window, app_id, title)
+                                && launch_matches(window, &expected)
+                        }) {
+                            return Ok(json!({
+                                "ok": true,
+                                "window": window,
+                                "verified": true,
+                                "existing": false,
+                                "late": true,
+                            }));
+                        }
+                        let mut message = format!(
+                            "launch_failed: no window after {wait} ms; the command may not exist, exited immediately, or was masked. Call windows before retrying, a late window is possible."
+                        );
+                        if !state.allow_32bit {
+                            message.push_str(" If this is a 32-bit app, restart with allow_32bit=true; 32-bit execution is disabled by seccomp.");
+                        }
+                        return Err(message);
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -2214,6 +2357,15 @@ impl Server {
             .map(|value| value.as_bool().ok_or("write_guards must be a boolean"))
             .transpose()?
             .unwrap_or(true);
+        let timeout_seconds = uint_arg(arguments, "timeout_seconds", 300, 5, 3600)?;
+        let tmpfs_size_mb = if mode == GrantMode::Tmpfs {
+            Some(uint_arg(arguments, "tmpfs_size_mb", 4096, 64, 65_536)?)
+        } else {
+            if arguments.get("tmpfs_size_mb").is_some() {
+                return Err("tmpfs_size_mb only applies to mode=tmpfs".into());
+            }
+            None
+        };
 
         let path = PathBuf::from(path);
         if !path.is_absolute() {
@@ -2224,7 +2376,8 @@ impl Server {
             .map_err(|error| format!("path does not exist: {}: {error}", path.display()))?;
         let grant = Grant::new(canonical, mode)
             .map_err(|error| error.to_string())?
-            .with_guards(write_guards);
+            .with_guards(write_guards)
+            .with_tmpfs_size_mb(tmpfs_size_mb);
         let home = std::env::var_os("HOME").map(PathBuf::from);
         match home {
             Some(home) if !grant.path.starts_with(&home) || grant.path == home => {
@@ -2238,8 +2391,15 @@ impl Server {
         }
 
         let warning = grant_warning(&grant.path, mode, write_guards);
-        let mut request = requests::add(&self.base, &grant.path, mode, reason)
-            .map_err(|error| error.to_string())?;
+        let mut request = requests::add_with_options(
+            &self.base,
+            &grant.path,
+            mode,
+            reason,
+            tmpfs_size_mb,
+            timeout_seconds,
+        )
+        .map_err(|error| error.to_string())?;
         audit::record(
             &self.base,
             "request",
@@ -2280,8 +2440,15 @@ impl Server {
 
         let decision_grant = Grant::new(grant.path.clone(), mode)
             .map_err(|error| error.to_string())?
-            .with_guards(write_guards);
-        match live_grants::add_requested(&self.base, decision_grant, reason, &request.id) {
+            .with_guards(write_guards)
+            .with_tmpfs_size_mb(tmpfs_size_mb);
+        match live_grants::add_requested(
+            &self.base,
+            decision_grant,
+            reason,
+            &request.id,
+            timeout_seconds,
+        ) {
             Ok(state) => {
                 let applied = state
                     .grants
@@ -2296,6 +2463,8 @@ impl Server {
                     "applied": true,
                     "request": request,
                     "grant": applied,
+                    "tmpfsSizeMb": tmpfs_size_mb,
+                    "timeoutSeconds": timeout_seconds,
                     "warning": warning,
                     "note": "The user clicked Approve in the desktop dialog.",
                 }))
@@ -2438,6 +2607,7 @@ fn add_state_compat(
             state.resolution.width, state.resolution.height
         )),
     );
+    object.insert("allow32Bit".into(), json!(state.allow_32bit));
     object.insert("out".into(), json!(state.paths.out));
     object.insert("in".into(), json!(state.paths.input));
     object.insert("work".into(), json!(state.paths.work));
@@ -2642,6 +2812,19 @@ fn grant_warning(path: &Path, mode: GrantMode, write_guards: bool) -> Option<Str
         .map(|_| {
             "this path may contain credentials or secrets; grant only what the task needs".into()
         })
+}
+
+fn read_limited(path: &std::path::Path, limit: usize) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let truncated = bytes.len() > limit;
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(limit)]).to_string();
+    if truncated {
+        format!("{text}\n... truncated")
+    } else {
+        text
+    }
 }
 
 fn classify_error(error: &str) -> String {

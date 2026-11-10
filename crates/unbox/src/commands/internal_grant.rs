@@ -34,6 +34,10 @@ pub enum InternalGrantAction {
         #[arg(long)]
         no_guards: bool,
         #[arg(long)]
+        tmpfs_size_mb: Option<u64>,
+        #[arg(long, default_value = "300")]
+        timeout_seconds: u64,
+        #[arg(long)]
         base: PathBuf,
         #[arg(long, default_value = "manual grant")]
         reason: String,
@@ -62,6 +66,8 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
             scratch,
             mode,
             no_guards,
+            tmpfs_size_mb,
+            timeout_seconds,
             base,
             reason,
             request_id,
@@ -77,6 +83,8 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
                 scratch,
                 mode,
                 guards: !no_guards,
+                tmpfs_size_mb,
+                timeout_seconds,
                 reason: reason.clone(),
                 request_id: request_id.clone(),
             };
@@ -94,11 +102,13 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
                     .unwrap_or(0),
                 path: job.target.clone(),
                 mode,
+                tmpfs_size_mb,
                 reason,
+                timeout_seconds,
                 status: "pending".into(),
                 deny_reason: None,
             };
-            match approval::ask(&request) {
+            match approval::ask_with_timeout(&request, timeout_seconds) {
                 approval::Decision::Approved => grants::apply_job(&job)?,
                 approval::Decision::Denied { reason } => {
                     if let Some(reason) = reason {

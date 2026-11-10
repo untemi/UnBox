@@ -46,6 +46,20 @@ pub fn register(registry: &mut ToolRegistry) {
                     "type": "boolean",
                     "default": true,
                     "description": "Keep hooks, editor tasks, and direnv read-only inside a write grant. false disables these guards and is shown as a warning."
+                },
+                "tmpfs_size_mb": {
+                    "type": "integer",
+                    "minimum": 64,
+                    "maximum": 65536,
+                    "default": 4096,
+                    "description": "Temporary space for a tmpfs grant. Only valid for mode=tmpfs. Default 4096 MiB."
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "maximum": 3600,
+                    "default": 300,
+                    "description": "How long the approval dialog stays open. Default 300 seconds."
                 }
             }
         }),

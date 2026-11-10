@@ -59,10 +59,10 @@ verification command. An unchecked item is not verified on this host.
 - [x] `unbox mcp` subcommand.
 - [x] Lifecycle, resolution, exec, log, windows, wait, window, app, observe,
   screenshot, files, clipboard, input, grants, request_access, guide.
-- [x] 31 tools are registered.
+- [x] 32 tools are registered.
 - [x] Exact 24-tool Python parity by name and meaning, plus 7 Rust additions:
-  `sandbox_attach`, `windows`, `wait_window`, `sandbox_exec`, `sandbox_log`,
-  `set_value`, and `run`.
+  `sandbox_attach`, `sandbox_restart`, `windows`, `wait_window`,
+  `sandbox_exec`, `sandbox_log`, `set_value`, and `run`.
 - [x] `observe` AX tree and refs.
 - [x] `set_value`.
 - [x] Text and element waits.
@@ -81,6 +81,13 @@ verification command. An unchecked item is not verified on this host.
 - [x] App close that terminates the process.
 - [x] `sandbox_attach` to a running session.
 - [x] Clipboard primary selection and MIME types.
+- [x] `sandbox_restart` preserves approved grants while changing flags.
+- [x] `sandbox_exec` capture mode with stdout, stderr, exit code, and timeout.
+- [x] Configurable tmpfs grant size, default 4096 MiB.
+- [x] Configurable approval timeout, default 300 seconds.
+- [x] App launch accepts up to 120 seconds, checks a late window, and hints at
+  `allow_32bit` on failure.
+- [x] `sandbox_status` exposes a 32-bit seccomp hint.
 - [x] Schemas are hand-written; `schemars` was not adopted. Recorded difference.
 - [x] Python `compute_use` suite against the Rust MCP, with harness adaptation.
 - [x] Python `fuzz` suite against the Rust MCP.
@@ -159,7 +166,7 @@ verification command. An unchecked item is not verified on this host.
   pointer and Rust virtual keyboard, no C input sidecar.
 - The plan says x32 is part of the filter tests. Shipped: x32 is always killed;
   `--allow-32bit` is i386 only.
-- The plan says 24 tools. Shipped: all 24 parity tools plus 7 additions.
+- The plan says 24 tools. Shipped: all 24 parity tools plus 8 additions.
 - The plan says `pass_env` is not an MCP input. Shipped: it is CLI-only.
 - Python smoke and compute_use expect the old `vptr`/`vkey` helpers and the
   Python CLI `script` command. The Rust tree has no helpers; a hidden

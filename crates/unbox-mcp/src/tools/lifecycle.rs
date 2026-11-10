@@ -40,6 +40,29 @@ pub fn register(registry: &mut ToolRegistry) {
     });
 
     registry.register(ToolSpec {
+        name: "sandbox_restart",
+        title: "Restart the sandbox",
+        description: "Stop and start the sandbox, preserving every grant already approved in this session. Use to change allow_32bit, gpu, net, resolution, strict_home, or hide_system_paths without repeating the approval dialogs.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "res": {"type": "string", "description": "New resolution. Keeps the old one when omitted."},
+                "gpu": {"type": "boolean", "description": "New GPU flag. Keeps the old value when omitted."},
+                "net": {"type": "boolean", "description": "New network flag. Keeps the old value when omitted."},
+                "allow_32bit": {"type": "boolean", "description": "New i386 seccomp flag. Keeps the old value when omitted."},
+                "strict_home": {"type": "boolean", "description": "New read-only scratch home flag. Keeps the old value when omitted."},
+                "hide_system_paths": {"type": "boolean", "description": "New larger hide-list flag. Keeps the old value when omitted."}
+            }
+        }),
+        annotations: ToolAnnotations {
+            title: "Restart the sandbox",
+            read_only_hint: false,
+            destructive_hint: true,
+            open_world_hint: false,
+        },
+    });
+
+    registry.register(ToolSpec {
         name: "sandbox_stop",
         title: "Stop sandbox",
         description: "Stop the running sandbox, kill its process group, and remove its work directory.",
@@ -68,12 +91,14 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(ToolSpec {
         name: "sandbox_exec",
         title: "Run a command in the sandbox",
-        description: "Run a shell command inside the sandbox through Sway exec. It is asynchronous: use windows or wait_window to verify the result.",
+        description: "Run a shell command inside the sandbox through Sway exec. By default it is asynchronous. Set capture=true to wait for completion and return stdout, stderr, and the exit code.",
         input_schema: json!({
             "type": "object",
             "required": ["command"],
             "properties": {
-                "command": {"type": "string", "description": "Shell command to run inside the sandbox."}
+                "command": {"type": "string", "description": "Shell command to run inside the sandbox."},
+                "capture": {"type": "boolean", "default": false, "description": "Wait for the command and capture its output."},
+                "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 300000, "default": 30000, "description": "Capture timeout. The command is stopped with timeout(1) when it expires."}
             }
         }),
         annotations: ToolAnnotations {

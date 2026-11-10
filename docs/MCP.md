@@ -1,7 +1,7 @@
 # MCP server
 
 `unbox mcp` is a stdio MCP server. It controls one headless Sway sandbox and
-exposes 31 tools: lifecycle, observation, windows and apps, input, files,
+exposes 32 tools: lifecycle, observation, windows and apps, input, files,
 clipboard, accessibility control, batches, and user-approved host access.
 
 ## Configuration
@@ -46,16 +46,25 @@ not instructions for the agent.
 | `sandbox_status` | none | Running, stale, session id, pids, resolution, flags, grants, pointer, focus, paths |
 | `sandbox_start` | `res`, `gpu`, `net`, `allow_32bit`, `strict_home`, `hide_system_paths` | New or attached session state |
 | `sandbox_attach` | none | Running session state, or `no_session` |
+| `sandbox_restart` | optional `res`, `gpu`, `net`, `allow_32bit`, `strict_home`, `hide_system_paths` | New session state, grants preserved |
 | `sandbox_stop` | none | `{"stopped": bool}` |
 | `resolution` | `value` as `WIDTHxHEIGHT` | New resolution and centered pointer |
-| `sandbox_exec` | `command` | `{"ok": true, "command"}` |
+| `sandbox_exec` | `command`, `capture`, `timeout_ms` | Fire-and-forget acknowledgement, or captured stdout, stderr, and exit code |
 | `sandbox_log` | `lines` 1 to 2000 | `{"path", "text"}` |
 
 `sandbox_start` attaches when a compatible session is already running. A
 different resolution or flag combination returns `already_running`.
-`sandbox_exec` runs through Sway exec and is asynchronous; use `app`,
-`wait_window`, `windows`, or `observe` to verify. The MCP does not accept
-`pass_env`; that is a CLI-only option.
+`sandbox_restart` stops and starts the session with the same grants and new
+flags. It is the way to change `allow_32bit`, `gpu`, `net`, `strict_home`, or
+`hide_system_paths` without repeating every approval dialog. It never adds a
+new grant.
+
+`sandbox_exec` runs through Sway exec. It is asynchronous by default; use
+`app`, `wait_window`, `windows`, or `observe` to verify. With `capture: true`
+it waits for completion, returns `stdout`, `stderr`, `exitCode`, and
+`timedOut`, and stops the command at `timeout_ms`. Captured output is limited
+to 1 MiB per stream. The MCP does not accept `pass_env`; that is a CLI-only
+option.
 
 ### Observation
 
@@ -91,10 +100,12 @@ is replaced atomically, never followed.
 | `window` | `action` list/focus/close/resize/float/tile/move/fullscreen, `id`, `app_id`, `title`, `width`, `height`, `x`, `y` | Window state |
 
 `app action=launch` with `wait_ms` verifies that a new window belongs to a
-process started in this sandbox. Single-instance reuse returns
-`existing: true` and `verified: false`. A command that only prints version or
-help information does not claim an existing window. `app action=close` closes
-the matching windows, then terminates matching sandbox processes.
+process started in this sandbox. `wait_ms` accepts up to 120 seconds. A short
+grace check runs after the deadline, so a window that appears just late is
+returned with `late: true`. Single-instance reuse returns `existing: true` and
+`verified: false`. A command that only prints version or help information does
+not claim an existing window. `app action=close` closes the matching windows,
+then terminates matching sandbox processes.
 
 `window` accepts an `id` or an `app_id`/`title` filter. Closing waits up to
 five seconds for the window to disappear. Resize tolerates the usual GTK
@@ -162,7 +173,7 @@ returns the completed steps.
 | Tool | Arguments | Result |
 |---|---|---|
 | `grants` | none | Active grants and pending requests |
-| `request_access` | `path`, `mode`, `reason`, `write_guards` | Decision, applied grant, warnings |
+| `request_access` | `path`, `mode`, `reason`, `write_guards`, `tmpfs_size_mb`, `timeout_seconds` | Decision, applied grant, warnings |
 
 `mode` is `read`, `write`, or `tmpfs`. The path must be inside the user's home
 directory. `request_access` opens the dialog and returns only after the user
@@ -174,6 +185,10 @@ Write grants keep `.git/hooks`, `.git/config`, `.envrc`, `.vscode`, and `.idea`
 read-only inside the grant. `write_guards: false` disables those guards for
 that request and adds a warning. Sensitive paths such as `~/.ssh`, `~/.gnupg`,
 and key material also produce a warning.
+
+A tmpfs grant defaults to 4096 MiB and accepts `tmpfs_size_mb` from 64 to
+65536. The approval dialog shows the requested temporary size. The dialog
+stays open for 300 seconds by default; `timeout_seconds` accepts 5 to 3600.
 
 ## Error codes
 
@@ -199,4 +214,8 @@ Protocol errors use JSON-RPC codes `-32700`, `-32600`, `-32601`, and `-32602`.
 - Firefox, Chromium, Electron, Blender, and Flatpak have not been verified on
   this host.
 - The approval dialog is not a same-UID security boundary.
+- Ptrace and non-native ABI execution stay blocked by seccomp. Wine debugger
+  attach will not work. Use `sandbox_exec` with `capture: true` for logs.
+- The sandbox scratch home is a fresh tmpfs. Host applications and libraries
+  remain invisible until the user grants their paths.
 - Accessibility values and names are truncated and flattened before display.

@@ -8,13 +8,13 @@ The Python implementation stays in the `agent-sandbox` repository as the oracle 
 
 ## Status
 
-Version 1.0.0 is implemented on Arch. The current state is tracked in
+Version 1.1.0 is implemented on Arch. The current state is tracked in
 `CHECKLIST.md`.
 
 - The workspace builds, formats, and tests in the six-crate layout.
 - The approval prompt is a separate GTK4 app (`unbox-approval`), with zenity as
   a fallback.
-- `unbox mcp` exposes 31 tools: lifecycle, resolution, exec, apps, windows,
+- `unbox mcp` exposes 32 tools: lifecycle, resolution, exec, apps, windows,
   wait, window control, AX observation, screenshot, log, pointer and keyboard
   input, clipboard, file staging, batches, grants, and request_access. Host
   access still requires the user.
@@ -430,4 +430,4 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 - The AX bridge stays a Python AT-SPI sidecar behind the typed Rust client.
 - The default root hide list stays `/mnt`, `/media`, and `/run/media`.
 - Keyboard input is a Rust virtual-keyboard client, not `wtype`.
-- The version is 1.0.0 for the release gate.
+- The version is 1.1.0, with the 1.0.0 release gate plus the grant and diagnostics improvements.

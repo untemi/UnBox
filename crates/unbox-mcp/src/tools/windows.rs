@@ -28,7 +28,7 @@ pub fn register(registry: &mut ToolRegistry) {
                 "command": {"type": "string", "description": "Shell command to launch. Required for launch."},
                 "app_id": {"type": "string", "description": "Filter for launch verification or close."},
                 "title": {"type": "string", "description": "Filter for launch verification or close."},
-                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 120000, "default": 0}
             }
         }),
         annotations: ToolAnnotations {

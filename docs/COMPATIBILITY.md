@@ -43,6 +43,9 @@ filter generation, the 32-bit loader, and cgroup v2 controllers.
 - Write guards and the `--no-write-guards` override.
 - Escape suite, default hide list, and opt-in `/srv`, `/root`, `/var/log`.
 - Release binaries run from a clean temp prefix.
+- `sandbox_restart` preserves grants across a flag change.
+- Captured `sandbox_exec` stdout, stderr, exit codes, and timeouts.
+- Configurable tmpfs grant size and approval timeout.
 - No orphan processes after stop.
 
 ## Not verified

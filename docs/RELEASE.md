@@ -1,6 +1,7 @@
-# Release 1.0.0
+# Release 1.1.0
 
-UnBox 1.0.0 is the first release gate for the Rust implementation.
+UnBox 1.1.0 is the 1.0.0 release gate plus the runtime and grant
+improvements reported by the first computer-use run.
 
 ## Artifacts
 
@@ -10,11 +11,11 @@ Build the source release and the binary release with:
 cargo build --release --workspace --locked
 cd ..
 tar --exclude=UnBox/target --exclude=UnBox/.git \
-  --transform 's,^UnBox,UnBox-1.0.0,' \
-  -czf UnBox-1.0.0-src.tar.gz UnBox
-tar -czf UnBox-1.0.0-x86_64-linux.tar.gz \
+  --transform 's,^UnBox,UnBox-1.1.0,' \
+  -czf UnBox-1.1.0-src.tar.gz UnBox
+tar -czf UnBox-1.1.0-x86_64-linux.tar.gz \
   -C UnBox/target/release unbox unbox-approval
-sha256sum UnBox-1.0.0-src.tar.gz UnBox-1.0.0-x86_64-linux.tar.gz
+sha256sum UnBox-1.1.0-src.tar.gz UnBox-1.1.0-x86_64-linux.tar.gz
 ```
 
 Checksums are published next to the artifacts in `SHA256SUMS`.
@@ -25,6 +26,16 @@ The binary archive contains:
 - `unbox-approval`
 
 Install both in the same directory.
+
+## Changes since 1.0.0
+
+- `sandbox_restart` preserves approved grants while changing flags.
+- `sandbox_exec capture: true` returns stdout, stderr, exit code, and timeout.
+- Tmpfs grants default to 4096 MiB and accept `tmpfs_size_mb`.
+- Approval dialogs default to 300 seconds and accept `timeout_seconds`.
+- App launch waits up to 120 seconds and checks for a late window.
+- `sandbox_status` exposes a 32-bit seccomp hint.
+- Shell commands passed to `sandbox_exec` and `unbox exec` keep shell syntax.
 
 ## Supported
 

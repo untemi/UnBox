@@ -126,7 +126,23 @@ fn mcp_parity_lifecycle_ax_input_files_and_negative_arguments() {
         return;
     }
     let base = base();
-    let started = run(&["start", "--res", "800x600"], &base);
+    let grant_source = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap()
+        .join(format!(".unbox-mcp-grant-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&grant_source);
+    fs::create_dir_all(&grant_source).unwrap();
+    fs::write(grant_source.join("f.txt"), "mcp-grant\n").unwrap();
+    let started = run(
+        &[
+            "start",
+            "--res",
+            "800x600",
+            "--grant",
+            &format!("{}:read", grant_source.display()),
+        ],
+        &base,
+    );
     assert!(
         started.status.success(),
         "start failed: {}",
@@ -368,6 +384,31 @@ fn mcp_parity_lifecycle_ax_input_files_and_negative_arguments() {
         "server must stay healthy after negative calls"
     );
 
+    let captured = mcp.text(
+        "sandbox_exec",
+        json!({"command": "echo cap; echo err >&2; exit 3", "capture": true, "timeout_ms": 5000}),
+    );
+    assert_eq!(captured["stdout"], "cap\n", "capture: {captured}");
+    assert_eq!(captured["stderr"], "err\n", "capture: {captured}");
+    assert_eq!(captured["exitCode"], 3, "capture: {captured}");
+    assert_eq!(captured["timedOut"], false, "capture: {captured}");
+    let timed = mcp.text(
+        "sandbox_exec",
+        json!({"command": "sleep 5", "capture": true, "timeout_ms": 300}),
+    );
+    assert_eq!(timed["timedOut"], true, "capture timeout: {timed}");
+
+    let restarted = mcp.text(
+        "sandbox_restart",
+        json!({"res": "800x600", "allow_32bit": true}),
+    );
+    assert_eq!(restarted["restarted"], true, "restart: {restarted}");
+    assert_eq!(restarted["allow32Bit"], true, "restart: {restarted}");
+    assert_eq!(
+        restarted["resolution"]["width"], 800,
+        "restart: {restarted}"
+    );
+
     assert!(mcp.is_error("app", json!({"action": "close", "title": "Parity Test"})));
 
     let write = mcp.text(
@@ -382,4 +423,5 @@ fn mcp_parity_lifecycle_ax_input_files_and_negative_arguments() {
     assert_eq!(read["text"], "survives the owner");
     second.close();
     stop(&base);
+    let _ = fs::remove_dir_all(&grant_source);
 }

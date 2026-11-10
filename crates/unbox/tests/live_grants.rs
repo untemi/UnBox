@@ -78,6 +78,22 @@ fn revoke(bin: &Path, base: &Path, source: &Path) -> Output {
     run(bin, &["grant", "revoke", source.to_str().unwrap()], base)
 }
 
+fn grant_tmpfs_sized(bin: &Path, base: &Path, source: &Path, size_mb: u64) -> Output {
+    run(
+        bin,
+        &[
+            "grant",
+            "add",
+            source.to_str().unwrap(),
+            "--mode",
+            "tmpfs",
+            "--tmpfs-size-mb",
+            &size_mb.to_string(),
+        ],
+        base,
+    )
+}
+
 #[test]
 fn live_grants_modes_revoke_open_file_inotify_git_and_rename() {
     if !available("bwrap", &["--version"])
@@ -333,6 +349,21 @@ open(out, "a").write("event\n" if r else "timeout\n")
     assert_eq!(
         fs::read_to_string(source.join("w.txt")).unwrap(),
         "host-tmp\n"
+    );
+    assert!(revoke(&bin, &base, &source).status.success());
+
+    // Tmpfs size is configurable and persisted in the grant state.
+    let sized = grant_tmpfs_sized(&bin, &base, &source, 1024);
+    assert!(
+        sized.status.success(),
+        "sized tmpfs grant failed: {}",
+        String::from_utf8_lossy(&sized.stderr)
+    );
+    let state_now: Value =
+        serde_json::from_slice(&fs::read(base.join("session.json")).unwrap()).unwrap();
+    assert_eq!(
+        state_now["grants"][0]["tmpfs_size_mb"],
+        serde_json::json!(1024)
     );
     assert!(revoke(&bin, &base, &source).status.success());
 

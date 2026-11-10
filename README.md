@@ -47,6 +47,7 @@ cargo build --workspace
 
 ```text
 unbox start
+unbox restart
 unbox stop
 unbox status
 unbox exec
@@ -59,10 +60,11 @@ unbox internal-grant   (hidden, used by the grant helper)
 unbox script           (hidden, oracle compatibility)
 ```
 
-`unbox mcp` exposes 31 tools:
+`unbox mcp` exposes 32 tools:
 
 - lifecycle: `sandbox_status`, `sandbox_start`, `sandbox_attach`,
-  `sandbox_stop`, `resolution`, `sandbox_exec`, `sandbox_log`
+  `sandbox_restart`, `sandbox_stop`, `resolution`, `sandbox_exec`,
+  `sandbox_log`
 - observe: `windows`, `wait_window`, `wait`, `observe`, `screenshot`
 - windows and apps: `window`, `app`
 - input: `move`, `click`, `scroll`, `drag`, `stroke`, `type`, `key`, `hotkey`,
@@ -74,6 +76,11 @@ unbox script           (hidden, oracle compatibility)
 `observe` returns an accessibility tree with stable refs. `type`, `click`, and
 `set_value` accept those refs. When an application has no accessibility tree,
 `observe` falls back to an image unless `image=none` is set.
+
+`sandbox_restart` changes flags such as `allow_32bit`, `gpu`, and `net` while
+preserving every grant already approved in the session. `sandbox_exec` with
+`capture: true` returns stdout, stderr, and the exit code, and stops the
+command at `timeout_ms`.
 
 Host access is the only user-gated part. `request_access` opens a modal
 Approve/Deny dialog, and only the user can click Approve. The agent cannot

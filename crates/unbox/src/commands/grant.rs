@@ -18,6 +18,10 @@ pub enum GrantCommand {
         mode: String,
         #[arg(long)]
         no_guards: bool,
+        #[arg(long)]
+        tmpfs_size_mb: Option<u64>,
+        #[arg(long, default_value = "300")]
+        timeout_seconds: u64,
     },
     List,
     Revoke {
@@ -70,6 +74,8 @@ pub fn run(args: GrantArgs) -> anyhow::Result<()> {
             path,
             mode,
             no_guards,
+            tmpfs_size_mb,
+            timeout_seconds,
         } => {
             let mode: GrantMode = mode.parse().context("invalid grant mode")?;
             let path = super::expand_path(&path)?;
@@ -77,13 +83,15 @@ pub fn run(args: GrantArgs) -> anyhow::Result<()> {
                 .with_context(|| format!("grant path does not exist: {}", path.display()))?;
             print_scope(&path, mode);
             let base = super::base();
-            let grant = Grant::new(path, mode)?.with_guards(!no_guards);
+            let grant = Grant::new(path, mode)?
+                .with_guards(!no_guards)
+                .with_tmpfs_size_mb(tmpfs_size_mb);
             if no_guards && mode == GrantMode::Write {
                 eprintln!(
                     "warning: write guards are disabled for this grant; hooks and editor tasks can be changed"
                 );
             }
-            let state = unbox_platform::grants::add(&base, grant)?;
+            let state = unbox_platform::grants::add_with_timeout(&base, grant, timeout_seconds)?;
             print_state(&base, &state)
         }
         GrantCommand::Revoke { path } => {

@@ -18,6 +18,8 @@ pub struct Grant {
     pub mode: GrantMode,
     #[serde(default = "default_guards")]
     pub guards: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmpfs_size_mb: Option<u64>,
 }
 
 fn default_guards() -> bool {
@@ -52,11 +54,17 @@ impl Grant {
             path,
             mode,
             guards: true,
+            tmpfs_size_mb: None,
         })
     }
 
     pub fn with_guards(mut self, guards: bool) -> Self {
         self.guards = guards;
+        self
+    }
+
+    pub fn with_tmpfs_size_mb(mut self, size_mb: Option<u64>) -> Self {
+        self.tmpfs_size_mb = size_mb;
         self
     }
 

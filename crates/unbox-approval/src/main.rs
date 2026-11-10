@@ -181,6 +181,7 @@ struct Args {
     mode: Mode,
     reason: String,
     timeout: u32,
+    tmpfs_size_mb: Option<u64>,
 }
 
 fn main() {
@@ -260,6 +261,10 @@ fn main() {
     path_card.append(&path);
     let scope = label(args.mode.scope(), "scope");
     path_card.append(&scope);
+    if let Some(size) = args.tmpfs_size_mb {
+        let size = label(&format!("Temporary space: up to {size} MiB."), "scope");
+        path_card.append(&size);
+    }
     main_content.append(&path_card);
 
     // Reason card
@@ -507,7 +512,8 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<Args, Stri
     let mut path = None;
     let mut mode = None;
     let mut reason = None;
-    let mut timeout = 180u32;
+    let mut timeout = 300u32;
+    let mut tmpfs_size_mb = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -518,7 +524,13 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<Args, Stri
                 timeout = args
                     .next()
                     .and_then(|value| value.parse::<u32>().ok())
-                    .unwrap_or(180);
+                    .unwrap_or(300);
+            }
+            "--tmpfs-size-mb" => {
+                tmpfs_size_mb = args
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|size| *size > 0);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -531,7 +543,8 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<Args, Stri
         path,
         mode,
         reason,
-        timeout: timeout.clamp(1, 3600),
+        timeout: timeout.clamp(5, 3600),
+        tmpfs_size_mb,
     })
 }
 
@@ -582,6 +595,6 @@ mod tests {
     #[test]
     fn clamps_the_timeout() {
         let parsed = args(&["--path", "/home/u/p", "--mode", "read", "--timeout", "0"]).unwrap();
-        assert_eq!(parsed.timeout, 1);
+        assert_eq!(parsed.timeout, 5);
     }
 }

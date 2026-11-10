@@ -43,6 +43,12 @@ impl SwayClient {
         self.run(&format!("exec {command}"))
     }
 
+    /// Run a shell command without letting Sway's command parser split on
+    /// semicolons or other shell syntax.
+    pub fn exec_shell(&self, command: &str) -> Result<()> {
+        self.exec(&format!("sh -c {}", shell_quote(command)))
+    }
+
     pub fn output_resolution(&self, width: u32, height: u32) -> Result<()> {
         self.run(&format!("output * resolution {width}x{height}"))
     }
@@ -67,6 +73,26 @@ impl SwayClient {
         stream.read_exact(&mut body)?;
         Ok((response_type, body))
     }
+}
+
+pub fn shell_quote(argument: &str) -> String {
+    if !argument.is_empty()
+        && argument
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:=@+".contains(&byte))
+    {
+        return argument.to_string();
+    }
+    let mut out = String::from("'");
+    for character in argument.chars() {
+        if character == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(character);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn windows_from_tree(tree: &Value) -> Vec<Window> {

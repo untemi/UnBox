@@ -35,6 +35,15 @@ pub struct StartOptions {
     pub hide_system_paths: bool,
 }
 
+pub struct RestartOptions {
+    pub resolution: Option<Resolution>,
+    pub gpu: Option<bool>,
+    pub net: Option<bool>,
+    pub allow_32bit: Option<bool>,
+    pub strict_home: Option<bool>,
+    pub hide_system_paths: Option<bool>,
+}
+
 pub struct SessionLock {
     file: File,
 }
@@ -114,7 +123,11 @@ pub fn start(options: &StartOptions) -> Result<SessionState> {
     for grant in &options.grants {
         let canonical =
             fs::canonicalize(&grant.path).map_err(|source| io_error(&grant.path, source))?;
-        grants.push(Grant::new(canonical, grant.mode)?.with_guards(grant.guards));
+        grants.push(
+            Grant::new(canonical, grant.mode)?
+                .with_guards(grant.guards)
+                .with_tmpfs_size_mb(grant.tmpfs_size_mb),
+        );
     }
 
     let filter = seccomp::filter_bytes(options.allow_32bit)?;
@@ -218,6 +231,8 @@ pub fn start(options: &StartOptions) -> Result<SessionState> {
         gpu: options.gpu,
         net: options.net,
         allow_32bit: options.allow_32bit,
+        strict_home: options.strict_home,
+        hide_system_paths: options.hide_system_paths,
         pass_env: options.pass_env.clone(),
         grants,
         paths: SessionPaths {
@@ -239,6 +254,31 @@ pub fn start(options: &StartOptions) -> Result<SessionState> {
         return Err(error);
     }
     Ok(state)
+}
+
+pub fn restart(base: &Path, options: &RestartOptions) -> Result<SessionState> {
+    let previous = load(base)?.ok_or_else(|| Error::NoSession("run unbox start".into()))?;
+    if !is_alive(&previous) {
+        return Err(Error::NoSession(
+            "the recorded session is not running".into(),
+        ));
+    }
+    let grants = previous.grants.clone();
+    let pass_env = previous.pass_env.clone();
+    stop(base)?;
+    start(&StartOptions {
+        base: base.to_path_buf(),
+        resolution: options.resolution.unwrap_or(previous.resolution),
+        grants,
+        gpu: options.gpu.unwrap_or(previous.gpu),
+        net: options.net.unwrap_or(previous.net),
+        allow_32bit: options.allow_32bit.unwrap_or(previous.allow_32bit),
+        pass_env,
+        strict_home: options.strict_home.unwrap_or(previous.strict_home),
+        hide_system_paths: options
+            .hide_system_paths
+            .unwrap_or(previous.hide_system_paths),
+    })
 }
 
 pub fn load(base: &Path) -> Result<Option<SessionState>> {

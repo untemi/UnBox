@@ -26,7 +26,11 @@ pub enum Decision {
 }
 
 pub fn ask(request: &AccessRequest) -> Decision {
-    let timeout = approval_timeout();
+    ask_with_timeout(request, approval_timeout())
+}
+
+pub fn ask_with_timeout(request: &AccessRequest, timeout: u64) -> Decision {
+    let timeout = timeout.clamp(5, 3600);
     if let Some(dialog) = dialog_binary() {
         return run_dialog(&dialog, request, timeout);
     }
@@ -51,6 +55,8 @@ fn run_dialog(path: &Path, request: &AccessRequest, timeout: u64) -> Decision {
         .arg(request.mode.as_str())
         .arg("--reason")
         .arg(&request.reason)
+        .arg("--tmpfs-size-mb")
+        .arg(request.tmpfs_size_mb.unwrap_or(0).to_string())
         .arg("--timeout")
         .arg(timeout.to_string())
         .stdin(Stdio::null())
@@ -121,8 +127,8 @@ fn approval_timeout() -> u64 {
     std::env::var("UNBOX_APPROVAL_TIMEOUT")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .map(|value| value.clamp(1, 3600))
-        .unwrap_or(180)
+        .map(|value| value.clamp(5, 3600))
+        .unwrap_or(300)
 }
 
 pub fn no_session() {
@@ -156,10 +162,14 @@ fn dialog_text(request: &AccessRequest) -> String {
         }
     };
     format!(
-        "The agent is asking for {} access.\n\nPath:\n{}\n\n{}\n\nReason (untrusted text):\n{}\n\nRequest: {}\n\nApprove this request?",
+        "The agent is asking for {} access.\n\nPath:\n{}\n\n{}\n{}\n\nReason (untrusted text):\n{}\n\nRequest: {}\n\nApprove this request?",
         request.mode.as_str(),
         request.path.display(),
         scope,
+        request
+            .tmpfs_size_mb
+            .map(|size| format!("Temporary space: up to {size} MiB."))
+            .unwrap_or_default(),
         request.reason,
         request.id
     )
@@ -178,6 +188,8 @@ mod tests {
             path: "/home/u/project".into(),
             mode,
             reason: "build the project".into(),
+            tmpfs_size_mb: None,
+            timeout_seconds: 300,
             status: "pending".into(),
             deny_reason: None,
         }

@@ -20,6 +20,10 @@ pub struct SessionState {
     pub net: bool,
     #[serde(default)]
     pub allow_32bit: bool,
+    #[serde(default)]
+    pub strict_home: bool,
+    #[serde(default)]
+    pub hide_system_paths: bool,
     pub pass_env: Vec<String>,
     pub grants: Vec<Grant>,
     pub paths: SessionPaths,

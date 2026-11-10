@@ -358,3 +358,67 @@ echo done >> /tmp/out/guards
     stop(&base);
     let _ = fs::remove_dir_all(&source);
 }
+
+#[test]
+fn restart_preserves_grants_and_changes_flags() {
+    if !tool_available("bwrap", &["--version"]) || !tool_available("sway", &["--version"]) {
+        eprintln!("skipping: bwrap or sway is unavailable");
+        return;
+    }
+    let base = base();
+    let source = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap()
+        .join(format!(".unbox-restart-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&source);
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("f.txt"), "restart-data\n").unwrap();
+    let start = run(
+        &[
+            "start",
+            "--res",
+            "640x480",
+            "--grant",
+            &format!("{}:read", source.display()),
+        ],
+        &base,
+    );
+    assert!(
+        start.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let restarted = run(&["restart", "--res", "800x600", "--allow-32bit"], &base);
+    assert!(
+        restarted.status.success(),
+        "restart failed: {}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    let state = json(&restarted.stdout);
+    assert_eq!(state["allow_32bit"], true);
+    assert_eq!(state["resolution"]["width"], 800);
+    assert_eq!(state["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(state["grants"][0]["path"], source.to_str().unwrap());
+
+    let out = Path::new(state["paths"]["out"].as_str().unwrap()).to_path_buf();
+    let script = format!(
+        "cat '{}' > /tmp/out/restart-read\n",
+        source.join("f.txt").display()
+    );
+    fs::write(base.join("in/restart.sh"), script).unwrap();
+    assert!(
+        run(&["exec", "sh", "/tmp/in/restart.sh"], &base)
+            .status
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !out.join("restart-read").exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        fs::read_to_string(out.join("restart-read")).unwrap(),
+        "restart-data\n"
+    );
+    stop(&base);
+    let _ = fs::remove_dir_all(&source);
+}

@@ -15,6 +15,6 @@ pub fn run(args: ExecArgs) -> anyhow::Result<()> {
         .sway_sock
         .ok_or_else(|| anyhow::anyhow!("state has no Sway socket"))?;
     let command = args.command.join(" ");
-    unbox_platform::sway::SwayClient::connect(socket)?.exec(&command)?;
+    unbox_platform::sway::SwayClient::connect(socket)?.exec_shell(&command)?;
     Ok(())
 }

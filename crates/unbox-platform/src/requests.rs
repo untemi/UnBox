@@ -26,6 +26,10 @@ pub struct AccessRequest {
     pub path: PathBuf,
     pub mode: GrantMode,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmpfs_size_mb: Option<u64>,
+    #[serde(default = "default_timeout_seconds")]
+    pub timeout_seconds: u64,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deny_reason: Option<String>,
@@ -117,7 +121,22 @@ pub fn list(base: &Path) -> Result<Vec<AccessRequest>> {
         .map_err(|error| Error::Protocol(format!("requests file is invalid: {error}")))
 }
 
+fn default_timeout_seconds() -> u64 {
+    300
+}
+
 pub fn add(base: &Path, path: &Path, mode: GrantMode, reason: &str) -> Result<AccessRequest> {
+    add_with_options(base, path, mode, reason, None, 300)
+}
+
+pub fn add_with_options(
+    base: &Path,
+    path: &Path,
+    mode: GrantMode,
+    reason: &str,
+    tmpfs_size_mb: Option<u64>,
+    timeout_seconds: u64,
+) -> Result<AccessRequest> {
     create_private_dir(base)?;
     let _lock = session::lock(base)?;
     let mut requests = list(base)?;
@@ -150,6 +169,8 @@ pub fn add(base: &Path, path: &Path, mode: GrantMode, reason: &str) -> Result<Ac
         path: grant.path,
         mode,
         reason,
+        tmpfs_size_mb,
+        timeout_seconds: timeout_seconds.clamp(5, 3600),
         status: "pending".into(),
         deny_reason: None,
     };
@@ -356,6 +377,8 @@ mod tests {
             path: "/home/u/p".into(),
             mode: GrantMode::Write,
             reason: "build".into(),
+            tmpfs_size_mb: None,
+            timeout_seconds: 300,
             status: "pending".into(),
             deny_reason: None,
         };

@@ -131,6 +131,8 @@ The policy implements this and the tests cover both directions: write over read 
 
 The agent can request more access at any time while the session is running. The agent cannot approve the request.
 
+Grants belong to one session. `sandbox_restart` reuses the grants already approved in that session while changing flags such as `allow_32bit`, `gpu`, or `net`. `sandbox_stop` clears them; a later start begins with no host access.
+
 **Only the user can approve. The agent must never approve.**
 
 1. The agent calls `request_access` with path, mode, and reason.

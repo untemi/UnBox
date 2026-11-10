@@ -14,6 +14,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Start(commands::start::StartArgs),
+    Restart(commands::restart::RestartArgs),
     Stop,
     Status,
     Exec(commands::exec::ExecArgs),
@@ -32,6 +33,7 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Start(args) => commands::start::run(args),
+        Command::Restart(args) => commands::restart::run(args),
         Command::Stop => commands::stop::run(),
         Command::Status => commands::status::run(),
         Command::Exec(args) => commands::exec::run(args),

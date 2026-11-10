@@ -40,6 +40,8 @@ pub struct GrantJob {
     pub scratch: PathBuf,
     pub mode: GrantMode,
     pub guards: bool,
+    pub tmpfs_size_mb: Option<u64>,
+    pub timeout_seconds: u64,
     pub reason: String,
     pub request_id: String,
 }
@@ -56,7 +58,11 @@ pub struct DetachJob {
 }
 
 pub fn add(base: &Path, grant: Grant) -> Result<SessionState> {
-    add_requested(base, grant, "manual grant", "manual")
+    add_with_timeout(base, grant, 300)
+}
+
+pub fn add_with_timeout(base: &Path, grant: Grant, timeout_seconds: u64) -> Result<SessionState> {
+    add_requested(base, grant, "manual grant", "manual", timeout_seconds)
 }
 
 pub fn add_requested(
@@ -64,6 +70,7 @@ pub fn add_requested(
     grant: Grant,
     reason: &str,
     request_id: &str,
+    timeout_seconds: u64,
 ) -> Result<SessionState> {
     let _lock = session::lock(base)?;
     let Some(mut state) = session::load(base)? else {
@@ -79,7 +86,9 @@ pub fn add_requested(
         path: grant.path.clone(),
         source,
     })?;
-    let grant = Grant::new(canonical.clone(), grant.mode)?.with_guards(grant.guards);
+    let grant = Grant::new(canonical.clone(), grant.mode)?
+        .with_guards(grant.guards)
+        .with_tmpfs_size_mb(grant.tmpfs_size_mb);
     if state
         .grants
         .iter()
@@ -121,6 +130,8 @@ pub fn add_requested(
         scratch: scratch.clone(),
         mode: grant.mode,
         guards: grant.guards,
+        tmpfs_size_mb: grant.tmpfs_size_mb,
+        timeout_seconds: timeout_seconds.clamp(5, 3600),
         reason: reason.to_string(),
         request_id: request_id.to_string(),
     };
@@ -379,11 +390,11 @@ pub fn apply_job(job: &GrantJob) -> Result<()> {
         }
     })?;
     let size = if job.mode == GrantMode::Tmpfs {
-        "size=512m"
+        tmpfs_size(job.tmpfs_size_mb)
     } else {
-        "size=16m"
+        "size=16m".to_string()
     };
-    let size = cstring(size)?;
+    let size = cstring(&size)?;
     mount(
         "tmpfs",
         &job.scratch,
@@ -692,6 +703,11 @@ fn create_parents(home: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+fn tmpfs_size(size_mb: Option<u64>) -> String {
+    let size = size_mb.unwrap_or(4096).clamp(64, 65_536);
+    format!("size={size}m")
+}
+
 fn make_scratch() -> Result<PathBuf> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -767,5 +783,13 @@ mod tests {
             Path::new("/home/u/project"),
             Path::new("/home/u/project-secrets")
         ));
+    }
+
+    #[test]
+    fn tmpfs_size_is_bounded_and_defaults_to_four_gib() {
+        assert_eq!(super::tmpfs_size(None), "size=4096m");
+        assert_eq!(super::tmpfs_size(Some(700)), "size=700m");
+        assert_eq!(super::tmpfs_size(Some(1)), "size=64m");
+        assert_eq!(super::tmpfs_size(Some(999_999)), "size=65536m");
     }
 }
