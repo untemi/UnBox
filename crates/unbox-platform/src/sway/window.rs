@@ -15,11 +15,13 @@ pub struct Rect {
 pub struct Window {
     pub id: WindowId,
     pub title: String,
+    pub name: String,
     pub app_id: String,
     pub pid: u32,
     pub focused: bool,
     pub floating: bool,
     pub fullscreen: bool,
     pub rect: Rect,
+    pub window_rect: Rect,
     pub workspace: String,
 }

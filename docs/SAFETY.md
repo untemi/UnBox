@@ -243,9 +243,10 @@ instruction rule, not a technical boundary.
 The approval dialog is a user-experience boundary, not a same-UID security
 boundary. If the agent can run commands as the user, it can also:
 
-- synthesize input with `wtype` and approve the dialog. This was verified on
-  the target host: `wtype` sent Tab and Return to a zenity question dialog and
-  it returned Approve. `wtype` uses the Wayland virtual-keyboard protocol, so
+- synthesize input with a host input tool and approve the dialog. This was
+  verified on the target host with `wtype`: it sent Tab and Return to a zenity
+  question dialog and it returned Approve. Any host virtual-keyboard client
+  has the same capability, so
   removing the `input` group does not stop it.
 - run the grant helper with `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` pointing at
   a nested compositor it controls, then approve the dialog there. The user never
@@ -273,7 +274,7 @@ What the build does block:
 - the dialog is modal, Deny is the default button, and the timeout is bounded.
 
 Removing the `input` group stops `ydotool`, direct `/dev/uinput` writes, and
-keylogging through `/dev/input` after the next login. It does not stop `wtype`,
+keylogging through `/dev/input` after the next login. It does not stop a virtual-keyboard client,
 a fake display, or a custom namespace helper.
 
 To make the dialog meaningful, one of these must hold:
@@ -290,10 +291,10 @@ mount any host path that user can read into the sandbox.
 ## Sandbox input
 
 - Pointer and keyboard input connect to the sandbox Wayland socket, not the host display.
-- `wtype` is invoked with the sandbox `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY`.
+- The Rust keyboard and pointer clients connect to the sandbox `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY`.
 - `clipboard` uses `wl-copy` and `wl-paste` on the sandbox display.
 - The host pointer, keyboard, and clipboard are not touched.
-- AX observation is not implemented. `observe` is a screenshot plus window list.
+- AX observation uses the Python AT-SPI sidecar. If a window has no tree, `observe` falls back to a screenshot.
 
 ## Seccomp
 

@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and dependencies
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm base-devel rust pkgconf gtk4 libxkbcommon \
+            bubblewrap sway grim wl-clipboard wtype python-gobject at-spi2-core \
+            dbus git
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+
+  ubuntu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain and dependencies
+        run: |
+          rustup update stable
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgtk-4-dev libxkbcommon-dev \
+            bubblewrap sway grim wl-clipboard wtype python3-gi gir1.2-atspi-2.0 \
+            dbus xvfb
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install audit tools
+        run: |
+          cargo install cargo-audit --locked
+          cargo install cargo-deny --locked
+          cargo install cargo-geiger --locked
+      - name: Audit advisories
+        run: cargo audit
+      - name: Check licenses, bans, and sources
+        run: cargo deny check
+      - name: Check unsafe footprint
+        run: cargo geiger --workspace --all-targets

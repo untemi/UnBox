@@ -22,6 +22,8 @@ enum Command {
     Grant(commands::grant::GrantArgs),
     #[command(name = "internal-grant", hide = true)]
     InternalGrant(commands::internal_grant::InternalGrantArgs),
+    #[command(hide = true)]
+    Script(commands::script::ScriptArgs),
     Doctor,
     Mcp,
 }
@@ -37,6 +39,7 @@ fn main() -> anyhow::Result<()> {
         Command::Shot(args) => commands::shot::run(args),
         Command::Grant(args) => commands::grant::run(args),
         Command::InternalGrant(args) => commands::internal_grant::run(args),
+        Command::Script(args) => commands::script::run(args),
         Command::Doctor => commands::doctor::run(),
         Command::Mcp => {
             unbox_mcp::run_stdio()?;

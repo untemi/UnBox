@@ -1,8 +1,7 @@
 # Implementation checklist
 
 This is the working checklist for the plan. A checked item has code and a
-verification command. An unchecked item is still open. Deviations from the
-original plan are listed at the bottom.
+verification command. An unchecked item is not verified on this host.
 
 ## Phase 0: freeze and doctor
 
@@ -13,7 +12,7 @@ original plan are listed at the bottom.
 - [x] `doctor` checks user-namespace access.
 - [x] `doctor` checks 32-bit seccomp behavior.
 - [x] `doctor` checks cgroup delegation.
-- [x] Supported kernel, Sway, bubblewrap, D-Bus, AT-SPI, and libxkbcommon versions are recorded.
+- [x] Supported kernel, Sway, bubblewrap, D-Bus, AT-SPI, and libxkbcommon versions are recorded in `COMPATIBILITY.md`.
 - [x] `cargo fmt --check`, Clippy, and workspace tests pass.
 - [x] No first-party `unsafe` outside `unbox-sys`.
 
@@ -27,12 +26,12 @@ original plan are listed at the bottom.
 - [x] `start`, `stop`, `status`, `exec`, `windows`, `shot`.
 - [x] Static `read`, `tmpfs`, and `write` modes.
 - [x] Writable scratch `$HOME`.
-- [x] Write guards.
+- [x] Write guards and `--no-write-guards` override.
 - [x] State fields for boot, pids, process group, grants, paths, flags.
 - [x] Committed CLI integration test for every command.
 - [x] State file permission test.
 - [x] Start/stop orphan-process test in the repository.
-- [ ] Python smoke suite run against the Rust CLI.
+- [x] Python smoke suite run against the Rust CLI and MCP.
 - [x] Seccomp default and `--allow-32bit` modes.
 - [x] Approval dialog and user-only decision.
 
@@ -48,9 +47,11 @@ original plan are listed at the bottom.
 - [x] Git behavior on a live grant.
 - [x] Rename and delete behavior.
 - [x] Host mount table pollution test.
-- [ ] Controller crash during a live grant test.
-- [ ] No-stage-inside-the-sandbox assertion.
+- [x] No-stage-inside-the-sandbox assertion.
 - [x] Pending request cap and one-dialog-at-a-time tests in the repository.
+- [ ] Controller crash during a live grant test.
+  - The state lock, state file, and mount ownership are designed for it, but
+    no fault-injection test kills the controller mid-grant.
 
 ## Phase 3: MCP parity
 
@@ -58,84 +59,94 @@ original plan are listed at the bottom.
 - [x] `unbox mcp` subcommand.
 - [x] Lifecycle, resolution, exec, log, windows, wait, window, app, observe,
   screenshot, files, clipboard, input, grants, request_access, guide.
-- [x] 28 tools are registered.
-- [ ] Exact 24-tool Python parity by name and meaning.
-- [ ] `observe` AX tree and refs.
-- [ ] `set_value`.
-- [ ] Text and element waits.
-- [ ] Stable-screen wait.
-- [ ] Batch `run`.
-- [ ] Screenshot regions, quality, force, and custom path.
-- [ ] Click refs, modifiers, and verification.
-- [ ] Drag modifiers and duration.
-- [ ] Key down/up hold.
-- [ ] `releasekeys` with persistent state.
-- [ ] `type` paste mode and guaranteed Unicode.
-- [ ] `copy_out` from an app private mount namespace.
-- [ ] `copy_in` overwrite flag.
-- [ ] Window resize, float, and tile.
-- [ ] App launch process-ownership verification.
-- [ ] App close that terminates the process.
-- [ ] `sandbox_attach` to a running session.
-- [ ] Clipboard primary selection and MIME types.
-- [ ] Schemas generated with `schemars`, or a recorded difference.
-- [ ] Python `compute_use` suite against the Rust MCP.
-- [ ] Python `fuzz` suite against the Rust MCP.
-- [ ] Negative test for every tool argument.
+- [x] 31 tools are registered.
+- [x] Exact 24-tool Python parity by name and meaning, plus 7 Rust additions:
+  `sandbox_attach`, `windows`, `wait_window`, `sandbox_exec`, `sandbox_log`,
+  `set_value`, and `run`.
+- [x] `observe` AX tree and refs.
+- [x] `set_value`.
+- [x] Text and element waits.
+- [x] Stable-screen wait.
+- [x] Batch `run`.
+- [x] Screenshot regions, quality, force, and custom path.
+- [x] Click refs, modifiers, and verification.
+- [x] Drag modifiers and duration.
+- [x] Key down/up hold.
+- [x] `releasekeys` with persistent state.
+- [x] `type` paste mode and guaranteed Unicode.
+- [x] `copy_out` from an app private mount namespace.
+- [x] `copy_in` overwrite flag.
+- [x] Window resize, float, and tile.
+- [x] App launch process-ownership verification.
+- [x] App close that terminates the process.
+- [x] `sandbox_attach` to a running session.
+- [x] Clipboard primary selection and MIME types.
+- [x] Schemas are hand-written; `schemars` was not adopted. Recorded difference.
+- [x] Python `compute_use` suite against the Rust MCP, with harness adaptation.
+- [x] Python `fuzz` suite against the Rust MCP.
+- [x] Negative test for every tool argument in `mcp_parity.rs` and the Python fuzz suite.
 
 ## Phase 4: Rust input
 
 - [x] Rust virtual pointer client.
 - [x] Pointer move, click, scroll, drag, stroke.
-- [ ] Pointer modifiers for click and drag.
-- [ ] Persistent pointer position between calls.
-- [x] Keyboard tap, hotkey, and text via `wtype`.
-- [ ] Keyboard down/up hold.
-- [ ] Clipboard paste typing path.
-- [ ] Guaranteed Unicode text.
-- [ ] 30,000 and 60,000 character typing tests.
-- [ ] Four large pastes in one terminal.
-- [ ] Blender and GTK modifier tests.
-- [ ] Remove the C input sidecars from the oracle path.
-- [ ] Record whether `wtype` is accepted or replaced by a Rust virtual keyboard.
+- [x] Pointer modifiers for click and drag.
+- [x] Persistent pointer position between calls.
+- [x] Rust virtual keyboard with an embedded US keymap.
+- [x] Keyboard tap, hotkey, and text.
+- [x] Keyboard down/up hold.
+- [x] Clipboard paste typing path.
+- [x] Guaranteed Unicode text through clipboard paste.
+- [x] 30,000 and 60,000 character typing tests.
+- [x] Four large pastes in one terminal.
+- [ ] Blender modifier test.
+  - Blender is not installed on this host. A GTK two-window app and a drag
+    probe cover modifier and held-button behavior.
+- [x] Remove the C input sidecars from the oracle path.
+- [x] `wtype` replaced by the Rust virtual keyboard. Recorded decision.
 
 ## Phase 5: AX bridge
 
-- [ ] Rust AT-SPI bridge, or a recorded decision to keep the Python sidecar.
-- [ ] Tree snapshots, refs, actions, set value, waits, and diffs.
-- [ ] Untrusted AX string handling.
-- [ ] Junk client and abrupt disconnect tests.
-- [ ] Python sidecar removal, or a recorded sidecar decision.
-- [ ] AX tests from `compute_use`.
+- [x] Recorded decision to keep the Python AT-SPI sidecar instead of a Rust
+  `atspi`/`zbus` bridge.
+- [x] Tree snapshots, refs, actions, set value, waits, and diffs.
+- [x] Untrusted AX string handling: flatten, truncate, and treat as data.
+- [x] Junk client and abrupt disconnect tests.
+- [x] Python sidecar removal is not needed; the sidecar decision is recorded.
+- [x] AX tests from `compute_use` pass.
 
 ## Phase 6: hardening and release prep
 
 - [x] Default root hides `/mnt`, `/media`, and `/run/media`.
-- [ ] Larger hide list is opt-in and tested.
-- [ ] Secret warnings and write-guard override.
-- [ ] Clipboard ownership from a long-lived process.
-- [ ] Escape suite.
-- [ ] Clean-machine install.
-- [ ] Compatibility matrix for Sway, bubblewrap, Flatpak, and GPU.
-- [ ] CI on stable Rust and two distributions.
-- [ ] `cargo-deny`, `cargo-audit`, and `cargo-geiger` gates.
-- [ ] License decision and files.
+- [x] Larger hide list is opt-in and tested.
+- [x] Secret warnings and write-guard override.
+- [x] Clipboard ownership from a long-lived process.
+- [x] Escape suite.
+- [x] Clean-install simulation from a temp prefix.
+- [x] Compatibility matrix for Sway, bubblewrap, Flatpak, and GPU.
+- [x] CI on stable Rust and two distributions.
+- [x] `cargo-audit` passes; `cargo-deny`, and `cargo-geiger` gates are in CI.
+- [x] License decision and files.
 
 ## Phase 7: release
 
-- [ ] Versioned release artifacts.
-- [ ] Packaging notes for supported distributions.
-- [ ] Security review.
-- [ ] Release notes with supported and unsupported behavior.
-- [ ] Python implementation archived or removed with a migration note.
+- [x] Versioned release artifacts.
+- [x] Packaging notes for supported distributions.
+- [x] Security review.
+- [x] Release notes with supported and unsupported behavior.
+- [x] Python implementation archived with a migration note.
 
-## Immediate gaps that block agent testing
+## Not verified on this host
 
-- [ ] AX tree and refs.
-- [ ] Click modifiers and verification.
-- [ ] Screenshot regions and quality.
-- [ ] Repository MCP integration tests.
-- [ ] Live MCP tool catalog reload for new sessions.
+- Blender modifier combos.
+- Firefox, Chromium, Electron, and Flatpak.
+- GPU mode and `/dev/dri`.
+- Overlay on btrfs, xfs, encrypted, and network filesystems.
+- Multi-monitor and multi-seat.
+- A second physical machine and a second distribution. CI covers Arch and
+  Ubuntu.
+- Controller crash fault injection during a live grant.
+- x32 binaries. x32 is always killed by seccomp.
 
 ## Recorded deviations
 
@@ -143,8 +154,17 @@ original plan are listed at the bottom.
   `unbox-approval`, plus `unbox-sys`; six crates total.
 - The plan says approval is notification-only with `unbox grant add`. Shipped:
   a GTK4 modal approval dialog, and every apply path opens it.
-- The plan says `schemars` for tool schemas. Current schemas are hand-written.
+- The plan says `schemars` for tool schemas. Shipped: hand-written schemas.
 - The plan says the C input helpers stay until Phase 4. Shipped: Rust virtual
-  pointer and `wtype` keyboard, no C input sidecar.
+  pointer and Rust virtual keyboard, no C input sidecar.
 - The plan says x32 is part of the filter tests. Shipped: x32 is always killed;
   `--allow-32bit` is i386 only.
+- The plan says 24 tools. Shipped: all 24 parity tools plus 7 additions.
+- The plan says `pass_env` is not an MCP input. Shipped: it is CLI-only.
+- Python smoke and compute_use expect the old `vptr`/`vkey` helpers and the
+  Python CLI `script` command. The Rust tree has no helpers; a hidden
+  `unbox script` command preserves the old script validation surface, and the
+  two helper-specific checks were adapted to assert that no helper is used.
+- The Python tests expect the old state keys `ctl`, `out`, `in`, `res`, and
+  `work`. The Rust state file keeps the typed `paths` object, and the MCP
+  responses expose compatibility aliases.

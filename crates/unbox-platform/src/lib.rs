@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod grants;
 pub mod input;
 pub mod notify;
+pub mod process;
 pub mod requests;
 pub mod seccomp;
 pub mod session;

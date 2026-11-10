@@ -20,7 +20,7 @@ pub fn run(args: ShotArgs) -> anyhow::Result<()> {
     let path = args
         .path
         .unwrap_or_else(|| capture::shot_path(&state, &args.format));
-    capture::screenshot(&state, &path, &args.format, args.scale)?;
+    capture::screenshot(&state, &path, &args.format, args.scale, 80, None)?;
     println!("{}", serde_json::json!({"ok": true, "path": path}));
     Ok(())
 }

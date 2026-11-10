@@ -39,6 +39,7 @@ pub struct GrantJob {
     pub target: PathBuf,
     pub scratch: PathBuf,
     pub mode: GrantMode,
+    pub guards: bool,
     pub reason: String,
     pub request_id: String,
 }
@@ -78,7 +79,7 @@ pub fn add_requested(
         path: grant.path.clone(),
         source,
     })?;
-    let grant = Grant::new(canonical.clone(), grant.mode)?;
+    let grant = Grant::new(canonical.clone(), grant.mode)?.with_guards(grant.guards);
     if state
         .grants
         .iter()
@@ -119,6 +120,7 @@ pub fn add_requested(
         target: grant.path.clone(),
         scratch: scratch.clone(),
         mode: grant.mode,
+        guards: grant.guards,
         reason: reason.to_string(),
         request_id: request_id.to_string(),
     };
@@ -248,7 +250,11 @@ fn run_add_helper(job: &GrantJob) -> Result<()> {
         .arg("--scratch")
         .arg(&job.scratch)
         .arg("--mode")
-        .arg(job.mode.as_str())
+        .arg(job.mode.as_str());
+    if !job.guards {
+        command.arg("--no-guards");
+    }
+    command
         .arg("--base")
         .arg(&job.base)
         .arg("--reason")
@@ -417,7 +423,7 @@ pub fn apply_job(job: &GrantJob) -> Result<()> {
         .map_err(|error| Error::Protocol(format!("could not clone the grant tree: {error}")))?;
 
     let mut guards = Vec::new();
-    if job.mode == GrantMode::Write {
+    if job.mode == GrantMode::Write && job.guards {
         for rel in GUARDS {
             let source = job.source.join(rel);
             let Ok(canonical) = fs::canonicalize(&source) else {

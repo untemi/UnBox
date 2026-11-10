@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Graphical approval dialog for UnBox access requests.
 //!
 //! This is a small, self-contained GTK4 app. The grant helper spawns it only
@@ -272,6 +274,10 @@ fn main() {
         let warning = label(warning, args.mode.warning_class());
         main_content.append(&warning);
     }
+    if let Some(warning) = sensitive_warning(&args.path) {
+        let warning = label(warning, "danger");
+        main_content.append(&warning);
+    }
 
     // Main buttons
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -469,6 +475,28 @@ fn main() {
         println!("{reason}");
     }
     process::exit(decision.get());
+}
+
+fn sensitive_warning(path: &str) -> Option<&'static str> {
+    let path = path.to_lowercase();
+    let sensitive = [
+        "/.ssh",
+        "/.gnupg",
+        "/.password-store",
+        "/.config",
+        "/.local/share/keyrings",
+        "/.netrc",
+        "/.git-credentials",
+        "/.env",
+        ".pem",
+        ".key",
+        "id_rsa",
+        "id_ed25519",
+    ];
+    sensitive
+        .iter()
+        .any(|needle| path.contains(needle))
+        .then_some("This path may contain credentials or secrets. Grant only what the task needs.")
 }
 
 fn parse_args() -> Result<Args, String> {

@@ -43,16 +43,19 @@ pub fn register(registry: &mut ToolRegistry) {
         registry,
         "click",
         "Click",
-        "Move to x,y and click. Coordinates are session pixels from screenshot or window geometry.",
+        "Click by accessibility ref or at x,y. Ref clicks use the AX action for a plain left click; other combinations use the pointer. Auto verification compares the focused window before and after.",
         json!({
             "type": "object",
-            "required": ["x", "y"],
             "properties": {
-                "x": {"type": "integer"},
-                "y": {"type": "integer"},
+                "ref": {"type": "string", "description": "Accessibility ref from observe. Preferred over x,y."},
+                "x": {"type": "integer", "description": "Session pixel coordinate when no ref is given."},
+                "y": {"type": "integer", "description": "Session pixel coordinate when no ref is given."},
                 "button": {"type": "integer", "minimum": 1, "maximum": 9, "default": 1},
                 "count": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1},
                 "hold_ms": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 12},
+                "interval_ms": {"type": "integer", "minimum": 10, "maximum": 1000, "default": 80},
+                "modifiers": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Modifiers to hold, such as ctrl+shift."},
+                "verify": {"type": "string", "enum": ["auto", "none", "pixels", "window"], "default": "auto"},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
             }
         }),
@@ -61,10 +64,10 @@ pub fn register(registry: &mut ToolRegistry) {
         registry,
         "scroll",
         "Scroll",
-        "Move to x,y and scroll by wheel steps.",
+        "Scroll at the current pointer position, or move to x,y first.",
         json!({
             "type": "object",
-            "required": ["x", "y", "direction"],
+            "required": ["direction"],
             "properties": {
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
@@ -78,7 +81,7 @@ pub fn register(registry: &mut ToolRegistry) {
         registry,
         "drag",
         "Drag",
-        "Press at from, drag to to, and release.",
+        "Press at from, move to to, and release. Modifiers can be held for the whole gesture.",
         json!({
             "type": "object",
             "required": ["from", "to"],
@@ -86,6 +89,8 @@ pub fn register(registry: &mut ToolRegistry) {
                 "from": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
                 "to": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
                 "button": {"type": "integer", "minimum": 1, "maximum": 9, "default": 1},
+                "modifiers": {"type": ["string", "array"], "items": {"type": "string"}},
+                "duration_ms": {"type": "integer", "minimum": 0, "maximum": 2000, "default": 150},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
             }
         }),
@@ -114,12 +119,14 @@ pub fn register(registry: &mut ToolRegistry) {
         registry,
         "type",
         "Type text",
-        "Type text into the focused sandbox window.",
+        "Type text, or set the value of an accessibility ref. Text over 4,096 characters or non-ASCII text uses clipboard paste by default; method=keys forces direct key events.",
         json!({
             "type": "object",
             "required": ["text"],
             "properties": {
                 "text": {"type": "string", "maxLength": 65536},
+                "ref": {"type": "string", "description": "Accessibility ref to set instead of typing into the focused widget."},
+                "method": {"type": "string", "enum": ["auto", "keys", "paste"], "default": "auto"},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
             }
         }),
@@ -128,12 +135,13 @@ pub fn register(registry: &mut ToolRegistry) {
         registry,
         "key",
         "Press key",
-        "Press and release one keysym, for example Return, Escape, Tab, or a letter.",
+        "Press one keysym. Use state down/up to hold and release a key across calls.",
         json!({
             "type": "object",
             "required": ["key"],
             "properties": {
-                "key": {"type": "string"},
+                "key": {"type": "string", "description": "Keysym name, for example Return, Escape, Page_Up, or a single character."},
+                "state": {"type": "string", "enum": ["tap", "down", "up"], "default": "tap"},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
             }
         }),

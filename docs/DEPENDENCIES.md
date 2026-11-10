@@ -57,14 +57,13 @@ Now:
 - `unbox-core`
 - `unbox-sys`
 
-Deferred until the Rust adapters replace the Python sidecars:
+Shipped adapters:
 
-- `wayland-client`, `wayland-protocols`, `wayland-protocols-wlr`, `wayland-backend`
-- `xkbcommon`
-- `wl-clipboard-rs`
-- `image` or `jpeg-encoder` plus `png`
-- `blake3` for frame hashes
-- `atspi` and `zbus` for the AX bridge
+- `wayland-client`, `wayland-protocols-wlr`, `wayland-backend` for the virtual
+  pointer
+- `wayland-scanner` for the virtual-keyboard client, generated at compile time
+- `sha2` for screenshot and click digests
+- Python GI and Atspi for the AX sidecar, with a Rust JSON-line client
 
 `rustix` 1.1.6 has safe wrappers for:
 
@@ -86,8 +85,8 @@ ioctl live in `unbox-sys`.
 - `serde`
 - `serde_json`
 - `base64` for screenshot image blocks
-- `schemars`
-- `thiserror`
+- `sha2` for screenshot and click digests
+- `unbox-core`, `unbox-platform`
 - `tracing`
 
 The MCP layer starts hand-rolled. `rmcp` is a candidate after the tool schema is frozen. It is not a default because it pulls an async runtime and a larger tree.
@@ -149,20 +148,20 @@ FUSE is not part of the plan. The live grant path uses kernel bind mounts.
 | `sway` | Headless compositor | None in this project |
 | `dbus-run-session` / `dbus-daemon` | Private bus | None |
 | `at-spi2-core` services | Accessibility | None |
-| `libxkbcommon` | Keymap for `wtype` | Pure Rust XKB, only if chosen |
-| `libwayland-client` | Sandbox pointer input | Pure Rust backend, deferred |
+| `libxkbcommon` / `xkbcli` | Named keysym lookup for the Rust virtual keyboard | Embedded US keymap, static fallback |
 | `gtk4` | Approval dialog (`unbox-approval`) | None for the native dialog; zenity is the fallback |
-| `wtype` | Sandbox keyboard input | Rust virtual keyboard, deferred |
-| `wl-copy`, `wl-paste` | Sandbox clipboard | Rust clipboard protocol, deferred |
+| `grim` | Screenshots and regions | None in this release |
+| `wl-copy`, `wl-paste` | Sandbox clipboard | None in this release |
+| Python 3, GI, Atspi | AX sidecar | Rust AT-SPI bridge, deferred |
+| `wayland-scanner` | Generates the virtual-keyboard client | Compile time |
 
 ### Replaced by Rust
 
 | Tool | Replacement |
 |---|---|
-| `grim` | `wayland-protocols-wlr` screencopy (deferred; `shot` uses `grim` today) |
-| `wl-copy`, `wl-paste` | `wl-clipboard-rs` |
 | `swaymsg` | Direct Sway IPC |
-| `python3`, `python-gobject` | `atspi` and `zbus`, after parity |
+| `wtype` | Rust virtual keyboard |
+| C `vptr` / `vkey` helpers | Rust virtual pointer and keyboard |
 | `src/vptr.c`, `src/vkey.c` | `unbox-platform` input |
 | `gcc`, `make` | Cargo |
 

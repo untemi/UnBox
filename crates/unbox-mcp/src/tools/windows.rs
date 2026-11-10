@@ -19,7 +19,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(ToolSpec {
         name: "app",
         title: "Manage applications",
-        description: "Launch, list, or close sandbox applications. Launch can wait for a new window.",
+        description: "Launch, list, or close sandbox applications. Launch with wait_ms verifies that a new window belongs to a process started in this sandbox; single-instance reuse returns existing=true and verified=false. Close terminates matching sandbox processes after closing their windows.",
         input_schema: json!({
             "type": "object",
             "required": ["action"],
@@ -47,10 +47,16 @@ pub fn register(registry: &mut ToolRegistry) {
             "type": "object",
             "required": ["kind"],
             "properties": {
-                "kind": {"type": "string", "enum": ["window", "window_gone", "time"]},
-                "app_id": {"type": "string"},
-                "title": {"type": "string"},
-                "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 60000, "default": 5000},
+                "kind": {"type": "string", "enum": ["text", "element", "window", "window_gone", "stable", "time"]},
+                "text": {"type": "string", "description": "Text to find in the accessibility tree. Required for text."},
+                "role": {"type": "string", "description": "Accessibility role to match. Required for element."},
+                "name": {"type": "string", "description": "Accessible name substring for element."},
+                "app_id": {"type": "string", "description": "Sway app_id substring for window and window_gone."},
+                "title": {"type": "string", "description": "Sway title substring for window and window_gone."},
+                "app": {"type": "string", "description": "Accessibility app filter for text and element."},
+                "window": {"type": "string", "description": "Accessibility window title filter for text and element."},
+                "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 5000},
+                "quiet_ms": {"type": "integer", "minimum": 50, "maximum": 5000, "default": 300},
                 "ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
             }
         }),
@@ -65,13 +71,17 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(ToolSpec {
         name: "window",
         title: "Control a sandbox window",
-        description: "Close, focus, move, or fullscreen a sandbox window by Sway window id.",
+        description: "List, focus, close, resize, float, tile, move, or fullscreen a sandbox window. Use an id or an app_id/title filter.",
         input_schema: json!({
             "type": "object",
-            "required": ["action", "id"],
+            "required": ["action"],
             "properties": {
-                "action": {"type": "string", "enum": ["close", "focus", "move", "fullscreen", "unfullscreen", "toggle_fullscreen"]},
+                "action": {"type": "string", "enum": ["list", "focus", "close", "resize", "float", "tile", "move", "fullscreen"]},
                 "id": {"type": "integer", "description": "Sway window id from windows."},
+                "app_id": {"type": "string", "description": "Case-insensitive app_id substring when id is omitted."},
+                "title": {"type": "string", "description": "Case-insensitive title substring when id is omitted."},
+                "width": {"type": "integer", "description": "Target client width for resize."},
+                "height": {"type": "integer", "description": "Target client height for resize."},
                 "x": {"type": "integer", "description": "X position for move."},
                 "y": {"type": "integer", "description": "Y position for move."}
             }
@@ -91,7 +101,7 @@ pub fn register(registry: &mut ToolRegistry) {
         input_schema: json!({
             "type": "object",
             "properties": {
-                "app_id": {"type": "string", "description": "Exact Sway app_id."},
+                "app_id": {"type": "string", "description": "Sway app_id substring."},
                 "title": {"type": "string", "description": "Case-insensitive title substring."},
                 "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 60000, "default": 5000},
                 "gone": {"type": "boolean", "description": "Wait until no window matches. Default false."}

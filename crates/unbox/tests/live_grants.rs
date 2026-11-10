@@ -134,6 +134,7 @@ fn live_grants_modes_revoke_open_file_inotify_git_and_rename() {
         "read.sh",
         &format!(
             "cat '{}/f.txt' > /tmp/out/read 2>&1\n\
+             ls -1 /tmp > /tmp/out/read_tmp\n\
              if echo x 2>/tmp/out/read_write > '{}/f.txt'; then echo wrote > /tmp/out/read_result; else echo denied > /tmp/out/read_result; fi\n\
              echo done > /tmp/out/read_done\n",
             source.display(),
@@ -153,6 +154,11 @@ fn live_grants_modes_revoke_open_file_inotify_git_and_rename() {
     assert_eq!(
         fs::read_to_string(out_file(&state, "read")).unwrap(),
         "host-data\n"
+    );
+    let inside_tmp = fs::read_to_string(out_file(&state, "read_tmp")).unwrap();
+    assert!(
+        !inside_tmp.contains("unbox-grant"),
+        "live grant staging leaked into the sandbox: {inside_tmp}"
     );
     assert_eq!(
         fs::read_to_string(out_file(&state, "read_result")).unwrap(),

@@ -248,3 +248,113 @@ fn doctor_reports_host_checks() {
     assert!(text.contains("seccomp"), "doctor output: {text}");
     let _ = fs::remove_dir_all(base);
 }
+
+#[test]
+fn write_guards_block_code_paths_and_the_override_allows_them() {
+    if !tool_available("bwrap", &["--version"]) || !tool_available("sway", &["--version"]) {
+        eprintln!("skipping: bwrap or sway is unavailable");
+        return;
+    }
+    let base = base();
+    let source = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap()
+        .join(format!(".unbox-guard-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&source);
+    fs::create_dir_all(source.join(".git/hooks")).unwrap();
+    fs::create_dir_all(source.join(".vscode")).unwrap();
+    fs::create_dir_all(source.join(".idea")).unwrap();
+    fs::write(source.join(".git/hooks/pre-commit"), "old\n").unwrap();
+    fs::write(source.join(".git/config"), "old\n").unwrap();
+    fs::write(source.join(".envrc"), "old\n").unwrap();
+    fs::write(source.join(".vscode/tasks.json"), "old\n").unwrap();
+    fs::write(source.join(".idea/workspace.xml"), "old\n").unwrap();
+
+    let start = run(
+        &[
+            "start",
+            "--res",
+            "640x480",
+            "--grant",
+            &format!("{}:write", source.display()),
+        ],
+        &base,
+    );
+    assert!(
+        start.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let state = json(&start.stdout);
+    let out = Path::new(state["paths"]["out"].as_str().unwrap()).to_path_buf();
+    let script = r#"
+for path in .git/hooks/pre-commit .git/config .envrc .vscode/tasks.json .idea/workspace.xml; do
+  if echo changed > "$1/$path" 2>/dev/null; then echo "WROTE $path" >> /tmp/out/guards; else echo "BLOCKED $path" >> /tmp/out/guards; fi
+done
+echo new > "$1/ordinary.txt"
+echo done >> /tmp/out/guards
+"#;
+    fs::write(base.join("in/guards.sh"), script).unwrap();
+    let exec = run(
+        &["exec", "sh", "/tmp/in/guards.sh", source.to_str().unwrap()],
+        &base,
+    );
+    assert!(exec.status.success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !out.join("guards").exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let report = fs::read_to_string(out.join("guards")).unwrap();
+    for path in [
+        ".git/hooks/pre-commit",
+        ".git/config",
+        ".envrc",
+        ".vscode/tasks.json",
+        ".idea/workspace.xml",
+    ] {
+        assert!(
+            report.contains(&format!("BLOCKED {path}")),
+            "guards: {report}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(source.join("ordinary.txt")).unwrap(),
+        "new\n"
+    );
+    stop(&base);
+
+    let start = run(
+        &[
+            "start",
+            "--res",
+            "640x480",
+            "--no-write-guards",
+            "--grant",
+            &format!("{}:write", source.display()),
+        ],
+        &base,
+    );
+    assert!(
+        start.status.success(),
+        "override start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    fs::write(base.join("in/guards2.sh"), script).unwrap();
+    let exec = run(
+        &["exec", "sh", "/tmp/in/guards2.sh", source.to_str().unwrap()],
+        &base,
+    );
+    assert!(exec.status.success());
+    let out = Path::new(json(&start.stdout)["paths"]["out"].as_str().unwrap()).to_path_buf();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !out.join("guards").exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let report = fs::read_to_string(out.join("guards")).unwrap();
+    assert!(
+        report.contains("WROTE .git/hooks/pre-commit"),
+        "override report: {report}"
+    );
+    stop(&base);
+    let _ = fs::remove_dir_all(&source);
+}

@@ -27,7 +27,6 @@ pub fn register(registry: &mut ToolRegistry) {
                 "gpu": {"type": "boolean", "description": "Expose /dev/dri and use the GL renderer.", "default": false},
                 "net": {"type": "boolean", "description": "Keep the host network namespace.", "default": false},
                 "allow_32bit": {"type": "boolean", "description": "Allow the i386 seccomp ABI. x32 stays killed.", "default": false},
-                "pass_env": {"type": "array", "items": {"type": "string"}, "description": "Host environment variable names to pass."},
                 "strict_home": {"type": "boolean", "description": "Remount the scratch home read-only after grants.", "default": false},
                 "hide_system_paths": {"type": "boolean", "description": "Hide /srv, /root, and /var/log.", "default": false}
             }
@@ -49,6 +48,19 @@ pub fn register(registry: &mut ToolRegistry) {
             title: "Stop sandbox",
             read_only_hint: false,
             destructive_hint: true,
+            open_world_hint: false,
+        },
+    });
+
+    registry.register(ToolSpec {
+        name: "sandbox_attach",
+        title: "Attach to the sandbox",
+        description: "Return the running session and its paths. Fails with no_session when nothing is running.",
+        input_schema: json!({"type": "object", "properties": {}}),
+        annotations: ToolAnnotations {
+            title: "Attach to the sandbox",
+            read_only_hint: true,
+            destructive_hint: false,
             open_world_hint: false,
         },
     });

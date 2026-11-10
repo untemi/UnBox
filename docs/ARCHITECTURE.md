@@ -33,8 +33,9 @@ unbox mcp
 ```
 
 The workspace uses this layout. `unbox-platform` contains the bubblewrap
-planner, seccomp filter, session lifecycle, live grants, Sway IPC, and the
-input, and the AX placeholder. `unbox` and `unbox-approval` are the binaries.
+planner, seccomp filter, session lifecycle, live grants, Sway IPC, input
+clients, the AX client, and the grant helper. `unbox` and `unbox-approval`
+are the binaries.
 FUSE and `unbox-broker` are removed.
 
 ## Crates
@@ -93,7 +94,7 @@ MCP server:
 - JSON-RPC over stdio
 - request and response types
 - tool registry
-- schemas generated with `schemars`
+- hand-written tool schemas, with the `schemars` difference recorded in `CHECKLIST.md`
 - `initialize`, `tools/list`, `tools/call`
 - domain handlers
 
@@ -298,12 +299,12 @@ stage inside the sandbox.
 ### AT-SPI
 
 - private D-Bus session
-- Python sidecar until the Rust bridge passes parity
-- `atspi` and `zbus` when the Rust bridge is ready
+- Python AT-SPI sidecar behind a typed Rust client. The sidecar decision is recorded in `PLAN.md`.
+- the sidecar stays for 1.0; a Rust AT-SPI bridge is future work
 
 ### Input
 
-- C helpers are sidecars until the Rust input path passes parity
+- Rust virtual pointer and Rust virtual keyboard clients, with no C input helpers
 - Rust input uses Wayland virtual pointer and keyboard protocols
 - clipboard ownership stays in a long-lived process, not a short-lived CLI call
 

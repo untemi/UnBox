@@ -16,6 +16,12 @@ pub enum GrantMode {
 pub struct Grant {
     pub path: PathBuf,
     pub mode: GrantMode,
+    #[serde(default = "default_guards")]
+    pub guards: bool,
+}
+
+fn default_guards() -> bool {
+    true
 }
 
 impl Grant {
@@ -42,7 +48,16 @@ impl Grant {
         if path.to_string_lossy().contains('\0') {
             return Err(Error::InvalidArgument("grant path contains NUL".into()));
         }
-        Ok(Self { path, mode })
+        Ok(Self {
+            path,
+            mode,
+            guards: true,
+        })
+    }
+
+    pub fn with_guards(mut self, guards: bool) -> Self {
+        self.guards = guards;
+        self
     }
 
     pub fn contains(&self, path: &Path) -> bool {

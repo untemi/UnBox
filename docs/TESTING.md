@@ -80,10 +80,9 @@ Cover:
 - a denial without a reason stores no reason
 - `unbox grant add` without a click times out and applies nothing
 - a direct helper call without a click times out and applies nothing
-- `wtype` on a real display approves a zenity question dialog (this is a
+- a host virtual-keyboard client approves a zenity question dialog (this is a
   bypass, not a pass criterion)
-- `wtype` can key the GTK4 approval dialog for the same reason
-- a nested Sway plus `wtype` approves a dialog on a fake display (bypass)
+- a host virtual-keyboard client can key the GTK4 approval dialog for the same reason
 - a custom namespace helper can mount without the dialog (bypass)
 - `/usr/bin/zenity` is used directly so `PATH` changes do not redirect it
 - `unbox-approval` is built next to `unbox` and is what the helper runs first
@@ -111,7 +110,7 @@ Cover:
 
 The Python `compute_use` and `fuzz` suites are the primary protocol tests during the port. They run against the Rust binary through the MCP binary path.
 
-The C input helpers and Python AX bridge remain sidecars during Phase 3. The MCP parity gate does not require Rust input or Rust AX.
+Input is fully Rust: a virtual pointer and a virtual keyboard with an embedded US keymap. AX uses a Python AT-SPI sidecar behind a Rust client.
 
 ### Security tests
 
@@ -297,24 +296,18 @@ During Phase 2:
 - route lifecycle, windows, and grants to the Rust controller
 - test live grants through the existing MCP tools
 
-During Phase 3:
+Completed against the Rust binary:
 
-- set `SANDBOX_MCP` to the Rust binary
-- run `compute_use` and `fuzz`
-- compare tool names, schemas, error codes, and effects
-- keep the C input helpers and Python AX bridge as sidecars
-- do not change a test to match a Rust-only behavior without recording the reason
+- `tests/fuzz.py`: 164 cases, 0 failures, using a wrapper that runs `unbox mcp`
+- `tests/compute_use.py` with a harness adapted for the Rust state schema and
+  the removed C helpers: all checks pass
+- `tests/smoke.py` with the same harness adaptation: all checks pass
+- Rust `mcp_parity`, `input_parity`, `ax_bridge`, `live_grants`, `escape`,
+  `cli`, and `seccomp_32bit` integration tests
 
-During Phase 4:
-
-- run the input tests against Rust `vptr` and `vkey`
-- check Blender modifier combos and long text
-- remove the C helpers only after the Rust path passes
-
-During Phase 5:
-
-- run the AX tests against the Rust bridge or the Python sidecar
-- keep the sidecar until parity is proven
+Recorded differences from the oracle are listed in `CHECKLIST.md`. The old C
+helpers and Python AX bridge are not used by the Rust MCP. The AX sidecar
+remains because a Rust AT-SPI bridge was not required for parity.
 
 ## Test matrix
 

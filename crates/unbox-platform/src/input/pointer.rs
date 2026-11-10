@@ -137,16 +137,29 @@ impl WaylandPointer {
     }
 
     pub fn click(&mut self, button: u8, hold_ms: u64) -> Result<()> {
-        let button = button_code(button);
-        self.pointer
-            .button(now_ms(), button, wl_pointer::ButtonState::Pressed);
-        self.pointer.frame();
-        self.roundtrip()?;
+        self.press(button)?;
         if hold_ms > 0 {
             std::thread::sleep(Duration::from_millis(hold_ms));
         }
-        self.pointer
-            .button(now_ms(), button, wl_pointer::ButtonState::Released);
+        self.release(button)
+    }
+
+    pub fn press(&mut self, button: u8) -> Result<()> {
+        self.pointer.button(
+            now_ms(),
+            button_code(button),
+            wl_pointer::ButtonState::Pressed,
+        );
+        self.pointer.frame();
+        self.roundtrip()
+    }
+
+    pub fn release(&mut self, button: u8) -> Result<()> {
+        self.pointer.button(
+            now_ms(),
+            button_code(button),
+            wl_pointer::ButtonState::Released,
+        );
         self.pointer.frame();
         self.roundtrip()
     }
@@ -169,17 +182,31 @@ impl WaylandPointer {
     }
 
     pub fn drag(&mut self, from: (i32, i32), to: (i32, i32), button: u8) -> Result<()> {
+        self.drag_for(from, to, button, 144)
+    }
+
+    pub fn drag_for(
+        &mut self,
+        from: (i32, i32),
+        to: (i32, i32),
+        button: u8,
+        duration_ms: u64,
+    ) -> Result<()> {
         self.move_to(from.0, from.1)?;
         let button = button_code(button);
         self.pointer
             .button(now_ms(), button, wl_pointer::ButtonState::Pressed);
         self.pointer.frame();
         self.roundtrip()?;
-        for step in 1..=12 {
-            let x = from.0 + (to.0 - from.0) * step / 12;
-            let y = from.1 + (to.1 - from.1) * step / 12;
+        let steps = (duration_ms / 8).clamp(2, 120);
+        let delay = duration_ms / steps;
+        for step in 1..=steps {
+            let x = from.0 + (to.0 - from.0) * step as i32 / steps as i32;
+            let y = from.1 + (to.1 - from.1) * step as i32 / steps as i32;
             self.move_to(x, y)?;
-            std::thread::sleep(Duration::from_millis(12));
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
         }
         self.pointer
             .button(now_ms(), button, wl_pointer::ButtonState::Released);

@@ -12,7 +12,8 @@ pub fn register(registry: &mut ToolRegistry) {
             "required": ["name", "text"],
             "properties": {
                 "name": {"type": "string", "description": "Single file name, no slashes."},
-                "text": {"type": "string", "description": "File contents."}
+                "text": {"type": "string", "description": "File contents, up to 1 MiB."},
+                "overwrite": {"type": "boolean", "default": false, "description": "Replace an existing regular file."}
             }
         }),
         annotations: ToolAnnotations {
@@ -25,13 +26,17 @@ pub fn register(registry: &mut ToolRegistry) {
 
     registry.register(ToolSpec {
         name: "copy_out",
-        title: "Read a sandbox output file",
-        description: "Read a UTF-8 text file from the session out directory. The sandbox writes it at /tmp/out/<name>.",
+        title: "Copy a sandbox file out",
+        description: "Copy a file up to 1 GiB from a running sandbox application's mount namespace into the session out dir. Use for apps that cannot see /tmp/out.",
         input_schema: json!({
             "type": "object",
-            "required": ["name"],
+            "required": ["path"],
             "properties": {
-                "name": {"type": "string", "description": "Single file name, no slashes."}
+                "path": {"type": "string", "description": "Absolute path in the app's view, for example /tmp/duck.blend."},
+                "dest": {"type": "string", "description": "Plain file name in the session out dir. Defaults to the source basename."},
+                "app_id": {"type": "string", "description": "Select an app by app_id, matched against its command line or .flatpak-info."},
+                "pid": {"type": "integer", "description": "Select an app by host pid or namespace pid."},
+                "overwrite": {"type": "boolean", "default": false, "description": "Replace an existing regular file."}
             }
         }),
         annotations: ToolAnnotations {

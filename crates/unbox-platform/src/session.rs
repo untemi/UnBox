@@ -114,7 +114,7 @@ pub fn start(options: &StartOptions) -> Result<SessionState> {
     for grant in &options.grants {
         let canonical =
             fs::canonicalize(&grant.path).map_err(|source| io_error(&grant.path, source))?;
-        grants.push(Grant::new(canonical, grant.mode)?);
+        grants.push(Grant::new(canonical, grant.mode)?.with_guards(grant.guards));
     }
 
     let filter = seccomp::filter_bytes(options.allow_32bit)?;

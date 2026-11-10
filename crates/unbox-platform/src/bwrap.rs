@@ -124,7 +124,9 @@ pub fn build(spec: &SandboxSpec<'_>) -> Result<Vec<String>> {
                 push(&mut args, "--bind");
                 push(&mut args, target.display().to_string());
                 push(&mut args, target.display().to_string());
-                add_guards(&mut args, target)?;
+                if grant.guards {
+                    add_guards(&mut args, target)?;
+                }
             }
             GrantMode::Tmpfs => {
                 push(&mut args, "--dir");

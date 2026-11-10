@@ -88,9 +88,15 @@ fn collect(node: &Value, workspace: Option<&str>, out: &mut Vec<Window>) {
         || node.get("pid").and_then(Value::as_u64).unwrap_or(0) > 0;
     if matches!(node_type, "con" | "floating_con") && has_window {
         let rect = node.get("rect").cloned().unwrap_or(Value::Null);
+        let window_rect = node.get("window_rect").cloned().unwrap_or(Value::Null);
         out.push(Window {
             id: WindowId(node.get("id").and_then(Value::as_u64).unwrap_or(0)),
             title: node
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            name: node
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("")
@@ -116,6 +122,18 @@ fn collect(node: &Value, workspace: Option<&str>, out: &mut Vec<Window>) {
                 y: rect.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
                 width: rect.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
                 height: rect.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+            },
+            window_rect: super::Rect {
+                x: window_rect.get("x").and_then(Value::as_i64).unwrap_or(0) as i32,
+                y: window_rect.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
+                width: window_rect
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32,
+                height: window_rect
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32,
             },
             workspace: workspace.unwrap_or("").to_string(),
         });

@@ -24,6 +24,8 @@ pub struct StartArgs {
     #[arg(long)]
     pub hide_system_paths: bool,
     #[arg(long)]
+    pub no_write_guards: bool,
+    #[arg(long)]
     pub config: Option<PathBuf>,
 }
 
@@ -34,7 +36,7 @@ pub fn run(args: StartArgs) -> anyhow::Result<()> {
     let resolution: Resolution = args.res.parse().context("invalid resolution")?;
     let mut grants = Vec::with_capacity(args.grant.len());
     for spec in &args.grant {
-        grants.push(parse_grant(spec)?);
+        grants.push(parse_grant(spec)?.with_guards(!args.no_write_guards));
     }
     let base = super::base();
     let state = session::start(&StartOptions {

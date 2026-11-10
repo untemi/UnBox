@@ -6,6 +6,7 @@ pub mod doctor;
 pub mod exec;
 pub mod grant;
 pub mod internal_grant;
+pub mod script;
 pub mod shot;
 pub mod start;
 pub mod status;

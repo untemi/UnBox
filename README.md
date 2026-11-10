@@ -1,36 +1,49 @@
 # UnBox
 
-Rust rewrite of `agent-sandbox`. This is the main UnBox repository. The
-controller is working: sandbox lifecycle, Sway control, screenshots, pointer and
-keyboard input, clipboard, and user-approved live grants. The accessibility
-bridge is still a placeholder.
+UnBox is the Rust rewrite of `agent-sandbox`. It runs a headless Sway
+session inside bubblewrap, controls windows and applications, reads the
+accessibility tree, sends pointer and keyboard input, shares files and the
+clipboard, and applies user-approved host grants without restarting the
+sandbox.
 
-The Python implementation in the `agent-sandbox` repository stays as the reference until each parity gate passes.
+The Python implementation in `agent-sandbox` is the oracle and stays archived
+for parity checks. The migration record is in [docs/MIGRATION.md](docs/MIGRATION.md).
 
 ## Documentation
 
-Read [docs/PLAN.md](docs/PLAN.md) first. The full set:
-
 - [Plan](docs/PLAN.md)
+- [Implementation checklist](docs/CHECKLIST.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Safety](docs/SAFETY.md)
 - [Home access](docs/HOME_ACCESS.md)
 - [Testing](docs/TESTING.md)
 - [MCP tools](docs/MCP.md)
 - [Dependencies](docs/DEPENDENCIES.md)
+- [Compatibility](docs/COMPATIBILITY.md)
+- [Packaging](docs/PACKAGING.md)
+- [Release](docs/RELEASE.md)
+- [Security review](docs/SECURITY-REVIEW.md)
+- [Migration](docs/MIGRATION.md)
 
-## Target layout
+## Layout
 
 | Crate | Responsibility |
 |---|---|
 | `unbox-core` | Policy, grants, state, paths, shared errors |
-| `unbox-platform` | Bubblewrap, session lifecycle, live mounts, seccomp, Sway IPC, requests, audit |
+| `unbox-platform` | Bubblewrap, session lifecycle, live mounts, seccomp, Sway IPC, AX client, input, capture, requests, audit |
 | `unbox-mcp` | MCP JSON-RPC server, tool schemas, tool handlers |
 | `unbox-sys` | The only crate with `unsafe`: `open_tree`, `move_mount`, `NS_GET_USERNS` |
 | `unbox-approval` | GTK4 approval dialog, separate binary |
 | `unbox` | CLI, `mcp` subcommand, hidden grant helper |
 
-One binary:
+Both binaries must be built together so the approval dialog sits next to the
+CLI:
+
+```sh
+cargo build --workspace
+```
+
+## Commands
 
 ```text
 unbox start
@@ -40,50 +53,60 @@ unbox exec
 unbox windows
 unbox shot
 unbox grant
+unbox doctor
 unbox mcp
+unbox internal-grant   (hidden, used by the grant helper)
+unbox script           (hidden, oracle compatibility)
 ```
 
-The workspace uses the six-crate layout. `start`, `stop`, `status`, `exec`,
-`windows`, `shot`, live `read`/`write`/`tmpfs` grants, the GTK4 approval
-dialog, and the MCP control surface work against a real headless Sway. Pointer
-and keyboard input use the sandbox Wayland protocols. AX trees are not
-implemented. Firefox, Chromium, Electron, and Flatpak are untested.
+`unbox mcp` exposes 31 tools:
 
-Build the whole workspace so the approval dialog is built next to the CLI:
+- lifecycle: `sandbox_status`, `sandbox_start`, `sandbox_attach`,
+  `sandbox_stop`, `resolution`, `sandbox_exec`, `sandbox_log`
+- observe: `windows`, `wait_window`, `wait`, `observe`, `screenshot`
+- windows and apps: `window`, `app`
+- input: `move`, `click`, `scroll`, `drag`, `stroke`, `type`, `key`, `hotkey`,
+  `releasekeys`
+- files and clipboard: `copy_in`, `copy_out`, `clipboard`
+- control: `set_value`, `run`, `guide`
+- access: `grants`, `request_access`
 
-```sh
-cargo build --workspace
-```
+`observe` returns an accessibility tree with stable refs. `type`, `click`, and
+`set_value` accept those refs. When an application has no accessibility tree,
+`observe` falls back to an image unless `image=none` is set.
+
+Host access is the only user-gated part. `request_access` opens a modal
+Approve/Deny dialog, and only the user can click Approve. The agent cannot
+approve through a command, input injection, a namespace tool, or the dialog.
+Write grants keep hooks, editor tasks, and direnv read-only unless the caller
+explicitly disables the guards, which produces a warning.
 
 ## Rules
 
-- Keep files small. Split by domain, not by type. Treat 500 lines as a warning, not a target.
+- Keep files small. Split by domain, not by type.
 - Put reusable behavior in library crates. The binary parses arguments and calls libraries.
-- Use typed errors. Do not add string-prefix error handling.
+- Use typed errors.
 - Every first-party crate uses `#![forbid(unsafe_code)]`, except `unbox-sys`.
-  Its three reviewed syscall wrappers are the only `unsafe` in the workspace.
-  If another feature seems to need `unsafe`, redesign or use a safe dependency.
-- Test the binaries through the MCP and CLI interfaces. Do not rewrite the Python test suite first.
+  Its reviewed syscall wrappers are the only `unsafe` in the workspace.
+- Test the binaries through the MCP and CLI interfaces.
 - No `unwrap` in library code outside tests.
-- Add packages with `cargo add -p <crate> <package>`. Do not hand-edit dependency versions.
-- Refresh the lockfile with `cargo update`. The workspace uses the installed Rust toolchain; there is no fixed MSRV.
 - No FUSE broker. Live grants use kernel bind mounts.
 
-## Migration order
+## Build and test
 
-1. Freeze the Python version as the oracle, write the threat model, and add `unbox doctor`.
-2. `unbox-core` policy plus CLI, with static `read`, `tmpfs`, and `write` modes.
-3. Rust controller under the Python MCP, with live grants through kernel bind mounts.
-4. Rust MCP parity with the Python suites.
-5. Rust input, replacing the C helpers.
-6. Rust AX bridge or a recorded sidecar decision.
-7. Hardening, packaging, CI, and release.
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p unbox -- doctor
+```
 
-## Toolchain and dependencies
+The test suite starts real headless Sway sessions for CLI, MCP, input, AX, and
+escape tests. Tests skip when `bwrap`, `sway`, `zenity`, `foot`, or Python GI
+is unavailable.
 
-The workspace uses the installed Rust toolchain. The current compiler is 1.99.1 and the edition is 2024.
-
-There is no fixed MSRV. Cargo resolves packages against the installed toolchain, so a low `rust-version` cannot hold packages back.
+The workspace uses the installed stable Rust toolchain. The current compiler
+is 1.99.1 and the edition is 2024. There is no fixed MSRV.
 
 Add packages only with cargo:
 
@@ -91,34 +114,3 @@ Add packages only with cargo:
 cargo add -p unbox-core some-package
 cargo update
 ```
-
-Do not hand-edit dependency versions. The workspace uses caret ranges. Cargo resolves them into `Cargo.lock`, and `cargo update` refreshes that file to the latest compatible versions.
-
-Update the compiler with `rustup update stable`.
-
-## Commands
-
-```sh
-cargo update
-cargo check
-cargo fmt --check
-cargo test
-cargo run -p unbox -- --help
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"review","version":"1"}}}' | cargo run -p unbox -- mcp
-```
-
-`unbox mcp` exposes the sandbox control surface:
-
-- lifecycle: `sandbox_start`, `sandbox_stop`, `sandbox_status`, `resolution`,
-  `sandbox_log`
-- run and apps: `sandbox_exec`, `app`, `windows`, `wait_window`, `wait`,
-  `window`
-- observe: `observe`, `screenshot`
-- input: `move`, `click`, `scroll`, `drag`, `stroke`, `type`, `key`, `hotkey`,
-  `releasekeys`
-- files and clipboard: `copy_in`, `copy_out`, `clipboard`
-- access: `grants`, `request_access`
-- docs: `guide`
-
-Host access is the only user-gated part: `request_access` opens the approval
-dialog and only the user can click Approve.

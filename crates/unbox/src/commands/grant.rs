@@ -16,6 +16,8 @@ pub enum GrantCommand {
         path: PathBuf,
         #[arg(long)]
         mode: String,
+        #[arg(long)]
+        no_guards: bool,
     },
     List,
     Revoke {
@@ -64,14 +66,24 @@ pub fn run(args: GrantArgs) -> anyhow::Result<()> {
             );
             Ok(())
         }
-        GrantCommand::Add { path, mode } => {
+        GrantCommand::Add {
+            path,
+            mode,
+            no_guards,
+        } => {
             let mode: GrantMode = mode.parse().context("invalid grant mode")?;
             let path = super::expand_path(&path)?;
             let path = std::fs::canonicalize(&path)
                 .with_context(|| format!("grant path does not exist: {}", path.display()))?;
             print_scope(&path, mode);
             let base = super::base();
-            let state = unbox_platform::grants::add(&base, Grant::new(path, mode)?)?;
+            let grant = Grant::new(path, mode)?.with_guards(!no_guards);
+            if no_guards && mode == GrantMode::Write {
+                eprintln!(
+                    "warning: write guards are disabled for this grant; hooks and editor tasks can be changed"
+                );
+            }
+            let state = unbox_platform::grants::add(&base, grant)?;
             print_state(&base, &state)
         }
         GrantCommand::Revoke { path } => {

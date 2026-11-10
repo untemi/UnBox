@@ -32,6 +32,8 @@ pub enum InternalGrantAction {
         #[arg(long)]
         mode: String,
         #[arg(long)]
+        no_guards: bool,
+        #[arg(long)]
         base: PathBuf,
         #[arg(long, default_value = "manual grant")]
         reason: String,
@@ -59,6 +61,7 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
             target,
             scratch,
             mode,
+            no_guards,
             base,
             reason,
             request_id,
@@ -73,6 +76,7 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
                 target,
                 scratch,
                 mode,
+                guards: !no_guards,
                 reason: reason.clone(),
                 request_id: request_id.clone(),
             };

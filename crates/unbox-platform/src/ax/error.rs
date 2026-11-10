@@ -1,7 +1,7 @@
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("not implemented: {0}")]
-    NotImplemented(&'static str),
+    #[error("ax_unavailable: {0}")]
+    Unavailable(String),
     #[error("ax protocol: {0}")]
     Protocol(String),
     #[error("io: {0}")]

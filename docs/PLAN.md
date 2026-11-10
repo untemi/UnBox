@@ -8,14 +8,16 @@ The Python implementation stays in the `agent-sandbox` repository as the oracle 
 
 ## Status
 
-The controller slice works on Arch.
+Version 1.0.0 is implemented on Arch. The current state is tracked in
+`CHECKLIST.md`.
 
 - The workspace builds, formats, and tests in the six-crate layout.
 - The approval prompt is a separate GTK4 app (`unbox-approval`), with zenity as
   a fallback.
-- `unbox mcp` answers lifecycle, resolution, exec, apps, windows, wait, window
-  control, observe, screenshot, log, input, clipboard, file staging, grants,
-  and request_access. Host access still requires the user.
+- `unbox mcp` exposes 31 tools: lifecycle, resolution, exec, apps, windows,
+  wait, window control, AX observation, screenshot, log, pointer and keyboard
+  input, clipboard, file staging, batches, grants, and request_access. Host
+  access still requires the user.
 - The `unbox` binary exposes `start`, `stop`, `status`, `exec`, `windows`,
   `shot`, `grant`, `doctor`, and `mcp`.
 - `start`, `status`, `exec`, `windows`, `shot`, and `stop` were verified against
@@ -27,9 +29,9 @@ The controller slice works on Arch.
   dialog, so there is no silent command apply.
 - The policy fixes and tests for most-specific-wins and component containment
   are in place.
-- Pointer and keyboard input are implemented in the Rust MCP. AX remains a
-  placeholder. Firefox, Chromium, Electron, and Flatpak compatibility is
-  untested.
+- Pointer and keyboard input are Rust clients. AX uses the recorded Python
+  AT-SPI sidecar. Firefox, Chromium, Electron, Blender, and Flatpak
+  compatibility is untested.
 
 ## Verified assumptions
 
@@ -420,10 +422,12 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 - The release has a security review and a compatibility matrix.
 - The documentation matches the shipped behavior.
 
-## Open decisions
+## Decisions
 
-- License choice.
-- Whether the seccomp policy stays a deny-list or moves to an allowlist.
-- Whether the minimal root ships at 1.0 or stays opt-in.
-- Whether the AX bridge becomes Rust or stays a Python sidecar.
-- Whether the default root hide list stays at `/mnt`, `/media`, and `/run/media` or grows later.
+- License: MIT OR Apache-2.0.
+- The seccomp policy stays a deny-list with non-native ABIs killed.
+- The larger root hide list stays opt-in behind `hide_system_paths`.
+- The AX bridge stays a Python AT-SPI sidecar behind the typed Rust client.
+- The default root hide list stays `/mnt`, `/media`, and `/run/media`.
+- Keyboard input is a Rust virtual-keyboard client, not `wtype`.
+- The version is 1.0.0 for the release gate.
