@@ -125,24 +125,47 @@ fn mcp_lists_the_control_tools() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    for name in [
+    let mut expected = vec![
         "sandbox_status",
         "sandbox_start",
+        "sandbox_attach",
+        "sandbox_restart",
         "sandbox_stop",
         "sandbox_exec",
+        "sandbox_log",
+        "resolution",
         "windows",
+        "wait_window",
+        "wait",
+        "window",
+        "app",
+        "observe",
         "screenshot",
-        "move",
-        "click",
-        "type",
-        "key",
         "copy_in",
         "copy_out",
+        "move",
+        "click",
+        "scroll",
+        "drag",
+        "stroke",
+        "type",
+        "key",
+        "hotkey",
+        "releasekeys",
+        "clipboard",
+        "set_value",
+        "run",
+        "guide",
         "grants",
         "request_access",
-    ] {
-        assert!(names.contains(&name), "missing tool {name}");
-    }
+    ];
+    expected.sort_unstable();
+    let mut actual = names.clone();
+    actual.sort_unstable();
+    assert_eq!(
+        actual, expected,
+        "MCP tool contract changed; update docs/MCP.md"
+    );
     let _ = fs::remove_dir_all(base);
 }
 
