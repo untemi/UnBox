@@ -233,29 +233,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "unbox-ax"
-version = "0.1.0"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
-name = "unbox-broker"
-version = "0.1.0"
-dependencies = [
- "clap",
- "serde",
- "thiserror",
- "unbox-core",
-]
-
-[[package]]
-name = "unbox-cli"
+name = "unbox"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "unbox-core",
+ "unbox-mcp",
+ "unbox-platform",
 ]
 
 [[package]]
@@ -267,28 +252,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "unbox-input"
-version = "0.1.0"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
 name = "unbox-mcp"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "unbox-core",
+ "unbox-platform",
 ]
 
 [[package]]
-name = "unbox-sway"
+name = "unbox-platform"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "unbox-core",
 ]
 
 [[package]]

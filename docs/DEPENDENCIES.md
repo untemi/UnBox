@@ -64,7 +64,9 @@ Use the pure Rust Wayland backend when possible. `libxkbcommon` is a C library a
 - `openat2`
 - `setns` as `move_into_link_name_space` and `move_into_thread_name_spaces`
 
-It does not expose `mount_setattr`. Use staging plus remount for read-only live mounts.
+It does not expose `mount_setattr`. Compose read-only mounts with bind plus remount in the private mount namespace.
+
+`NS_GET_USERNS` has no safe `rustix` wrapper. Phase 2 must choose between a controller-created user namespace and a single-purpose `unbox-sys` crate with one reviewed ioctl. No other crate may use `unsafe`.
 
 ### `unbox-mcp`
 
@@ -82,6 +84,15 @@ The MCP layer starts hand-rolled. `rmcp` is a candidate after the tool schema is
 - `anyhow`
 - `toml` for the config file
 - `tracing` and `tracing-subscriber` for logs
+
+### `unbox-sys` (only if Phase 2 needs it)
+
+- `libc` or the smallest available syscall wrapper
+- one function: `owner_userns_fd(mount_ns_fd)`
+- one reviewed `unsafe` block with a safety comment
+- unit tests for the ioctl wrapper
+
+No other crate may use `unsafe`.
 
 ### Testing
 
@@ -133,7 +144,7 @@ FUSE is not part of the plan. The live grant path uses kernel bind mounts.
 | `flatpak` | Flatpak app workloads |
 | Mesa / llvmpipe | Software OpenGL |
 | Fonts and fontconfig | App rendering |
-| systemd | Optional cgroup scope |
+| systemd | Deferred cgroup scope |
 
 ### Test only
 
@@ -162,7 +173,7 @@ Use `cargo add` only after those questions are answered.
 
 ## Unsafe dependency policy
 
-First-party crates forbid `unsafe`.
+First-party crates forbid `unsafe`. The only possible exception is the single-purpose `unbox-sys` ioctl crate described above.
 
 Dependencies may use `unsafe` internally. That is acceptable only when:
 
@@ -172,7 +183,7 @@ Dependencies may use `unsafe` internally. That is acceptable only when:
 - the dependency is isolated behind an adapter
 - `cargo geiger`, `cargo deny`, and `cargo audit` are clean enough for the release
 
-No first-party `unsafe` is allowed. A dependency that would force `unsafe` in our code is the wrong dependency.
+No first-party `unsafe` is allowed outside `unbox-sys`. A dependency that would force `unsafe` in any other crate is the wrong dependency.
 
 ## Avoided dependencies
 
@@ -181,5 +192,5 @@ No first-party `unsafe` is allowed. A dependency that would force `unsafe` in ou
 - `rmcp` until the tool schema is frozen.
 - `fuser` and any FUSE binding.
 - Both `nix` and `rustix` unless a concrete process API needs both.
-- `libc` directly unless `rustix` cannot cover the call.
+- `libc` directly except inside the single-purpose `unbox-sys` ioctl crate.
 - Any crate that wants a global daemon, a network listener, or a second package manager.

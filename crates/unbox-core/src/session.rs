@@ -5,7 +5,11 @@ use crate::{Grant, Resolution, SessionPaths};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionState {
     pub running: bool,
+    pub boot_id: String,
     pub pid: Option<u32>,
+    pub pid_start: Option<u64>,
+    pub pgid: Option<u32>,
+    pub cgroup: Option<String>,
     pub resolution: Resolution,
     pub gpu: bool,
     pub net: bool,

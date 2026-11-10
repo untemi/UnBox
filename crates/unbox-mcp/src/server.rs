@@ -3,7 +3,7 @@ use std::io::{self, BufRead, Write};
 use serde_json::{Value, json};
 
 use crate::protocol::{Request, Response};
-use crate::tools::{ToolRegistry, lifecycle};
+use crate::tools::{ToolRegistry, control, lifecycle};
 
 const SERVER_INSTRUCTIONS: &str =
     "UnBox sandbox control. This is a skeleton build. Tools are not implemented yet.";
@@ -16,6 +16,7 @@ impl Server {
     pub fn new() -> Self {
         let mut tools = ToolRegistry::new();
         lifecycle::register(&mut tools);
+        control::register(&mut tools);
         Self { tools }
     }
 
@@ -111,5 +112,11 @@ mod tests {
     fn registry_contains_status() {
         let server = Server::new();
         assert!(server.tools().get("sandbox_status").is_some());
+    }
+
+    #[test]
+    fn registry_contains_grants() {
+        let server = Server::new();
+        assert!(server.tools().get("grants").is_some());
     }
 }

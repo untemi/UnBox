@@ -38,7 +38,7 @@ Every first-party crate starts with:
 #![forbid(unsafe_code)]
 ```
 
-No module may add an exception.
+No module may add an exception. If Phase 2 proves that `NS_GET_USERNS` needs an ioctl, it lives in a separate single-purpose `unbox-sys` crate with one reviewed `unsafe` function. No other exception is allowed.
 
 Use safe wrappers:
 
@@ -47,7 +47,7 @@ Use safe wrappers:
 - `seccompiler` for the seccomp filter
 - `std::process::Command` for external binaries
 
-Do not use `pre_exec`, raw `libc`, or a hand-written syscall wrapper.
+Do not use `pre_exec`, raw `libc`, or a hand-written syscall wrapper outside `unbox-sys`.
 
 Dependencies may use `unsafe` internally. That is a review gate, not an invisible fact:
 
@@ -123,12 +123,10 @@ Overlaps use most-specific-wins.
 - The mount plan follows the same order.
 - Differential tests compare the policy answer to actual access in a sandbox.
 
-The current skeleton has two bugs to fix in Phase 1:
+The two policy bugs are fixed and tested:
 
-- `can_write` ignores deeper read-only grants.
-- `Grant::contains` uses `Path::starts_with`.
-
-Do not port those bugs.
+- `can_write` now respects deeper read-only grants.
+- `Grant::contains` now rejects `..` and compares path components.
 
 ## Home model
 
@@ -138,6 +136,7 @@ Do not port those bugs.
 - A `write` grant is a read-write bind.
 - A `tmpfs` grant is a kernel overlay with a tmpfs upper layer.
 - `write` and `tmpfs` imply read.
+- The root stays read-only. `/mnt`, `/media`, and `/run/media` are hidden by default because they expose removable media. A larger hide list is opt-in.
 
 `write` is dangerous. The approval text must say that changes are real, persistent, and can delete files.
 
@@ -165,45 +164,48 @@ The host controller performs live mounts. The sandbox never gets mount privilege
 
 Rules:
 
-- Pin the user and mount namespace descriptors at session start.
-- Join the user namespace that owns the mount namespace, then join the mount namespace.
-- Run `setns` and `mount` in one process with no `exec`.
-- Open the approved source with `openat2`.
-- Attach with `open_tree` and `move_mount`.
-- For read-only, attach at a hidden staging path, remount read-only, then move it.
-- For `write`, attach read-write.
-- For `tmpfs`, mount a tmpfs at a staging path, create upper and work directories, mount an overlay, then move it.
+- Pin the mount namespace descriptor at session start.
+- Get the owning user namespace with `NS_GET_USERNS`.
+- Join the owning user namespace.
+- Unshare a private mount namespace with private propagation.
+- Compose the grant in that private namespace.
+- Open the source with `openat2`.
+- Clone the finished tree with `open_tree`.
+- Join the sandbox mount namespace and attach the clone with `move_mount`.
+- For read-only, compose with bind plus remount before cloning.
+- For `tmpfs`, mount a size-capped tmpfs, create upper and work directories, mount an overlay with `userxattr`, then clone it.
+- For revoke, lazy unmount and mount a read-only empty tmpfs on the same path.
 - Serialize mount operations per session.
-- Log every request, approval, mount, and unmount.
+- Log every request, grant, mount, and unmount.
 - Never accept a path or mode from the model for a mount that the user did not approve.
 - The mount code is not reachable from an MCP tool.
 
-`rustix` does not expose `mount_setattr`. Use the staging plus remount path. Do not add `unsafe` to get it.
+There is no stage inside the sandbox. A nested user namespace has nothing to find, so `--disable-userns` is not required.
 
-## Approval policy
+`rustix` does not expose `mount_setattr`. Use bind plus remount. Do not add `unsafe` to get it.
+
+The only possible unsafe exception is `NS_GET_USERNS`. `rustix` has no wrapper. Phase 2 must choose between a controller-created user namespace and a single reviewed `unbox-sys` ioctl crate. Every other crate stays `#![forbid(unsafe_code)]`.
+
+## Request policy
 
 The flow is:
 
 1. The model calls `request_access` with path, mode, and reason.
-2. The MCP returns `approval_required` with a request id.
-3. The user approves through a host GUI dialog or a confirmation code the model never sees.
-4. The host controller validates the request and applies the mount.
-5. The running app sees the new path.
+2. The MCP writes a pending request. It changes no grant.
+3. The `grants` tool lists active grants and pending requests.
+4. The user runs `unbox grant add PATH --mode MODE`.
+5. The host controller validates the path and applies the mount.
 
 Rules:
 
+- The request is notification-only.
+- Cap pending requests at five.
+- The reason is shown as untrusted text.
 - No approval flag in the MCP tool.
 - No approval token in a model-visible field.
-- The request id is random and single-use.
-- Requests expire.
-- Requests are rate-limited.
-- The prompt shows the canonical path and the mode.
-- The prompt says whether changes persist.
-- The reason is shown as untrusted text.
-- The audit log records request, decision, time, mode, and result.
-- `unbox grant <id>` alone is not out of band if the model has a host shell.
-- Use a host GUI dialog or a confirmation code for stronger cases.
-- Offer polkit password or FIDO2 touch for `write` grants when available.
+- The audit log records request, grant, revoke, time, and mode.
+- `unbox grant add` alone is not out of band if the model has a host shell.
+- If the harness gives the model a host shell, no grant system matters.
 
 ## Seccomp
 
@@ -213,15 +215,16 @@ Rules:
 - Do not copy the current deny-list unchanged.
 - Start with a deny-list that fails closed. Move to an allowlist only after compatibility testing.
 - Test the filter from a 32-bit binary, an x32 binary if available, and a normal 64-bit binary.
+- Block `io_uring` setup or prove it is safe for the syscall set we allow.
 - A filter that allows an unknown ABI is a bug.
 
 ## Cgroups
 
-- Optional cgroup scope for cleanup, memory limits, and PID limits.
-- Use systemd when available.
-- Fall back to process groups when systemd is unavailable.
+Deferred until after the first release.
+
+- The controller still cleans up by process group and pidfd.
 - A crashed controller must not leave the session running.
-- A cgroup that cannot be created is a warning, not silent success.
+- Revisit cgroup scopes for memory, PID, and tmpfs limits after 1.0.
 
 ## Socket policy
 
@@ -277,7 +280,8 @@ Every rule above needs a test:
 - a socket with the wrong peer UID is rejected
 - a socket without the session token is rejected
 - an MCP request cannot grant access
-- an expired approval does nothing
+- a pending request changes nothing
+- pending requests are capped at five
 - a revoked grant stops serving
 - a live `read` mount is read-only
 - a live `tmpfs` mount is discarded

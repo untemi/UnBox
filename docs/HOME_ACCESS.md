@@ -4,6 +4,8 @@
 
 The allowlist applies to `$HOME` only. The root and system paths stay as they are now: the host system mounted read-only, with normal system libraries and binaries available.
 
+The default root hides `/mnt`, `/media`, and `/run/media`, because those expose removable media. A larger hide list is opt-in.
+
 There is no deny list. A home path is available only if the user lists it in the start request. Everything else under `$HOME` is absent.
 
 The start request comes from the user. It does not come from `sandbox_start` arguments. If the MCP tool accepts paths, the model can grant itself access.
@@ -39,16 +41,23 @@ The start request is a CLI command or a TOML file.
 
 ```sh
 unbox start \
-  --read  ~/Development/project-a \
-  --write ~/Development/project-b \
-  --tmpfs ~/Development/project-c
+  --grant ~/Development/project-a:read \
+  --grant ~/Development/project-b:write \
+  --grant ~/Development/project-c:tmpfs
 ```
 
 ```toml
-[home]
-read  = ["~/Development/project-a"]
-write = ["~/Development/project-b"]
-tmpfs = ["~/Development/project-c"]
+[[grant]]
+path = "~/Development/project-a"
+mode = "read"
+
+[[grant]]
+path = "~/Development/project-b"
+mode = "write"
+
+[[grant]]
+path = "~/Development/project-c"
+mode = "tmpfs"
 ```
 
 Inside the sandbox:
@@ -63,13 +72,16 @@ Inside the sandbox:
 A grant can target a directory or a single file.
 
 ```sh
-unbox start --read ~/Documents/spec.md --read ~/Development/project
+unbox start --grant ~/Documents/spec.md:read --grant ~/Development/project:read
 ```
 
 A grant can also use a sandbox alias:
 
-```text
-~/Development/project-a  ->  /work/project-a
+```toml
+[[grant]]
+path = "~/Development/project-a"
+mode = "read"
+alias = "/work/project-a"
 ```
 
 The alias is a mount point inside the scratch home. The policy file records both paths.
@@ -113,25 +125,28 @@ Overlaps use most-specific-wins.
 
 The project is read-write. `vendor` is read-only inside it. The policy crate returns the decision and the mount plan follows the same order.
 
-The current skeleton gets this wrong. `can_write` checks for any writable grant before the deeper read grant. Phase 1 fixes it.
+The policy implements this and the tests cover both directions: write over read and read over write.
 
 ## Runtime grants
 
 The agent can request more access at any time while the session is running. The agent cannot approve the request.
 
 1. The agent calls `request_access` with path, mode, and reason.
-2. The MCP returns `approval_required` with a request id.
-3. The user approves through a host GUI dialog or a code the model never sees.
-4. The host controller validates the request and applies a kernel bind mount.
-5. The running app sees the new path without a restart.
+2. The MCP writes a pending request. It changes no grant.
+3. The `grants` tool lists active grants and pending requests.
+4. The user runs `unbox grant add PATH --mode MODE`.
+5. The host controller validates the path and applies the mount.
+6. The running app sees the new path without a restart.
 
-The request is single-use and expires. Requests are rate-limited. The reason is shown as untrusted model text.
+Pending requests are capped at five. The reason is shown as untrusted model text.
 
-`unbox grant <id>` alone is not out of band if the model has a host shell. Use the host GUI or a confirmation code for stronger approval.
+There are no approval tiers, TTLs, or rate-limit machinery in v1.
+
+`unbox grant add` alone is not out of band if the model has a host shell. If the harness gives the model a host shell as the user, no grant system matters.
 
 ## Approval text
 
-The host prompt must show the canonical path, the mode, the alias, and the recursive scope.
+`unbox grant add` must show the canonical path, the mode, the alias, and the recursive scope.
 
 For `read`:
 
@@ -149,22 +164,29 @@ The `write` prompt is the strongest. It must not use a friendly project name in 
 
 ## Live mount design
 
-No FUSE. No broker daemon.
+No FUSE. No broker daemon. No stage inside the sandbox.
 
-- Pin the user and mount namespace descriptors at session start.
-- Join the user namespace that owns the mount namespace, then join the mount namespace.
-- Run `setns` and `mount` in one process with no `exec`.
+- Pin the mount namespace descriptor at session start.
+- Get the owning user namespace with `NS_GET_USERNS`.
+- Join the owning user namespace.
+- Unshare a private mount namespace with private propagation.
 - Open the source with `openat2`.
-- Attach with `open_tree` and `move_mount`.
-- For `read`, attach at a hidden staging path, remount read-only, then move it to the target.
-- For `write`, attach read-write.
-- For `tmpfs`, mount a tmpfs at a staging path, create upper and work directories, mount an overlay, then move it.
+- Compose the grant in the private namespace:
+  - `read`: bind, then remount with `MS_RDONLY | MS_NOSUID | MS_NODEV`.
+  - `write`: bind, then remount with `MS_NOSUID | MS_NODEV`.
+  - `tmpfs`: mount a size-capped tmpfs, create upper and work directories, mount the overlay with `userxattr`.
+- Add write guards as read-only bind mounts before cloning.
+- Clone the finished tree with `open_tree`.
+- Join the sandbox mount namespace and attach the clone with `move_mount`.
+- For revoke, lazy unmount and mount a read-only empty tmpfs on the same path. Already-open files stay readable.
 - The sandbox does not get mount privileges.
 - The mount code is not reachable from an MCP tool.
 
-`rustix` 1.1.6 has safe wrappers for `open_tree`, `move_mount`, `mount`, `mount_bind`, `mount_remount`, `openat2`, and `setns` under the names `move_into_link_name_space` and `move_into_thread_name_spaces`. It does not expose `mount_setattr`, so use the staging plus remount path.
+`rustix` 1.1.6 has safe wrappers for `open_tree`, `move_mount`, `mount`, `mount_bind`, `mount_remount`, `openat2`, and `setns` under the names `move_into_link_name_space` and `move_into_thread_name_spaces`. It does not expose `mount_setattr`, so compose read-only with bind plus remount.
 
-A live `tmpfs` grant is not complete until the overlay mount is proven on the target kernel. Test the read-only and write bind paths first.
+`NS_GET_USERNS` has no safe `rustix` wrapper. `/proc/<bwrap-pid>/ns/user` is not the owning namespace. Phase 2 must choose between a controller-created user namespace and a single reviewed `unbox-sys` ioctl crate. No other crate may use `unsafe`.
+
+A live `tmpfs` grant is not complete until the overlay path is proven on the target kernel. Test the read-only and write bind paths first.
 
 ## Tests
 
@@ -176,6 +198,8 @@ A live `tmpfs` grant is not complete until the overlay mount is proven on the ta
 - a path that is not granted is absent.
 - the scratch home is writable and discarded.
 - `--strict-home` fails non-granted writes.
+- `/mnt`, `/media`, and `/run/media` are hidden by default.
+- the larger hide list is opt-in.
 
 ### Path validation
 
@@ -201,14 +225,17 @@ A live `tmpfs` grant is not complete until the overlay mount is proven on the ta
 ### Live grants
 
 - request while running
-- user approval
+- pending requests are capped at five
+- a pending request changes nothing
+- the user runs `unbox grant add`
 - path appears without a restart
 - read, write, and tmpfs modes work after approval
-- denied request changes nothing
-- expired request changes nothing
 - revoked grant stops serving
+- an already-open file stays readable after revoke
 - open file and rename behavior are defined and tested
 - inotify watchers and git still work
+- host mount table is not polluted
+- nested user namespaces remain allowed
 - the model cannot approve
 
 ## Risks
@@ -216,8 +243,8 @@ A live `tmpfs` grant is not complete until the overlay mount is proven on the ta
 - `write` can delete or modify real files. There is no undo.
 - A recursive grant includes hidden files and secrets inside the directory.
 - `tmpfs` uses memory. Large writes can exhaust it.
-- A user can approve a broad grant without reading the prompt.
-- The home allowlist does not restrict `/etc`, `/var`, other users' homes, or the rest of the root until the minimal root phase.
+- A user can grant a broad path without reading the confirmation.
+- `/etc` remains readable by design. `/mnt`, `/media`, and `/run/media` are hidden by default; the rest of the root is not hidden until the opt-in minimal root phase.
 - The live mount code is privileged host code and must be small and reviewed.
 - Editing the host lower layer while a tmpfs overlay is mounted is undefined behavior.
 
@@ -228,8 +255,9 @@ The home access feature is complete when:
 - all modes match the table above
 - non-granted host paths are absent
 - the scratch home behaves as documented
-- runtime grants work without a restart and without FUSE
+- runtime grants work without a restart, without FUSE, and without a stage inside the sandbox
 - the model cannot approve
+- requests are notification-only and capped
 - every path rule has a negative test
 - the policy and the real sandbox agree in differential tests
 - write guards are tested

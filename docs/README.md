@@ -13,7 +13,7 @@ Read them in this order:
 
 ## Status
 
-The workspace builds, formats, and tests. It does not start a sandbox yet. The current seven-crate skeleton is transitional. Phase 1 merges it into the target four-crate layout. FUSE and `unbox-broker` are removed from the plan.
+The workspace builds, formats, and tests in the four-crate layout. It does not start a sandbox yet. `unbox-platform`, `unbox-mcp`, and the CLI are skeletons. FUSE and `unbox-broker` are removed.
 
 The Python implementation in the `agent-sandbox` repository remains the oracle until the Rust parity gates pass.
 

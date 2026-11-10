@@ -10,26 +10,30 @@ The Python implementation stays in the `agent-sandbox` repository as the oracle 
 
 The workspace is a skeleton.
 
-- The workspace builds, formats, and tests.
-- `unbox-mcp` answers `initialize` and `tools/list` with one sample tool.
-- `unbox-cli` parses its command surface.
+- The workspace builds, formats, and tests in the target four-crate layout.
+- `unbox mcp` answers `initialize` and `tools/list` with `sandbox_status` and `grants`.
+- The `unbox` binary exposes `start`, `stop`, `status`, `exec`, `windows`, `shot`, `grant`, `doctor`, and `mcp`.
+- The policy fixes and tests for most-specific-wins and component containment are in place.
 - No sandbox lifecycle, Sway IPC, input, live grant, or AX behavior is implemented.
-- The current seven crates are transitional. Phase 1 merges them into the target four-crate layout.
 
 ## Verified assumptions
 
 - `rustix` 1.1.6 exposes safe wrappers for `open_tree`, `move_mount`, `mount`, `mount_bind`, `mount_remount`, `openat2`, and `setns` under the names `move_into_link_name_space` and `move_into_thread_name_spaces`.
-- `rustix` 1.1.6 does not expose `mount_setattr`. The live read-only path uses staging plus remount.
+- `rustix` 1.1.6 does not expose `mount_setattr`. Read-only composition uses a bind mount plus `mount_remount`.
 - `fuser` 0.15 defaults to `libfuse`; `fuser` 0.18 defaults to no features. FUSE is removed either way.
-- The skeleton policy has two real bugs: `can_write` ignores most-specific-wins, and `Grant::contains` uses `Path::starts_with`.
+- The skeleton policy had two real bugs: `can_write` ignored most-specific-wins, and `Grant::contains` used `Path::starts_with`. Both are fixed and tested.
 - `command-fds` 0.3.3, `seccompiler` 0.5.0, and `schemars` 1.2.3 are available.
+- The private namespace flow works on Arch: join the owning user namespace, unshare a private mount namespace, compose the grant, clone it with `open_tree`, join the sandbox mount namespace, and attach it with `move_mount`.
+- The private namespace flow was tested with `read`, `write`, `tmpfs`, and a `write` grant with a read-only `hooks/` guard. The app saw the new paths without a restart, nested user namespaces stayed allowed, and the host mount table was not polluted.
 
 ## Not verified on this host
 
-- The live `setns` plus `mount` prototype was reported on another kernel. Phase 2 must repeat it on Arch.
-- Live read-only mounts, live tmpfs overlays, inotify behavior, git behavior, and open-file revocation need their own tests.
+- Revocation under the private namespace flow.
+- Inotify and git behavior on live grants.
+- Overlay on btrfs, xfs, encrypted, or network filesystems.
+- Firefox, Chromium, Electron, and Flatpak under the final sandbox arguments.
+- `NS_GET_USERNS` from safe Rust. `rustix` has no wrapper, and `/proc/<bwrap-pid>/ns/user` is not the owning namespace. Phase 2 must choose the controller-created user namespace or a single reviewed ioctl exception.
 - The seccomp `int 0x80` bypass is a known risk in the current filter. The Rust filter must prove it is closed.
-- Cgroup delegation and systemd scope behavior depend on the host.
 
 ## Locked decisions
 
@@ -71,26 +75,27 @@ This is a write-mode safety default, not a general deny list. It can be overridd
 
 ### Live grants
 
-- No FUSE. No broker daemon.
-- Live grants use kernel bind mounts in the running sandbox mount namespace.
+- No FUSE. No broker daemon. No stage inside the sandbox.
 - Pin the user and mount namespace file descriptors at session start.
-- Join the user namespace that owns the mount namespace, then join the mount namespace.
-- Run `setns` and `mount` in one process with no `exec`.
-- Open the approved source with `openat2`.
-- Attach with `open_tree` and `move_mount`.
-- For `read`, attach at a hidden staging path, remount read-only, then move it to the final path.
-- For `write`, attach read-write.
-- For `tmpfs`, mount a tmpfs at a staging path, create upper and work directories, mount an overlay with the host path as lower, then move it.
+- The helper joins the user namespace that owns the mount namespace.
+- The helper unshares a private mount namespace with private propagation.
+- The helper composes the grant in that private namespace: bind, read-only remount, overlay, or guard paths.
+- The helper clones the finished tree with `open_tree`.
+- The helper joins the sandbox mount namespace and attaches the clone with `move_mount`.
 - The running app sees the new path without a restart.
+- The host mount table is not polluted.
 - The sandbox never gets mount privileges. The host controller performs the mount.
 - The model cannot call the mount path.
+- Revoke uses a lazy unmount and then mounts a read-only empty tmpfs on the same path. Already-open files stay readable; this is documented.
 
 ### Approval
 
 - The model may request access. It never approves.
-- The request shows the canonical path, mode, recursive scope, and whether changes persist.
-- `unbox grant <id>` alone is not out of band if the model has a host shell. Use a host GUI dialog or a confirmation code the model never sees.
-- Approval tiers are available for stronger cases: polkit password, FIDO2 touch, or an MCP elicitation prompt when the client supports it.
+- The request is notification-only. It writes a pending request; it does not change the grant set.
+- The user runs `unbox grant add PATH --mode MODE`.
+- The `grants` MCP tool lists active grants and pending requests. Cap pending requests at five.
+- The reason is shown as untrusted text.
+- No approval tiers, TTLs, or rate-limit machinery in v1.
 - If the harness gives the model a host shell as the user, no grant system matters. The threat model says so.
 
 ### Architecture
@@ -114,21 +119,21 @@ This is a write-mode safety default, not a general deny list. It can be overridd
 
 ### Safety and supervision
 
-- Every first-party crate uses `#![forbid(unsafe_code)]`.
+- Every first-party crate uses `#![forbid(unsafe_code)]`. The only possible exception is a single-purpose `unbox-sys` crate for `NS_GET_USERNS`; it is not added yet, and no other crate may use `unsafe`.
 - Use `rustix` for namespaces, mounts, filesystem checks, and process identity.
 - Use `command-fds` for file descriptor passing to bubblewrap. Do not use `pre_exec`.
 - Use `seccompiler` for the seccomp filter.
 - Fail closed for non-native ABIs and x32 syscalls. Add an `int 0x80` regression test.
 - Start with a deny-list that fails closed. Move to an allowlist only after app compatibility testing.
-- Add an optional cgroup scope for cleanup, memory limits, and PID limits. Fall back to process groups.
-- Add a minimal root view later: `/usr` plus a curated `/etc`, not `--ro-bind / /`.
+- Defer cgroup supervision to after the first release.
+- Keep the root read-only, with `/mnt`, `/media`, and `/run/media` hidden by default. A larger hide list and a minimal root are opt-in later.
 - Keep `cargo geiger` in CI. Defer `cargo vet` and the 24-hour soak until after 1.0.
 
 ## Goals
 
 - Match the Python tool behavior before changing the MCP surface.
 - Split the control plane into small crates and domain modules.
-- Keep every first-party crate free of `unsafe`.
+- Keep `unsafe` out of first-party crates, except a single reviewed `unbox-sys` ioctl wrapper if Phase 2 proves it is necessary.
 - Use typed errors and stable error codes.
 - Keep external process execution behind typed adapters.
 - Make the home access model explicit, user-approved, and testable.
@@ -168,7 +173,7 @@ Acceptance gate:
 
 Scope:
 
-- Merge the skeleton into the target four-crate layout.
+- Keep the target four-crate layout.
 - `unbox-core`: policy, grants, state, paths, mount plan, errors.
 - Fix most-specific-wins in `can_read` and `can_write`.
 - Replace lexical `starts_with` with `openat2` checks.
@@ -177,7 +182,7 @@ Scope:
 - Static `read`, `tmpfs`, and `write` modes.
 - Writable scratch `$HOME`.
 - Write guards.
-- State fields: boot id, PID start time, process group, user namespace fd, mount namespace fd, cgroup path, grants, paths, resolution, GPU, network, `pass_env` for CLI only.
+- State fields: boot id, PID start time, process group, grants, paths, resolution, GPU, network, `pass_env` for CLI only. Namespace descriptors live in the supervisor, not in the state file.
 - `pass_env` is not an MCP input.
 
 Acceptance gate:
@@ -201,31 +206,34 @@ Scope:
 
 - Keep the Python MCP as the front end.
 - Route lifecycle, windows, and grants to the Rust controller.
-- Add live grants through kernel bind mounts.
 - Pin namespace file descriptors at start.
+- Add the private namespace grant helper.
 - Implement `read` live grants first.
 - Implement `write` live grants next.
 - Implement `tmpfs` live grants after the overlay path is proven.
-- Add `request_access`, approval state, TTL, and audit log.
-- Add host approval through a GUI dialog or a code the model never sees.
+- Add `request_access` as a notification-only request. Cap pending requests at five.
+- Add the `grants` tool with active grants and pending requests.
+- Add the append-only audit log for grant add and revoke.
+- Resolve `NS_GET_USERNS` with either a controller-created user namespace or a single reviewed `unbox-sys` ioctl crate.
 
 Acceptance gate:
 
 - The agent can request a path while an app is running.
-- The user approves on the host.
+- The user runs `unbox grant add` to approve it.
 - The app sees the new path without a restart.
 - `read`, `write`, and `tmpfs` modes work after approval.
-- Denied and expired requests change nothing.
-- Revocation is tested.
+- Pending requests change nothing until the user acts.
+- Revocation is tested, including an already-open file.
 - The model cannot approve.
 - The live path is tested for inotify, git, rename, and open files.
 - No FUSE dependency.
+- No stage exists inside the sandbox.
 
 ### Phase 3: Rust MCP parity
 
 Scope:
 
-- `unbox-mcp` with the current 24 tools.
+- `unbox-mcp` with the current 24 Python tools plus the read-only `grants` tool.
 - Tool schemas generated with `schemars`.
 - JSON-RPC transport over stdio.
 - Typed errors and stable codes.
@@ -235,7 +243,8 @@ Scope:
 
 Acceptance gate:
 
-- Tool count and names match.
+- The 24 parity tools match by name and meaning.
+- The `grants` tool is present and read-only.
 - Schemas match or have a recorded intentional difference.
 - The Python `compute_use` suite passes.
 - The Python fuzz suite passes.
@@ -257,8 +266,9 @@ Acceptance gate:
 
 - Pointer movement, clicks, drag, stroke, scroll, and horizontal scroll match.
 - Key tap, down, up, hotkey, Unicode, and long text match.
-- Modifier combos work in Blender and a GTK app.
-- Long text does not wedge the keyboard helper.
+- Type 30,000 and 60,000 characters in `auto` mode without wedging the app or losing bytes.
+- Four large pastes in one terminal work, and later commands still run.
+- Modifier combos work in Blender and a GTK app and do not stay stuck.
 - The C helpers are removed only after the Rust tests pass.
 
 ### Phase 5: AX bridge
@@ -276,23 +286,22 @@ Acceptance gate:
 - The Python sidecar can be removed without losing behavior.
 - If Rust AT-SPI is not ready, the sidecar decision is recorded with a reason.
 
-### Phase 6: hardening and staged writes
+### Phase 6: hardening and release prep
 
 Scope:
 
-- Minimal root view.
-- Optional cgroup scope.
-- `unbox diff` and `unbox commit` for `tmpfs` grants.
+- Optional minimal root view.
 - Secret warnings and write guard overrides.
 - Clipboard ownership that survives a short-lived command.
+- Packaging, CI on Arch and one other distribution, and the compatibility matrix.
 
 Acceptance gate:
 
-- The minimal root hides the journal, `/mnt`, `/media`, and other users.
-- Cgroup cleanup works on systemd and falls back without it.
-- A staged write can be reviewed and committed or discarded.
+- The default root hides `/mnt`, `/media`, and `/run/media`, and the larger hide list is opt-in.
 - Clipboard ownership is tested from a long-lived process.
 - The escape suite passes.
+- A clean machine can install and run the release.
+- The compatibility matrix records what was tested and what was not.
 
 ### Phase 7: release
 
@@ -321,7 +330,7 @@ The Python implementation is the oracle. A Rust phase is not complete until the 
 - Input parity: input tests and Blender checks.
 - AX parity: AX tests and security tests.
 - Home access: mode tests and negative tests.
-- Live grants: bind mount, overlay, revoke, TTL, crash, and race tests.
+- Live grants: bind mount, overlay, revoke, crash, and race tests.
 
 The Python smoke suite alone is not enough. It makes four CLI calls. The Rust CLI needs its own tests for every command.
 
@@ -337,7 +346,7 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 | `0.4` | MCP parity |
 | `0.5` | Rust input |
 | `0.6` | Rust AX bridge or a recorded sidecar decision |
-| `0.7` | Minimal root, cgroups, staged writes |
+| `0.7` | Hardening, packaging, and release prep |
 | `1.0` | Release gate, security review, compatibility matrix |
 
 ## Risks
@@ -351,17 +360,17 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 | Write grants can plant code | Write guards for hooks, editor tasks, and direnv |
 | Seccomp fails open | Use `seccompiler`, fail closed on non-native ABIs, and test `int 0x80` |
 | A dependency adds unsafe code | Review, isolate, and run `cargo geiger`, `cargo deny`, and `cargo audit` |
-| Approval is social-engineered | Exact paths, recursive warnings, rate limits, and stronger approval tiers |
+| A request is mistaken for a grant | Requests are notification-only, pending requests are capped, and the user runs `unbox grant add` |
 | The policy and the mount disagree | Differential tests against a real sandbox |
 | The tool schema changes during the port | Freeze the schema at Phase 3 and version later changes |
 
 ## Definition of done for 1.0
 
 - All parity gates pass.
-- Every first-party crate has `#![forbid(unsafe_code)]`.
+- Every first-party crate has `#![forbid(unsafe_code)]`, except a single reviewed `unbox-sys` ioctl crate if Phase 2 proves it is necessary.
 - Every external process goes through a typed adapter.
 - Every grant mode has positive and negative tests.
-- Live grants work without a restart and without FUSE.
+- Live grants work without a restart, without FUSE, and without a stage inside the sandbox.
 - The model cannot approve a grant.
 - The policy and the real sandbox agree in differential tests.
 - The Sway IPC socket, helper sockets, and policy file are protected by permissions and peer checks.
@@ -376,4 +385,5 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 - Whether the seccomp policy stays a deny-list or moves to an allowlist.
 - Whether the minimal root ships at 1.0 or stays opt-in.
 - Whether the AX bridge becomes Rust or stays a Python sidecar.
-- The exact approval tier for `write` grants on different desktops.
+- Whether `NS_GET_USERNS` is solved by controller-created user namespaces or a single reviewed `unbox-sys` ioctl crate.
+- Whether the default root hide list stays at `/mnt`, `/media`, and `/run/media` or grows later.

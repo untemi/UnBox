@@ -1,0 +1,15 @@
+[package]
+name = "unbox"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "unbox"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+unbox-core.workspace = true
+unbox-mcp.workspace = true
+unbox-platform.workspace = true

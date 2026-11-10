@@ -25,7 +25,7 @@ Cover:
 - Sway IPC request and response encoding
 - MCP request and response encoding
 - tool schema serialization
-- approval state transitions
+- request queue state
 - write guard selection
 
 ### Policy differential tests
@@ -103,6 +103,7 @@ These are negative tests. They must fail closed.
 - a non-granted host path is absent.
 - the scratch home is writable and discarded.
 - `--strict-home` rejects non-granted writes.
+- `/mnt`, `/media`, and `/run/media` are hidden by default.
 - `..` is rejected.
 - a symlink escape is rejected.
 - a policy file inside a grant is rejected.
@@ -111,7 +112,8 @@ These are negative tests. They must fail closed.
 - a helper socket with the wrong UID is rejected.
 - a helper socket without the session token is rejected.
 - a model request cannot approve itself.
-- an expired approval does nothing.
+- a pending request changes nothing.
+- pending requests are capped at five.
 - a revoked grant stops serving.
 - a live `read` mount is read-only.
 - a live `tmpfs` mount is discarded.
@@ -123,20 +125,46 @@ These are negative tests. They must fail closed.
 
 ### Live mount tests
 
-- Pin the user and mount namespace descriptors.
-- Join the owning user namespace, then the mount namespace.
-- Attach a read-only source at a staging path.
-- Remount read-only.
-- Move it to the target.
-- Confirm the app sees it.
-- Confirm writes fail.
-- Repeat with `write`.
-- Repeat with `tmpfs`.
+- Pin the mount namespace descriptor.
+- Resolve the owning user namespace with the Phase 2 approach: controller-created user namespace or the single reviewed `unbox-sys` ioctl.
+- Join the owning user namespace.
+- Unshare a private mount namespace with private propagation.
+- Compose and clone the grant with `open_tree`.
+- Join the sandbox mount namespace and attach with `move_mount`.
+- Confirm the app sees the path without a restart.
+- Confirm `read` writes fail with `Read-only file system`.
+- Confirm `write` changes the host.
+- Confirm `tmpfs` changes do not reach the host.
+- Confirm a write guard path is read-only.
+- Confirm the host mount table is not polluted.
+- Confirm nested user namespaces remain allowed.
+- Confirm no stage exists inside the sandbox.
 - Confirm inotify works.
 - Confirm git can read and write inside a `write` grant.
 - Confirm rename and delete behavior.
-- Confirm revoke behavior with an open file.
+- Confirm revoke with an open file.
 - Confirm the sandbox has no mount capability.
+
+### Input tests
+
+- Type 30,000 and 60,000 characters in `auto` mode. The text must be byte-identical and the target app must stay alive.
+- Repeat four large pastes in one terminal. End each paste with the hotkey tool and `ctrl+d`. All four results must match and later commands must still run.
+- Modifier combos must not stay stuck.
+- `type` with `method:"keys"` must reject non-ASCII characters.
+- `type` without a `ref` must return `verified:false` when it cannot confirm insertion.
+- `releasekeys` must clear held keys after a partial input failure.
+
+### Escape suite
+
+Every test runs from inside the sandbox and must fail.
+
+- Symlink, `..`, and hardlink tricks across a grant boundary.
+- `kcmp` through `int 0x80`.
+- A syscall number with the x32 bit set.
+- `ptrace`, `io_uring`, and `open_by_handle_at`.
+- Host file descriptors visible in `/proc/self/fd`.
+- Environment leaks from the host.
+- A nested user namespace trying to reach a private mount.
 
 ### Property tests
 
@@ -148,7 +176,7 @@ Use `proptest` for:
 - mount plan ordering
 - MCP request and response round trips
 - resolution parsing
-- approval state transitions
+- request queue state
 
 ### Fuzz tests
 
@@ -292,7 +320,7 @@ Use coverage to find gaps in:
 - socket rejection
 - live mount updates
 - MCP validation
-- approval state
+- request queue state
 
 Require:
 

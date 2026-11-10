@@ -25,7 +25,7 @@ unbox grant
 unbox mcp
 ```
 
-The current skeleton has separate `unbox-sway`, `unbox-input`, `unbox-broker`, and `unbox-ax` crates plus separate `unbox-mcp` and `unbox-broker` binaries. Phase 1 merges them into this target. `unbox-broker` and FUSE are removed.
+The skeleton now uses this layout. `unbox-platform` contains the moved Sway, input, and AX skeletons plus bwrap, mount, and session placeholders. `unbox` is the only binary. FUSE and `unbox-broker` are removed.
 
 ## Crates
 
@@ -193,30 +193,45 @@ The scratch `$HOME` is a writable tmpfs. Host data is absent unless a grant moun
 
 ```text
 agent calls request_access
-  → unbox-mcp creates a request
-  → host user approves out of band
-  → host controller opens the pinned user namespace
-  → controller joins the owning user namespace
-  → controller joins the mount namespace
+  → unbox-mcp writes a pending request, no grant
+  → user runs `unbox grant add PATH --mode MODE`
+  → host controller opens the pinned mount namespace
+  → controller gets the owning user namespace
+  → controller joins that user namespace
+  → controller unshares a private mount namespace with private propagation
   → controller opens the source with openat2
-  → controller open_tree and move_mount at a staging path
-  → read: mount_remount read-only, then move to the target
-  → tmpfs: mount tmpfs, create upper and work, mount overlay, move to the target
+  → controller composes the grant: bind, read-only, overlay, or guards
+  → controller clones the finished tree with open_tree
+  → controller joins the sandbox mount namespace
+  → controller attaches the clone with move_mount
   → the running app sees the target
 ```
 
-`setns` and `mount` happen in one process with no `exec`. The mount code is not reachable from an MCP tool.
+`setns` and `mount` happen in one process with no `exec`. The mount code is not reachable from an MCP tool. There is no stage inside the sandbox.
 
 ## Live mount model
 
-- Pin namespace descriptors at start.
-- Join the user namespace that owns the mount namespace, then the mount namespace.
-- Use `rustix::thread::move_into_link_name_space` and `move_into_thread_name_spaces`.
+- Pin the mount namespace descriptor at start.
+- Get the owning user namespace with `NS_GET_USERNS`.
+- Join the owning user namespace, then unshare a private mount namespace.
+- Make propagation private so nothing reaches the host mount table.
+- Compose the grant in the private namespace.
 - Use `rustix::mount::open_tree`, `move_mount`, `mount_bind`, `mount_remount`, and `mount`.
-- `rustix` does not expose `mount_setattr`. Use staging plus remount for read-only mounts.
-- Use `rustix::fs::openat2` with `RESOLVE_BENEATH` and `RESOLVE_NO_MAGICLINKS`.
+- `rustix` does not expose `mount_setattr`. Compose read-only with bind plus remount.
+- Use `rustix::fs::openat2` with `RESOLVE_BENEATH` and `RESOLVE_NO_MAGICLINKS` for the source path.
+- Join the sandbox mount namespace and attach the clone with `move_mount`.
+- For revoke, lazy unmount and mount a read-only empty tmpfs on the same path.
 - Never use a path string check for access.
 - The mount controller is trusted host code. The sandbox gets no mount capability.
+
+`NS_GET_USERNS` has no safe `rustix` wrapper. Phase 2 must choose between a controller-created user namespace and a single reviewed `unbox-sys` ioctl crate. No other first-party crate may use `unsafe`.
+
+## Root view
+
+- The host root is mounted read-only.
+- `/mnt`, `/media`, and `/run/media` are hidden with a tmpfs because they expose removable media.
+- `/etc` stays readable. That is a known limit, not an oversight.
+- A larger hide list and a minimal root are opt-in later.
 
 ## External process adapters
 

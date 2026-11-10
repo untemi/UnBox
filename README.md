@@ -37,7 +37,7 @@ unbox grant
 unbox mcp
 ```
 
-The current skeleton still has separate `unbox-sway`, `unbox-input`, `unbox-broker`, and `unbox-ax` crates, plus separate `unbox-mcp` and `unbox-broker` binaries. Phase 1 merges them into the target layout. `unbox-broker` and FUSE are removed.
+The skeleton now uses the four-crate layout. The platform, MCP, and CLI behavior are still placeholders. Live grants, Sway control, input, and AX are not implemented yet.
 
 ## Rules
 
@@ -59,7 +59,7 @@ The current skeleton still has separate `unbox-sway`, `unbox-input`, `unbox-brok
 4. Rust MCP parity with the Python suites.
 5. Rust input, replacing the C helpers.
 6. Rust AX bridge or a recorded sidecar decision.
-7. Minimal root, cgroup supervision, staged writes, and release.
+7. Hardening, packaging, CI, and release.
 
 ## Toolchain and dependencies
 
@@ -85,8 +85,8 @@ cargo update
 cargo check
 cargo fmt --check
 cargo test
-cargo run -p unbox-cli -- --help
-cargo run -p unbox-mcp
+cargo run -p unbox -- --help
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"review","version":"1"}}}' | cargo run -p unbox -- mcp
 ```
 
-The current `unbox-mcp` binary answers `initialize` and `tools/list` with one placeholder tool. Every other call returns `not implemented`.
+`unbox mcp` answers `initialize` and `tools/list` with `sandbox_status` and `grants`. Every other call returns `not implemented`.
