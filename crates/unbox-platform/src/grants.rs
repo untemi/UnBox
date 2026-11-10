@@ -49,7 +49,7 @@ pub struct DetachJob {
 pub fn add(base: &Path, grant: Grant) -> Result<SessionState> {
     let _lock = session::lock(base)?;
     let Some(mut state) = session::load(base)? else {
-        return Err(Error::NoSession("no session: run unbox start".into()));
+        return Err(Error::NoSession("run unbox start".into()));
     };
     if !session::is_alive(&state) {
         return Err(Error::NoSession(
@@ -129,7 +129,7 @@ pub fn add(base: &Path, grant: Grant) -> Result<SessionState> {
 pub fn revoke(base: &Path, path: &Path) -> Result<SessionState> {
     let _lock = session::lock(base)?;
     let Some(mut state) = session::load(base)? else {
-        return Err(Error::NoSession("no session: run unbox start".into()));
+        return Err(Error::NoSession("run unbox start".into()));
     };
     if !session::is_alive(&state) {
         return Err(Error::NoSession(
