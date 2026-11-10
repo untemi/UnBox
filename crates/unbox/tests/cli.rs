@@ -238,3 +238,13 @@ fn exec_windows_and_screenshot() {
     assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     stop(&base);
 }
+
+#[test]
+fn doctor_reports_host_checks() {
+    let base = base();
+    let output = run(&["doctor"], &base);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("approval dialog"), "doctor output: {text}");
+    assert!(text.contains("seccomp"), "doctor output: {text}");
+    let _ = fs::remove_dir_all(base);
+}
