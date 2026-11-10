@@ -26,6 +26,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "properties": {
                 "action": {"type": "string", "enum": ["launch", "list", "close"]},
                 "command": {"type": "string", "description": "Shell command to launch. Required for launch."},
+                "display": {"type": "string", "enum": ["auto", "wayland", "x11"], "default": "auto", "description": "Force a display backend. x11 removes WAYLAND_DISPLAY, which makes apps that reject virtual keyboards use Xwayland."},
                 "app_id": {"type": "string", "description": "Filter for launch verification or close."},
                 "title": {"type": "string", "description": "Filter for launch verification or close."},
                 "wait_ms": {"type": "integer", "minimum": 0, "maximum": 120000, "default": 0}
@@ -83,7 +84,8 @@ pub fn register(registry: &mut ToolRegistry) {
                 "width": {"type": "integer", "description": "Target client width for resize."},
                 "height": {"type": "integer", "description": "Target client height for resize."},
                 "x": {"type": "integer", "description": "X position for move."},
-                "y": {"type": "integer", "description": "Y position for move."}
+                "y": {"type": "integer", "description": "Y position for move."},
+                "force": {"type": "boolean", "default": false, "description": "After one second, terminate the owning sandbox process if the window is still present."}
             }
         }),
         annotations: ToolAnnotations {

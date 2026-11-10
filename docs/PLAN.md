@@ -4,11 +4,11 @@
 
 UnBox is the Rust rewrite of `agent-sandbox`. The goal is the same sandbox, the same MCP tools, and a stronger home access model, with smaller modules, typed interfaces, no first-party `unsafe`, kernel-enforced live grants, and tests that grow with the code.
 
-The Python implementation stays in the `agent-sandbox` repository as the oracle until each parity gate passes.
+UnBox is the only implementation.
 
 ## Status
 
-Version 1.1.0 is implemented on Arch. The current state is tracked in
+Version 1.2.0 is implemented on Arch. The current state is tracked in
 `CHECKLIST.md`.
 
 - The workspace builds, formats, and tests in the six-crate layout.
@@ -149,7 +149,7 @@ This is a write-mode safety default, not a general deny list. It can be overridd
 | `unbox` | CLI and binary |
 
 - Delete `unbox-broker`. No FUSE.
-- The Python AX bridge stays a sidecar until the Rust bridge passes parity.
+- The AX bridge stays a sidecar until the Rust bridge passes parity.
 - The C input helpers stay sidecars until the Rust input path passes parity.
 - Use `schemars` for tool schemas.
 - Defer `rmcp`. The hand-rolled JSON-RPC server is enough until the schema freezes.
@@ -172,7 +172,7 @@ This is a write-mode safety default, not a general deny list. It can be overridd
 
 ## Goals
 
-- Match the Python tool behavior before changing the MCP surface.
+- Match the established tool behavior before changing the MCP surface.
 - Split the control plane into small crates and domain modules.
 - Keep `unsafe` out of first-party crates, except a single reviewed `unbox-sys` ioctl wrapper if Phase 2 proves it is necessary.
 - Use typed errors and stable error codes.
@@ -189,7 +189,7 @@ This is a write-mode safety default, not a general deny list. It can be overridd
 - Removing every C library. `libxkbcommon` remains unless a pure Rust XKB implementation is chosen.
 - A userspace filesystem or FUSE broker.
 - Letting the model approve its own access.
-- Rewriting the Python test suite before the Rust binary can be tested against it.
+- Rewriting the parity suite before the binary can be tested against it.
 - OCR, network allowlists, multi-session, trace and replay in the first release.
 
 ## Delivery phases
@@ -198,14 +198,12 @@ This is a write-mode safety default, not a general deny list. It can be overridd
 
 Scope:
 
-- Tag the Python version as the oracle.
 - Write the threat model.
 - Build `unbox doctor` to check bubblewrap version, user-namespace access, 32-bit ABI behavior, cgroup delegation, and external tool versions.
 - Record the supported kernel, Sway, bubblewrap, D-Bus, AT-SPI, and libxkbcommon versions.
 
 Acceptance gate:
 
-- The oracle tag exists.
 - `unbox doctor` reports each dependency and fails with a clear message when one is missing or too old.
 - `cargo fmt --check`, `cargo clippy`, and `cargo test --workspace` pass.
 - No first-party `unsafe`.
@@ -237,15 +235,15 @@ Acceptance gate:
 - A write guard path is read-only inside a write grant.
 - The state file is `0600`.
 - `start` and `stop` leave no orphan processes.
-- The Python smoke suite passes where it does not depend on MCP.
-- New CLI tests cover the gaps in the Python smoke suite.
+- The smoke parity suite passes where it does not depend on MCP.
+- New CLI tests cover the gaps in the smoke parity suite.
 - No first-party `unsafe`.
 
-### Phase 2: Rust controller under the Python MCP
+### Phase 2: Rust controller under the MCP
 
 Scope:
 
-- Keep the Python MCP as the front end.
+- Keep the existing MCP front end during the transition.
 - Route lifecycle, windows, and grants to the Rust controller.
 - Record the sandbox child pid and start time at start.
 - Add the private namespace grant helper.
@@ -274,22 +272,22 @@ Acceptance gate:
 
 Scope:
 
-- `unbox-mcp` with the current 24 Python tools plus the read-only `grants` tool.
+- `unbox-mcp` with the 24-tool parity surface plus the read-only `grants` tool.
 - Tool schemas generated with `schemars`.
 - JSON-RPC transport over stdio.
 - Typed errors and stable codes.
 - `unbox mcp` subcommand.
 - The Rust pointer uses the Wayland virtual-pointer protocol. Keyboard input
-  uses `wtype`. The Python AX bridge remains a sidecar until the Rust bridge.
-- Python `compute_use` and `fuzz` suites run against the Rust binary.
+  uses `wtype`. The AX bridge remains a sidecar until the Rust bridge.
+- GUI control and fuzz parity suites run against the Rust binary.
 
 Acceptance gate:
 
 - The 24 parity tools match by name and meaning.
 - The `grants` tool is present and read-only.
 - Schemas match or have a recorded intentional difference.
-- The Python `compute_use` suite passes.
-- The Python fuzz suite passes.
+- The GUI control parity suite passes.
+- The fuzz parity suite passes.
 - Input and AX tests pass through the sidecars.
 - No `pass_env` input surface.
 - Every tool has a negative test for invalid input.
@@ -317,15 +315,15 @@ Acceptance gate:
 
 Scope:
 
-- Rust `atspi` and `zbus` bridge, or a recorded decision to keep the Python sidecar.
+- Rust `atspi` and `zbus` bridge, or a recorded decision to keep the AT-SPI sidecar.
 - Tree snapshots, refs, actions, set value, waits, and diffs.
 - Untrusted AX strings and prompt-injection handling.
 
 Acceptance gate:
 
-- The AX tests from `compute_use` pass.
+- The AX parity tests pass.
 - The bridge survives junk clients and abrupt disconnects.
-- The Python sidecar can be removed without losing behavior.
+- The AT-SPI sidecar can be removed without losing behavior.
 - If Rust AT-SPI is not ready, the sidecar decision is recorded with a reason.
 
 ### Phase 6: hardening and release prep
@@ -361,20 +359,20 @@ Acceptance gate:
 - A clean machine can install and run the release.
 - Release notes list supported and unsupported behavior.
 - The security review has no open high-severity findings.
-- The Python implementation is archived or removed with a migration note.
+- The old prototype is removed from the runtime and docs.
 
 ## Parity gates
 
-The Python implementation is the oracle. A Rust phase is not complete until the relevant Python tests pass against the Rust binary.
+A phase is not complete until the relevant parity tests pass against the Rust binary.
 
 - CLI parity: smoke tests plus the new CLI tests.
-- MCP parity: `compute_use` and `fuzz`.
+- MCP parity: GUI control and fuzz suites.
 - Input parity: input tests and Blender checks.
 - AX parity: AX tests and security tests.
 - Home access: mode tests and negative tests.
 - Live grants: bind mount, overlay, revoke, crash, and race tests.
 
-The Python smoke suite alone is not enough. It makes four CLI calls. The Rust CLI needs its own tests for every command.
+The smoke parity suite alone is not enough. It makes four CLI calls. The Rust CLI needs its own tests for every command.
 
 Do not delete Python code because the Rust code compiles. Delete it when the parity gate is green.
 
@@ -384,7 +382,7 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 |---|---|
 | `0.1` | Skeleton and documentation |
 | `0.2` | Policy, core, CLI, and static home modes |
-| `0.3` | Rust controller under the Python MCP and live grants |
+| `0.3` | Rust controller under the MCP and live grants |
 | `0.4` | MCP parity |
 | `0.5` | Rust input |
 | `0.6` | Rust AX bridge or a recorded sidecar decision |
@@ -395,8 +393,8 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 
 | Risk | Mitigation |
 |---|---|
-| The port changes behavior | Use the Python suite as a black-box oracle and gate each phase |
-| The MCP surface is large | Keep the Python MCP as the front end until the controller and grants are stable |
+| The port changes behavior | Run the parity and regression suites at each phase |
+| The MCP surface is large | Keep the existing MCP front end until the controller and grants are stable |
 | Live bind mounts need privilege | Keep the mount code in the host controller, pin namespace fds, and never give the sandbox mount rights |
 | The live overlay path is complex | Prove read and write modes first, then tmpfs |
 | Write grants can plant code | Write guards for hooks, editor tasks, and direnv |
@@ -430,4 +428,4 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 - The AX bridge stays a Python AT-SPI sidecar behind the typed Rust client.
 - The default root hide list stays `/mnt`, `/media`, and `/run/media`.
 - Keyboard input is a Rust virtual-keyboard client, not `wtype`.
-- The version is 1.1.0, with the 1.0.0 release gate plus the grant and diagnostics improvements.
+- The version is 1.2.0, with the 1.0.0 release gate plus the grant and diagnostics improvements.

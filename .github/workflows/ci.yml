@@ -14,8 +14,8 @@ jobs:
         run: |
           pacman -Syu --noconfirm
           pacman -S --noconfirm base-devel rust pkgconf gtk4 libxkbcommon \
-            bubblewrap sway grim wl-clipboard wtype python-gobject at-spi2-core \
-            dbus git
+            bubblewrap sway grim wl-clipboard wtype xdotool imagemagick \
+            python-gobject at-spi2-core dbus git
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -32,8 +32,8 @@ jobs:
           rustup update stable
           sudo apt-get update
           sudo apt-get install -y pkg-config libgtk-4-dev libxkbcommon-dev \
-            bubblewrap sway grim wl-clipboard wtype python3-gi gir1.2-atspi-2.0 \
-            dbus xvfb
+            bubblewrap sway grim wl-clipboard wtype xdotool imagemagick \
+            python3-gi gir1.2-atspi-2.0 dbus xvfb
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy

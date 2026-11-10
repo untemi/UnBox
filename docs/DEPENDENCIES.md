@@ -151,6 +151,8 @@ FUSE is not part of the plan. The live grant path uses kernel bind mounts.
 | `libxkbcommon` / `xkbcli` | Named keysym lookup for the Rust virtual keyboard | Embedded US keymap, static fallback |
 | `gtk4` | Approval dialog (`unbox-approval`) | None for the native dialog; zenity is the fallback |
 | `grim` | Screenshots and regions | None in this release |
+| `import` (ImageMagick) | X11 window screenshots | `grim` window region |
+| `xdotool` | X11 keyboard input | Wayland virtual keyboard |
 | `wl-copy`, `wl-paste` | Sandbox clipboard | None in this release |
 | Python 3, GI, Atspi | AX sidecar | Rust AT-SPI bridge, deferred |
 | `wayland-scanner` | Generates the virtual-keyboard client | Compile time |

@@ -22,7 +22,7 @@ applies live `read`, `write`, and `tmpfs` grants. Pointer and keyboard input
 work over the sandbox Wayland display, and AX uses the Python AT-SPI sidecar. FUSE and
 `unbox-broker` are removed.
 
-The Python implementation in the `agent-sandbox` repository remains the oracle until the Rust parity gates pass.
+UnBox is the only implementation.
 
 ## Rules that apply to every document
 

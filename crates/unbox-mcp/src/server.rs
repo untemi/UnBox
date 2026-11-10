@@ -11,7 +11,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unbox_core::{Error, Grant, GrantMode, Resolution, SessionState};
-use unbox_platform::input::{HeldKeys, ScrollDirection, WaylandKeyboard, WaylandPointer};
+use unbox_platform::input::{ScrollDirection, WaylandKeyboard, WaylandPointer};
 use unbox_platform::{
     approval, audit, capture, clipboard, grants as live_grants, notify, requests, session,
 };
@@ -43,13 +43,15 @@ pub struct Server {
     base: PathBuf,
     interactive: bool,
     last_images: Mutex<HashMap<String, (String, PathBuf)>>,
-    held_keys: Mutex<Vec<HeldKey>>,
+    keyboard: Mutex<Option<KeyboardCache>>,
+    x11_held: Mutex<Vec<String>>,
     pointer_position: Mutex<Option<(i32, i32)>>,
 }
 
-struct HeldKey {
-    key: String,
-    handle: HeldKeys,
+struct KeyboardCache {
+    run: PathBuf,
+    display: String,
+    keyboard: WaylandKeyboard,
 }
 
 impl Server {
@@ -74,7 +76,8 @@ impl Server {
             base,
             interactive,
             last_images: Mutex::new(HashMap::new()),
-            held_keys: Mutex::new(Vec::new()),
+            keyboard: Mutex::new(None),
+            x11_held: Mutex::new(Vec::new()),
             pointer_position: Mutex::new(None),
         }
     }
@@ -404,6 +407,7 @@ impl Server {
             if let Some(object) = value.as_object_mut() {
                 add_state_compat(object, &existing, self.pointer_position().ok());
             }
+            self.reset_keyboard();
             return Ok(value);
         }
         let state = session::start(&session::StartOptions {
@@ -464,10 +468,12 @@ impl Server {
             object.insert("grantsPreserved".into(), json!(state.grants.len()));
             add_state_compat(object, &state, self.pointer_position().ok());
         }
+        self.reset_keyboard();
         Ok(value)
     }
 
     fn stop(&self) -> Result<Value, String> {
+        self.reset_keyboard();
         let stopped = session::stop(&self.base).map_err(|error| error.to_string())?;
         Ok(json!({"stopped": stopped}))
     }
@@ -711,10 +717,11 @@ impl Server {
                 Ok(json!({"ok": true, "id": id}))
             }
             "close" => {
+                let force = bool_arg(arguments, "force", false)?;
                 client
                     .run(&format!("[con_id={id}] kill"))
                     .map_err(|error| error.to_string())?;
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(if force { 1 } else { 5 });
                 while Instant::now() < deadline {
                     if client
                         .windows()
@@ -726,7 +733,13 @@ impl Server {
                     }
                     thread::sleep(Duration::from_millis(50));
                 }
-                Err("close_failed: window is still present".into())
+                if force && let Some(host) = unbox_platform::process::host_pid(&state, selected.pid)
+                {
+                    unbox_platform::process::terminate(&state, host)
+                        .map_err(|error| error.to_string())?;
+                    return Ok(json!({"ok": true, "id": id, "closed": true, "forced": true}));
+                }
+                Err("close_failed: window is still present; use app close or window close with force=true".into())
             }
             "float" | "tile" => {
                 let want = action == "float";
@@ -832,25 +845,139 @@ impl Server {
     }
 
     fn screenshot(&self, arguments: &Value) -> Result<ToolOutput, String> {
-        let format = arguments
+        let mut format = arguments
             .get("format")
             .and_then(Value::as_str)
-            .unwrap_or("jpeg");
-        if !matches!(format, "jpeg" | "png") {
+            .unwrap_or("jpeg")
+            .to_string();
+        if !matches!(format.as_str(), "jpeg" | "png") {
             return Err("format must be jpeg or png".into());
         }
         let scale = float_arg(arguments, "scale", 1.0, 0.1, 4.0)?;
         let quality = uint_arg(arguments, "quality", 80, 1, 100)? as u8;
-        let region = parse_region(arguments.get("region"))?;
-        let force = bool_arg(arguments, "force", false)?;
+        let mut region = parse_region(arguments.get("region"))?;
         let state = self.live_state()?;
-        let path = screenshot_path(&state, arguments.get("path"), format)?;
-        let bytes = capture::capture(&state, format, scale as f32, quality, region)
+        let window_id = arguments.get("window").and_then(Value::as_u64);
+        let mut method = "grim";
+        if let Some(window_id) = window_id {
+            let socket = state
+                .sway_sock
+                .clone()
+                .ok_or_else(|| "state has no Sway socket".to_string())?;
+            let client = unbox_platform::sway::SwayClient::connect(socket)
+                .map_err(|error| error.to_string())?;
+            let window = client
+                .windows()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|window| window.id.0 == window_id)
+                .ok_or_else(|| format!("window_not_found: {window_id}"))?;
+            if region.is_none()
+                && let Some(x11_id) = window.x11_id
+            {
+                let name = format!(
+                    ".unbox-window-{}-{}.png",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_nanos())
+                        .unwrap_or(0)
+                );
+                let host_path = state.paths.out.join(&name);
+                let _ = fs::remove_file(&host_path);
+                if client
+                    .exec(&format!("import -window {x11_id} /tmp/out/{name}"))
+                    .is_ok()
+                {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut last_len = 0u64;
+                    while Instant::now() < deadline {
+                        let len = fs::metadata(&host_path)
+                            .map(|metadata| metadata.len())
+                            .unwrap_or(0);
+                        if len > 8 && len == last_len {
+                            if let Ok(bytes) = fs::read(&host_path)
+                                && bytes.starts_with(b"\x89PNG")
+                            {
+                                let _ = fs::remove_file(&host_path);
+                                format = "png".into();
+                                method = "x11-import";
+                                let path = screenshot_path(&state, arguments.get("path"), &format)?;
+                                return self.finish_screenshot(
+                                    arguments, &path, &format, &bytes, None, method,
+                                );
+                            }
+                            break;
+                        }
+                        last_len = len;
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                let _ = fs::remove_file(&host_path);
+            }
+            let origin_x = window.rect.x + window.window_rect.x;
+            let origin_y = window.rect.y + window.window_rect.y;
+            let width = if window.window_rect.width > 0 {
+                window.window_rect.width
+            } else {
+                window.rect.width
+            };
+            let height = if window.window_rect.height > 0 {
+                window.window_rect.height
+            } else {
+                window.rect.height
+            };
+            region = Some(match region {
+                Some(region) => {
+                    if region.x < 0
+                        || region.y < 0
+                        || region.x as u32 + region.width > width
+                        || region.y as u32 + region.height > height
+                    {
+                        return Err("region must be inside the window".into());
+                    }
+                    capture::Region {
+                        x: origin_x + region.x,
+                        y: origin_y + region.y,
+                        width: region.width,
+                        height: region.height,
+                    }
+                }
+                None => capture::Region {
+                    x: origin_x,
+                    y: origin_y,
+                    width,
+                    height,
+                },
+            });
+        }
+        let path = screenshot_path(&state, arguments.get("path"), &format)?;
+        let bytes = capture::capture(&state, &format, scale as f32, quality, region)
             .map_err(|error| error.to_string())?;
+        self.finish_screenshot(arguments, &path, &format, &bytes, region, method)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_screenshot(
+        &self,
+        arguments: &Value,
+        path: &Path,
+        format: &str,
+        bytes: &[u8],
+        region: Option<capture::Region>,
+        method: &str,
+    ) -> Result<ToolOutput, String> {
+        let scale = if method == "x11-import" {
+            1.0
+        } else {
+            float_arg(arguments, "scale", 1.0, 0.1, 4.0)?
+        };
+        let quality = uint_arg(arguments, "quality", 80, 1, 100)? as u8;
+        let force = bool_arg(arguments, "force", false)?;
         if bytes.len() > 8 * 1024 * 1024 {
             return Err("screenshot is larger than 8 MiB".into());
         }
-        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let digest = format!("{:x}", Sha256::digest(bytes));
         let key = serde_json::to_string(&json!([
             region.map(|region| [
                 region.x as i64,
@@ -875,29 +1002,29 @@ impl Server {
             if last.len() > 128 {
                 last.clear();
             }
-            last.insert(key, (digest.clone(), path.clone()));
+            last.insert(key, (digest.clone(), path.to_path_buf()));
             unchanged
         };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
         }
-        if let Ok(metadata) = fs::symlink_metadata(&path)
+        if let Ok(metadata) = fs::symlink_metadata(path)
             && metadata.is_dir()
         {
             return Err("path must name a file, not a directory".into());
         }
         let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&temporary, &bytes)
+        fs::write(&temporary, bytes)
             .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
-        fs::rename(&temporary, &path)
+        fs::rename(&temporary, path)
             .map_err(|error| format!("could not replace {}: {error}", path.display()))?;
         let mime = if format == "png" {
             "image/png"
         } else {
             "image/jpeg"
         };
-        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         Ok(ToolOutput {
             text: json!({
                 "path": path,
@@ -907,6 +1034,7 @@ impl Server {
                 "bytes": bytes.len(),
                 "sha256": &digest[..16],
                 "unchanged": unchanged,
+                "method": method,
             }),
             image: Some((data, mime)),
         })
@@ -1116,13 +1244,153 @@ impl Server {
         .map_err(|error| error.to_string())
     }
 
-    fn keyboard(&self) -> Result<WaylandKeyboard, String> {
+    fn reset_keyboard(&self) {
+        if let Ok(mut guard) = self.keyboard.lock() {
+            *guard = None;
+        }
+    }
+
+    fn with_keyboard<T>(
+        &self,
+        mut action: impl FnMut(&mut WaylandKeyboard) -> Result<T, String>,
+    ) -> Result<T, String> {
         let state = self.live_state()?;
+        let run = state.run.clone();
         let display = state
             .wayland
-            .as_deref()
+            .clone()
             .ok_or_else(|| "state has no Wayland display".to_string())?;
-        WaylandKeyboard::connect(&state.run, display).map_err(|error| error.to_string())
+        let mut guard = self
+            .keyboard
+            .lock()
+            .map_err(|_| "keyboard state lock is poisoned".to_string())?;
+        let recreate = guard
+            .as_ref()
+            .is_none_or(|cache| cache.run != run || cache.display != display);
+        if recreate {
+            *guard = None;
+        }
+        if guard.is_none() {
+            *guard = Some(KeyboardCache {
+                run: run.clone(),
+                display: display.clone(),
+                keyboard: WaylandKeyboard::connect(&run, &display)
+                    .map_err(|error| error.to_string())?,
+            });
+        }
+        let first = {
+            let cache = guard.as_mut().expect("keyboard cache");
+            action(&mut cache.keyboard)
+        };
+        match first {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                *guard = None;
+                let mut keyboard = WaylandKeyboard::connect(&run, &display)
+                    .map_err(|connect| format!("{error}; reconnect failed: {connect}"))?;
+                let result = action(&mut keyboard);
+                *guard = Some(KeyboardCache {
+                    run,
+                    display,
+                    keyboard,
+                });
+                result.map_err(|retry| format!("{error}; retry failed: {retry}"))
+            }
+        }
+    }
+
+    fn x11_target(
+        &self,
+        arguments: &Value,
+    ) -> Result<Option<unbox_platform::sway::Window>, String> {
+        let state = self.live_state()?;
+        let socket = state
+            .sway_sock
+            .clone()
+            .ok_or_else(|| "state has no Sway socket".to_string())?;
+        let windows = unbox_platform::sway::SwayClient::connect(socket)
+            .map_err(|error| error.to_string())?
+            .windows()
+            .map_err(|error| error.to_string())?;
+        let selected = match arguments.get("window").and_then(Value::as_u64) {
+            Some(id) => windows.into_iter().find(|window| window.id.0 == id),
+            None => windows.into_iter().find(|window| window.focused),
+        };
+        Ok(selected.filter(|window| window.x11_id.is_some()))
+    }
+
+    fn x11_exec(&self, command: &str) -> Result<(), String> {
+        let state = self.live_state()?;
+        let socket = state
+            .sway_sock
+            .clone()
+            .ok_or_else(|| "state has no Sway socket".to_string())?;
+        unbox_platform::sway::SwayClient::connect(socket)
+            .map_err(|error| error.to_string())?
+            .exec_shell(command)
+            .map_err(|error| error.to_string())
+    }
+
+    fn x11_focus(&self, window: &unbox_platform::sway::Window) -> Result<u64, String> {
+        let id = window
+            .x11_id
+            .ok_or_else(|| "window has no X11 id".to_string())?;
+        self.x11_exec(&format!("xdotool windowfocus {id}"))?;
+        Ok(id)
+    }
+
+    fn x11_key(
+        &self,
+        window: &unbox_platform::sway::Window,
+        key: &str,
+        action: &str,
+    ) -> Result<(), String> {
+        self.x11_focus(window)?;
+        let key = unbox_platform::sway::shell_quote(key);
+        let command = match action {
+            "down" => format!("xdotool keydown {key}"),
+            "up" => format!("xdotool keyup {key}"),
+            _ => format!("xdotool key --clearmodifiers {key}"),
+        };
+        self.x11_exec(&command)
+    }
+
+    fn x11_hotkey(&self, window: &unbox_platform::sway::Window, combo: &str) -> Result<(), String> {
+        self.x11_focus(window)?;
+        let combo = unbox_platform::sway::shell_quote(combo);
+        self.x11_exec(&format!("xdotool key --clearmodifiers {combo}"))
+    }
+
+    fn x11_type(&self, window: &unbox_platform::sway::Window, text: &str) -> Result<(), String> {
+        self.x11_focus(window)?;
+        let text = unbox_platform::sway::shell_quote(text);
+        self.x11_exec(&format!("xdotool type --delay 0 -- {text}"))
+    }
+
+    fn press_modifiers(&self, modifiers: &[String]) -> Result<(), String> {
+        if modifiers.is_empty() {
+            return Ok(());
+        }
+        let values: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+        self.with_keyboard(|keyboard| {
+            keyboard
+                .press_modifiers(&values)
+                .map_err(|error| error.to_string())
+        })?;
+        thread::sleep(Duration::from_millis(50));
+        Ok(())
+    }
+
+    fn release_modifiers(&self, modifiers: &[String]) -> Result<(), String> {
+        if modifiers.is_empty() {
+            return Ok(());
+        }
+        let values: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+        self.with_keyboard(|keyboard| {
+            keyboard
+                .release_modifiers(&values)
+                .map_err(|error| error.to_string())
+        })
     }
 
     fn settle(&self, arguments: &Value) -> Result<(), String> {
@@ -1148,6 +1416,47 @@ impl Server {
         ))
     }
 
+    fn window_origin(&self, arguments: &Value) -> Result<Option<(i32, i32, u32, u32)>, String> {
+        let Some(id) = arguments.get("window").and_then(Value::as_u64) else {
+            return Ok(None);
+        };
+        let state = self.live_state()?;
+        let socket = state
+            .sway_sock
+            .clone()
+            .ok_or_else(|| "state has no Sway socket".to_string())?;
+        let client =
+            unbox_platform::sway::SwayClient::connect(socket).map_err(|error| error.to_string())?;
+        let window = client
+            .windows()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|window| window.id.0 == id)
+            .ok_or_else(|| format!("window_not_found: {id}"))?;
+        if !window.focused {
+            client
+                .run(&format!("[con_id={id}] focus"))
+                .map_err(|error| error.to_string())?;
+            thread::sleep(Duration::from_millis(150));
+        }
+        let width = if window.window_rect.width > 0 {
+            window.window_rect.width
+        } else {
+            window.rect.width
+        };
+        let height = if window.window_rect.height > 0 {
+            window.window_rect.height
+        } else {
+            window.rect.height
+        };
+        Ok(Some((
+            window.rect.x + window.window_rect.x,
+            window.rect.y + window.window_rect.y,
+            width,
+            height,
+        )))
+    }
+
     fn set_pointer(&self, x: i32, y: i32) {
         if let Ok(mut position) = self.pointer_position.lock() {
             *position = Some((x, y));
@@ -1155,8 +1464,11 @@ impl Server {
     }
 
     fn pointer_move(&self, arguments: &Value) -> Result<Value, String> {
-        let x = integer(arguments, "x")?;
-        let y = integer(arguments, "y")?;
+        let (mut x, mut y) = (integer(arguments, "x")?, integer(arguments, "y")?);
+        if let Some((origin_x, origin_y, _, _)) = self.window_origin(arguments)? {
+            x += origin_x;
+            y += origin_y;
+        }
         self.pointer()?
             .move_to(x, y)
             .map_err(|error| error.to_string())?;
@@ -1210,13 +1522,21 @@ impl Server {
             }
         }
 
-        let (x, y) = match reference {
+        let (mut x, mut y) = match reference {
             Some(reference) => ax::pointer_at_ref(&state, reference)?,
             None => (integer(arguments, "x")?, integer(arguments, "y")?),
         };
-        let held = self.hold_modifiers(&modifiers)?;
-        let mut result = self.click_at(&state, x, y, button, hold, count, interval, verify)?;
-        drop(held);
+        if reference.is_none()
+            && let Some((origin_x, origin_y, _, _)) = self.window_origin(arguments)?
+        {
+            x += origin_x;
+            y += origin_y;
+        }
+        self.press_modifiers(&modifiers)?;
+        let outcome = self.click_at(&state, x, y, button, hold, count, interval, verify);
+        let released = self.release_modifiers(&modifiers);
+        let mut result = outcome?;
+        released?;
         result["count"] = json!(count);
         if !modifiers.is_empty() {
             result["modifiers"] = json!(modifiers);
@@ -1315,7 +1635,7 @@ impl Server {
             }),
         )
         .map_err(|error| error.to_string())?;
-        Ok(format!("{:x}", Sha256::digest(&bytes)))
+        Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
     fn pixel_digest(&self, state: &SessionState, x: i32, y: i32) -> Result<String, String> {
@@ -1337,7 +1657,7 @@ impl Server {
             }),
         )
         .map_err(|error| error.to_string())?;
-        Ok(format!("{:x}", Sha256::digest(&bytes)))
+        Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
     fn click_ref(&self, state: &SessionState, reference: &str) -> Result<Value, String> {
@@ -1360,19 +1680,6 @@ impl Server {
             .and_then(Value::as_str)
             .unwrap_or("action_failed")
             .to_string())
-    }
-
-    fn hold_modifiers(&self, modifiers: &[String]) -> Result<Option<HeldKeys>, String> {
-        if modifiers.is_empty() {
-            return Ok(None);
-        }
-        let keyboard = self.keyboard()?;
-        let values: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-        let held = keyboard
-            .hold_modifiers(&values)
-            .map_err(|error| error.to_string())?;
-        thread::sleep(Duration::from_millis(50));
-        Ok(Some(held))
     }
 
     fn pointer_scroll(&self, arguments: &Value) -> Result<Value, String> {
@@ -1421,29 +1728,43 @@ impl Server {
     }
 
     fn pointer_drag(&self, arguments: &Value) -> Result<Value, String> {
-        let from = point(arguments, "from")?;
-        let to = point(arguments, "to")?;
+        let (mut from, mut to) = (point(arguments, "from")?, point(arguments, "to")?);
+        if let Some((origin_x, origin_y, _, _)) = self.window_origin(arguments)? {
+            from.0 += origin_x;
+            from.1 += origin_y;
+            to.0 += origin_x;
+            to.1 += origin_y;
+        }
         let button = uint_arg(arguments, "button", 1, 1, 9)? as u8;
         let duration = uint_arg(arguments, "duration_ms", 150, 0, 2000)?;
         let modifiers = normalize_modifiers(arguments.get("modifiers"))?;
-        let held = self.hold_modifiers(&modifiers)?;
-        self.pointer()?
+        self.press_modifiers(&modifiers)?;
+        let outcome = self
+            .pointer()?
             .drag_for(from, to, button, duration)
-            .map_err(|error| error.to_string())?;
-        drop(held);
+            .map_err(|error| error.to_string());
+        let released = self.release_modifiers(&modifiers);
+        outcome?;
+        released?;
         self.set_pointer(to.0, to.1);
         self.settle(arguments)?;
         Ok(json!({"ok": true, "from": from, "to": to, "button": button, "duration_ms": duration}))
     }
 
     fn pointer_stroke(&self, arguments: &Value) -> Result<Value, String> {
-        let points = arguments
+        let mut points = arguments
             .get("points")
             .and_then(Value::as_array)
             .ok_or_else(|| "points are required".to_string())?
             .iter()
             .map(parse_point)
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some((origin_x, origin_y, _, _)) = self.window_origin(arguments)? {
+            for point in &mut points {
+                point.0 += origin_x;
+                point.1 += origin_y;
+            }
+        }
         let rate = uint_arg(arguments, "rate_ms", 4, 0, 1000)?;
         self.pointer()?
             .stroke(&points, rate)
@@ -1508,18 +1829,24 @@ impl Server {
                 unbox_platform::ax::ensure(&state).map_err(|error| error.to_string())?;
             let _ = client.action(reference, "focus", None);
             self.hotkey(&json!({"combo": "ctrl+a"}))?;
-            let mut result = self.send_text(&state, text, method)?;
+            let mut result = self.send_text(&state, arguments, text, method)?;
             result["fallback"] = json!("keyboard");
             self.settle(arguments)?;
             return Ok(result);
         }
 
-        let result = self.send_text(&state, text, method)?;
+        let result = self.send_text(&state, arguments, text, method)?;
         self.settle(arguments)?;
         Ok(result)
     }
 
-    fn send_text(&self, state: &SessionState, text: &str, method: &str) -> Result<Value, String> {
+    fn send_text(
+        &self,
+        state: &SessionState,
+        arguments: &Value,
+        text: &str,
+        method: &str,
+    ) -> Result<Value, String> {
         if text.is_empty() {
             return Err("text is empty".into());
         }
@@ -1546,9 +1873,13 @@ impl Server {
             )
             .map_err(|error| error.to_string())?;
             let combo = self.paste_combo(state)?;
-            self.keyboard()?
-                .hotkey(&combo)
-                .map_err(|error| error.to_string())?;
+            if let Some(window) = self.x11_target(arguments)? {
+                self.x11_hotkey(&window, &combo)?;
+            } else {
+                self.with_keyboard(|keyboard| {
+                    keyboard.hotkey(&combo).map_err(|error| error.to_string())
+                })?;
+            }
             let mut result = json!({
                 "ok": true,
                 "chars": text.chars().count(),
@@ -1564,9 +1895,13 @@ impl Server {
             }
             return Ok(result);
         }
-        self.keyboard()?
-            .type_text(text)
-            .map_err(|error| error.to_string())?;
+        if let Some(window) = self.x11_target(arguments)? {
+            self.x11_type(&window, text)?;
+        } else {
+            self.with_keyboard(|keyboard| {
+                keyboard.type_text(text).map_err(|error| error.to_string())
+            })?;
+        }
         Ok(json!({
             "ok": true,
             "chars": text.chars().count(),
@@ -1614,39 +1949,38 @@ impl Server {
             .get("state")
             .and_then(Value::as_str)
             .unwrap_or("tap");
-        match state {
-            "tap" => self
-                .keyboard()?
-                .tap(key)
-                .map_err(|error| error.to_string())?,
-            "down" => {
-                let mut held = self
-                    .held_keys
-                    .lock()
-                    .map_err(|_| "held key lock is poisoned".to_string())?;
-                if let Some(index) = held.iter().position(|item| item.key == key) {
-                    held.remove(index).handle.release();
+        if let Some(window) = self.x11_target(arguments)? {
+            match state {
+                "tap" => self.x11_key(&window, key, "tap")?,
+                "down" => {
+                    self.x11_key(&window, key, "down")?;
+                    if let Ok(mut held) = self.x11_held.lock()
+                        && !held.iter().any(|item| item == key)
+                    {
+                        held.push(key.to_string());
+                    }
                 }
-                let handle = self
-                    .keyboard()?
-                    .hold_key(key)
-                    .map_err(|error| error.to_string())?;
-                thread::sleep(Duration::from_millis(20));
-                held.push(HeldKey {
-                    key: key.to_string(),
-                    handle,
-                });
-            }
-            "up" => {
-                let mut held = self
-                    .held_keys
-                    .lock()
-                    .map_err(|_| "held key lock is poisoned".to_string())?;
-                if let Some(index) = held.iter().position(|item| item.key == key) {
-                    held.remove(index).handle.release();
+                "up" => {
+                    self.x11_key(&window, key, "up")?;
+                    if let Ok(mut held) = self.x11_held.lock() {
+                        held.retain(|item| item != key);
+                    }
                 }
+                other => return Err(format!("unknown key state: {other}")),
             }
-            other => return Err(format!("unknown key state: {other}")),
+        } else {
+            match state {
+                "tap" => self.with_keyboard(|keyboard| {
+                    keyboard.tap(key).map_err(|error| error.to_string())
+                })?,
+                "down" => self.with_keyboard(|keyboard| {
+                    keyboard.key_down(key).map_err(|error| error.to_string())
+                })?,
+                "up" => self.with_keyboard(|keyboard| {
+                    keyboard.key_up(key).map_err(|error| error.to_string())
+                })?,
+                other => return Err(format!("unknown key state: {other}")),
+            }
         }
         self.settle(arguments)?;
         Ok(json!({"ok": true, "key": key, "state": state, "effect": "delivered"}))
@@ -1691,9 +2025,13 @@ impl Server {
             }
         }
         modifiers.dedup();
-        self.keyboard()?
-            .hotkey(combo)
-            .map_err(|error| error.to_string())?;
+        if let Some(window) = self.x11_target(arguments)? {
+            self.x11_hotkey(&window, combo)?;
+        } else {
+            self.with_keyboard(|keyboard| {
+                keyboard.hotkey(combo).map_err(|error| error.to_string())
+            })?;
+        }
         self.settle(arguments)?;
         Ok(json!({
             "ok": true,
@@ -1705,13 +2043,29 @@ impl Server {
     }
 
     fn release_keys(&self) -> Result<Value, String> {
-        let mut held = self
-            .held_keys
+        let held = self
+            .x11_held
             .lock()
-            .map_err(|_| "held key lock is poisoned".to_string())?;
-        let count = held.len();
-        held.drain(..).for_each(|item| item.handle.release());
-        Ok(json!({"ok": true, "released": count}))
+            .map(|mut held| std::mem::take(&mut *held))
+            .unwrap_or_default();
+        if !held.is_empty() {
+            let keys = held
+                .iter()
+                .map(|key| unbox_platform::sway::shell_quote(key))
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.x11_exec(&format!("xdotool keyup {keys}"))?;
+        }
+        let count = self
+            .with_keyboard(|keyboard| {
+                let count = keyboard.pressed_count();
+                keyboard
+                    .release_all()
+                    .map_err(|error| error.to_string())
+                    .map(|()| count)
+            })
+            .unwrap_or(0);
+        Ok(json!({"ok": true, "released": count + held.len()}))
     }
 
     fn resolution(&self, arguments: &Value) -> Result<Value, String> {
@@ -1926,7 +2280,7 @@ impl Server {
         loop {
             let bytes = capture::capture(&state, "png", 1.0, 80, None)
                 .map_err(|error| error.to_string())?;
-            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let digest = format!("{:x}", Sha256::digest(bytes));
             if previous.as_deref() == Some(digest.as_str()) {
                 if stable_since.elapsed() >= Duration::from_millis(quiet) {
                     return Ok(json!({
@@ -1970,6 +2324,9 @@ impl Server {
                     .map(|window| {
                         json!({
                             "app_id": window.app_id,
+                            "class": window.class,
+                            "instance": window.instance,
+                            "x11_id": window.x11_id,
                             "pid": window.pid,
                             "title": window.title,
                             "id": window.id.0,
@@ -2010,7 +2367,7 @@ impl Server {
                         })),
                     }
                 }
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(2);
                 while Instant::now() < deadline {
                     let remaining = client.windows().map_err(|error| error.to_string())?;
                     if closed
@@ -2051,13 +2408,27 @@ impl Server {
                 if command.contains('\0') {
                     return Err("command must not contain NUL".into());
                 }
+                let display = arguments
+                    .get("display")
+                    .and_then(Value::as_str)
+                    .unwrap_or("auto");
+                if !matches!(display, "auto" | "wayland" | "x11") {
+                    return Err("display must be auto, wayland, or x11".into());
+                }
                 let wait = uint_arg(arguments, "wait_ms", 0, 0, 120_000)?;
                 let expected = launch_expected(command);
                 let info_only = launch_is_info_only(command);
+                let launch_command = match display {
+                    "x11" => format!("env -u WAYLAND_DISPLAY {command}"),
+                    "wayland" => format!("env -u DISPLAY {command}"),
+                    _ => command.to_string(),
+                };
                 let before: Vec<_> = client.windows().map_err(|error| error.to_string())?;
                 let before_ids: Vec<u64> = before.iter().map(|window| window.id.0).collect();
                 let before_pids: Vec<u32> = unbox_platform::process::sandbox_processes(&state);
-                client.exec(command).map_err(|error| error.to_string())?;
+                client
+                    .exec(&launch_command)
+                    .map_err(|error| error.to_string())?;
                 if wait == 0 {
                     return Ok(json!({
                         "ok": true,
@@ -2067,7 +2438,8 @@ impl Server {
                     }));
                 }
                 let started = Instant::now();
-                let deadline = started + Duration::from_millis(wait);
+                let block_ms = wait.min(10_000);
+                let deadline = started + Duration::from_millis(block_ms);
                 loop {
                     let windows = client.windows().map_err(|error| error.to_string())?;
                     let new = windows.iter().find(|window| {
@@ -2116,8 +2488,23 @@ impl Server {
                                 "late": true,
                             }));
                         }
+                        let processes = unbox_platform::process::sandbox_processes(&state);
+                        let started_process = processes.iter().any(|pid| {
+                            !before_pids.contains(pid) && launch_process_matches(*pid, &expected)
+                        });
+                        if started_process {
+                            return Ok(json!({
+                                "ok": true,
+                                "pending": true,
+                                "window": null,
+                                "existing": false,
+                                "verified": false,
+                                "elapsed_ms": block_ms,
+                                "hint": "a process started but no window is ready; call wait_window with app_id or title, do not launch again",
+                            }));
+                        }
                         let mut message = format!(
-                            "launch_failed: no window after {wait} ms; the command may not exist, exited immediately, or was masked. Call windows before retrying, a late window is possible."
+                            "launch_failed: no window after {block_ms} ms; the command may not exist, exited immediately, or was masked. Call windows before retrying, a late window is possible."
                         );
                         if !state.allow_32bit {
                             message.push_str(" If this is a 32-bit app, restart with allow_32bit=true; 32-bit execution is disabled by seccomp.");
@@ -2743,10 +3130,31 @@ fn launch_expected(command: &str) -> Vec<String> {
     }
     for token in tokens.iter().skip(1) {
         if token.contains('.') && !token.starts_with('-') {
-            expected.push(token.to_lowercase());
+            let token = token.to_lowercase();
+            expected.push(token.clone());
+            if let Some(segment) = token.rsplit('.').next()
+                && segment.len() >= 3
+                && !expected.iter().any(|value| value == segment)
+            {
+                expected.push(segment.to_string());
+            }
+            if let Some(stem) = Path::new(&token).file_stem().and_then(|stem| stem.to_str())
+                && stem.len() >= 3
+                && !expected.iter().any(|value| value == stem)
+            {
+                expected.push(stem.to_string());
+            }
         }
     }
     expected
+}
+
+fn launch_process_matches(pid: u32, expected: &[String]) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let command = unbox_platform::process::read_cmdline(pid).to_lowercase();
+    expected.iter().any(|token| command.contains(token))
 }
 
 fn launch_is_info_only(command: &str) -> bool {
@@ -2760,14 +3168,17 @@ fn launch_matches(window: &unbox_platform::sway::Window, expected: &[String]) ->
     if expected.is_empty() {
         return false;
     }
-    let app_id = window.app_id.to_lowercase();
     let title = window.title.to_lowercase();
+    let identities = [
+        window.app_id.to_lowercase(),
+        window.class.to_lowercase(),
+        window.instance.to_lowercase(),
+    ];
     expected.iter().any(|token| {
-        if !app_id.is_empty() {
-            app_id == *token || app_id.contains(token) || token.contains(&app_id)
-        } else {
-            title.contains(token)
-        }
+        identities
+            .iter()
+            .any(|identity| !identity.is_empty() && identity.contains(token))
+            || title.contains(token)
     })
 }
 
@@ -2776,12 +3187,18 @@ fn matches_window(
     app_id: Option<&str>,
     title: Option<&str>,
 ) -> bool {
-    app_id.is_none_or(|app_id| {
-        window
-            .app_id
-            .to_lowercase()
-            .contains(&app_id.to_lowercase())
-    }) && title.is_none_or(|title| window.title.to_lowercase().contains(&title.to_lowercase()))
+    let identity = app_id.map(str::to_lowercase).unwrap_or_default();
+    let identity_match = identity.is_empty()
+        || [
+            &window.app_id,
+            &window.class,
+            &window.instance,
+            &window.title,
+        ]
+        .iter()
+        .any(|value| value.to_lowercase().contains(&identity));
+    identity_match
+        && title.is_none_or(|title| window.title.to_lowercase().contains(&title.to_lowercase()))
 }
 
 fn grant_warning(path: &Path, mode: GrantMode, write_guards: bool) -> Option<String> {
@@ -3147,5 +3564,39 @@ mod tests {
         );
         assert_eq!(result["isError"], json!(true));
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn flatpak_blender_matches_an_x11_window_by_class_or_title() {
+        let window = unbox_platform::sway::Window {
+            id: unbox_platform::sway::WindowId(5),
+            title: "(Unsaved) - Blender 5.2.0 LTS".into(),
+            name: "(Unsaved) - Blender 5.2.0 LTS".into(),
+            app_id: String::new(),
+            x11_id: Some(4_194_306),
+            class: "Blender".into(),
+            instance: "Blender".into(),
+            pid: 59,
+            focused: true,
+            floating: false,
+            fullscreen: false,
+            rect: unbox_platform::sway::Rect {
+                x: 0,
+                y: 27,
+                width: 1280,
+                height: 693,
+            },
+            window_rect: unbox_platform::sway::Rect {
+                x: 2,
+                y: 0,
+                width: 1276,
+                height: 691,
+            },
+            workspace: "1".into(),
+        };
+        let expected = super::launch_expected("flatpak run org.blender.Blender --factory-startup");
+        assert!(super::launch_matches(&window, &expected));
+        assert!(super::matches_window(&window, Some("blender"), None));
+        assert!(super::matches_window(&window, None, Some("blender")));
     }
 }

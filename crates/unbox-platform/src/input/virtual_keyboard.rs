@@ -114,22 +114,6 @@ pub struct WaylandKeyboard {
     modifier_mask: u32,
 }
 
-pub struct HeldKeys {
-    keyboard: WaylandKeyboard,
-}
-
-impl HeldKeys {
-    pub fn release(mut self) {
-        let _ = self.keyboard.release_all();
-    }
-}
-
-impl Drop for HeldKeys {
-    fn drop(&mut self) {
-        let _ = self.keyboard.release_all();
-    }
-}
-
 impl WaylandKeyboard {
     pub fn connect(runtime_dir: &Path, display: &str) -> Result<Self> {
         let socket = UnixStream::connect(runtime_dir.join(display))?;
@@ -320,24 +304,11 @@ impl WaylandKeyboard {
         Ok(())
     }
 
-    pub fn hold_key(mut self, key: &str) -> Result<HeldKeys> {
-        self.key_down(key)?;
-        Ok(HeldKeys { keyboard: self })
-    }
-
-    pub fn hold_modifiers(mut self, modifiers: &[&str]) -> Result<HeldKeys> {
+    pub fn press_modifiers(&mut self, modifiers: &[&str]) -> Result<()> {
         let mut mask = 0;
         let mut codes = Vec::new();
         for modifier in modifiers {
-            let (bit, code) = match *modifier {
-                "ctrl" | "control" => (CONTROL, KEY_LEFTCTRL),
-                "shift" => (SHIFT, KEY_LEFTSHIFT),
-                "alt" => (ALT, KEY_LEFTALT),
-                "logo" | "super" | "meta" | "win" => (LOGO, KEY_LEFTMETA),
-                other => {
-                    return Err(Error::Protocol(format!("unsupported modifier: {other}")));
-                }
-            };
+            let (bit, code) = modifier_key(modifier)?;
             mask |= bit;
             if !codes.contains(&code) {
                 codes.push(code);
@@ -349,8 +320,23 @@ impl WaylandKeyboard {
         for code in &codes {
             self.press_code(*code)?;
         }
-        self.set_modifiers(mask)?;
-        Ok(HeldKeys { keyboard: self })
+        self.set_modifiers(self.modifier_mask | mask)
+    }
+
+    pub fn release_modifiers(&mut self, modifiers: &[&str]) -> Result<()> {
+        let mut mask = 0;
+        for modifier in modifiers {
+            let (bit, code) = modifier_key(modifier)?;
+            mask |= bit;
+            if self.pressed.contains(&code) {
+                self.release_code(code)?;
+            }
+        }
+        self.set_modifiers(self.modifier_mask & !mask)
+    }
+
+    pub fn pressed_count(&self) -> usize {
+        self.pressed.len()
     }
 
     pub fn release_all(&mut self) -> Result<()> {
@@ -359,6 +345,16 @@ impl WaylandKeyboard {
             self.release_code(code)?;
         }
         self.set_modifiers(0)
+    }
+}
+
+fn modifier_key(modifier: &str) -> Result<(u32, u32)> {
+    match modifier {
+        "ctrl" | "control" => Ok((CONTROL, KEY_LEFTCTRL)),
+        "shift" => Ok((SHIFT, KEY_LEFTSHIFT)),
+        "alt" => Ok((ALT, KEY_LEFTALT)),
+        "logo" | "super" | "meta" | "win" => Ok((LOGO, KEY_LEFTMETA)),
+        other => Err(Error::Protocol(format!("unsupported modifier: {other}"))),
     }
 }
 

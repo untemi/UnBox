@@ -326,7 +326,7 @@ The default is blocking std.
 - `unbox-core` has no process spawning, so grant and path tests are pure.
 - The live mount code can be tested against a real throwaway sandbox.
 - `unbox-mcp` can be tested over stdio without a full desktop.
-- The Python suite tests the binary as a black box.
+- The parity suites test the binary as a black box.
 
 ## Rejected alternatives
 

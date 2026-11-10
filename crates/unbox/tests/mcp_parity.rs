@@ -207,6 +207,32 @@ fn mcp_parity_lifecycle_ax_input_files_and_negative_arguments() {
     );
     assert_eq!(launch["ok"], true, "launch: {launch}");
     assert_eq!(launch["verified"], true, "launch: {launch}");
+    let launch_window = launch["window"]["id"].as_u64().expect("window id");
+    let window_shot = mcp.call(
+        "screenshot",
+        json!({"window": launch_window, "region": [0, 0, 80, 60], "format": "png"}),
+    );
+    assert_eq!(window_shot["result"]["content"][1]["type"], "image");
+    let window_meta: Value = serde_json::from_str(
+        window_shot["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        window_meta["method"], "grim",
+        "window screenshot: {window_meta}"
+    );
+
+    let pending = mcp.text(
+        "app",
+        json!({
+            "action": "launch",
+            "command": "python3 -c 'import time; time.sleep(30)'",
+            "wait_ms": 1000,
+        }),
+    );
+    assert_eq!(pending["pending"], true, "pending launch: {pending}");
 
     let observed = mcp.call("observe", json!({"image": "none"}));
     let tree = observed["result"]["content"][0]["text"]

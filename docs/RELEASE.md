@@ -1,7 +1,7 @@
-# Release 1.1.0
+# Release 1.2.0
 
-UnBox 1.1.0 is the 1.0.0 release gate plus the runtime and grant
-improvements reported by the first computer-use run.
+UnBox 1.2.0 is the 1.0.0 release gate plus the runtime, input, and grant
+improvements reported by the first GUI control run.
 
 ## Artifacts
 
@@ -11,11 +11,11 @@ Build the source release and the binary release with:
 cargo build --release --workspace --locked
 cd ..
 tar --exclude=UnBox/target --exclude=UnBox/.git \
-  --transform 's,^UnBox,UnBox-1.1.0,' \
-  -czf UnBox-1.1.0-src.tar.gz UnBox
-tar -czf UnBox-1.1.0-x86_64-linux.tar.gz \
+  --transform 's,^UnBox,UnBox-1.2.0,' \
+  -czf UnBox-1.2.0-src.tar.gz UnBox
+tar -czf UnBox-1.2.0-x86_64-linux.tar.gz \
   -C UnBox/target/release unbox unbox-approval
-sha256sum UnBox-1.1.0-src.tar.gz UnBox-1.1.0-x86_64-linux.tar.gz
+sha256sum UnBox-1.2.0-src.tar.gz UnBox-1.2.0-x86_64-linux.tar.gz
 ```
 
 Checksums are published next to the artifacts in `SHA256SUMS`.
@@ -26,6 +26,17 @@ The binary archive contains:
 - `unbox-approval`
 
 Install both in the same directory.
+
+## Changes since 1.1.0
+
+- Window-targeted input and screenshots.
+- X11 window metadata and app matching by class or title.
+- X11 keyboard input through xdotool.
+- X11 window screenshots through import(1).
+- `app launch display: "x11"` for apps that reject virtual keyboards.
+- Persistent virtual keyboard connection.
+- `app launch` returns pending instead of a false failure or duplicate launch.
+- `app/window close` force termination for save dialogs.
 
 ## Changes since 1.0.0
 
@@ -62,9 +73,3 @@ Install both in the same directory.
 - x32 binaries. x32 is always killed.
 - Controller crash recovery during an active grant.
 - A physical second machine or a second distribution outside CI.
-
-## Upgrade from the Python implementation
-
-See `MIGRATION.md`. The MCP surface is a superset of the 24-tool Python
-surface, with seven added tools and compatibility aliases for the old state
-keys. The Python repository remains the oracle and is archived for reference.

@@ -6,9 +6,6 @@ accessibility tree, sends pointer and keyboard input, shares files and the
 clipboard, and applies user-approved host grants without restarting the
 sandbox.
 
-The Python implementation in `agent-sandbox` is the oracle and stays archived
-for parity checks. The migration record is in [docs/MIGRATION.md](docs/MIGRATION.md).
-
 ## Documentation
 
 - [Plan](docs/PLAN.md)
@@ -23,7 +20,6 @@ for parity checks. The migration record is in [docs/MIGRATION.md](docs/MIGRATION
 - [Packaging](docs/PACKAGING.md)
 - [Release](docs/RELEASE.md)
 - [Security review](docs/SECURITY-REVIEW.md)
-- [Migration](docs/MIGRATION.md)
 
 ## Layout
 
@@ -57,7 +53,6 @@ unbox grant
 unbox doctor
 unbox mcp
 unbox internal-grant   (hidden, used by the grant helper)
-unbox script           (hidden, oracle compatibility)
 ```
 
 `unbox mcp` exposes 32 tools:

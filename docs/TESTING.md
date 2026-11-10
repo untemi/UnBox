@@ -4,9 +4,9 @@
 
 A feature is not done when it compiles. It is done when a test fails without it.
 
-The Python implementation is the oracle during the port. The Rust binary runs the relevant Python suites before any Python code is removed.
+The Rust binary is the only runtime. Parity suites exercise it through the MCP and CLI.
 
-The Python smoke suite is not enough on its own. It makes four CLI calls and about fifty MCP calls. The Rust CLI needs its own tests for every command.
+The smoke parity suite is not enough on its own. It makes four CLI calls and about fifty MCP calls. The CLI needs its own tests for every command.
 
 ## Test layers
 
@@ -108,7 +108,7 @@ Cover:
 - `notifications/initialized`
 - `ping`
 
-The Python `compute_use` and `fuzz` suites are the primary protocol tests during the port. They run against the Rust binary through the MCP binary path.
+The GUI control and fuzz parity suites are the primary protocol tests. They run against the Rust MCP binary path.
 
 Input is fully Rust: a virtual pointer and a virtual keyboard with an embedded US keymap. AX uses a Python AT-SPI sidecar behind a Rust client.
 
@@ -282,7 +282,7 @@ The Rust implementation should meet or beat the current Python numbers on the sa
 
 ## Parity with Python
 
-The Python suite is the black-box oracle.
+The parity suites are regression tests.
 
 During Phase 1:
 
@@ -292,22 +292,19 @@ During Phase 1:
 
 During Phase 2:
 
-- keep the Python MCP as the front end
+- keep the existing MCP front end during the transition
 - route lifecycle, windows, and grants to the Rust controller
 - test live grants through the existing MCP tools
 
 Completed against the Rust binary:
 
 - `tests/fuzz.py`: 164 cases, 0 failures, using a wrapper that runs `unbox mcp`
-- `tests/compute_use.py` with a harness adapted for the Rust state schema and
-  the removed C helpers: all checks pass
-- `tests/smoke.py` with the same harness adaptation: all checks pass
+- GUI control parity, all checks pass
+- smoke parity, all checks pass
 - Rust `mcp_parity`, `input_parity`, `ax_bridge`, `live_grants`, `escape`,
   `cli`, and `seccomp_32bit` integration tests
 
-Recorded differences from the oracle are listed in `CHECKLIST.md`. The old C
-helpers and Python AX bridge are not used by the Rust MCP. The AX sidecar
-remains because a Rust AT-SPI bridge was not required for parity.
+Recorded differences are listed in `CHECKLIST.md`. The old C helpers are not used. The AX sidecar remains because a Rust AT-SPI bridge was not required for parity.
 
 ## Test matrix
 

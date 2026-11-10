@@ -159,6 +159,8 @@ pub fn run() -> anyhow::Result<()> {
     missing += check_tool("dbus-daemon", &["--version"], None);
     missing += check_tool("grim", &["-v"], None);
     missing += check_tool("xkbcli", &["--version"], Some((1, 0, 0)));
+    missing += check_tool("xdotool", &["--version"], None);
+    missing += check_tool("import", &["-version"], None);
     missing += check_tool("wl-copy", &["-v"], None);
     missing += check_tool("wl-paste", &["-v"], None);
     missing += check_userns();

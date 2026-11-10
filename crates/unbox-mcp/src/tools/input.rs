@@ -33,6 +33,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "type": "object",
             "required": ["x", "y"],
             "properties": {
+                "window": {"type": "integer", "description": "Sway window id. x and y are then relative to its client area."},
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
@@ -48,6 +49,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "type": "object",
             "properties": {
                 "ref": {"type": "string", "description": "Accessibility ref from observe. Preferred over x,y."},
+                "window": {"type": "integer", "description": "Sway window id. x and y are then relative to its client area."},
                 "x": {"type": "integer", "description": "Session pixel coordinate when no ref is given."},
                 "y": {"type": "integer", "description": "Session pixel coordinate when no ref is given."},
                 "button": {"type": "integer", "minimum": 1, "maximum": 9, "default": 1},
@@ -69,6 +71,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "type": "object",
             "required": ["direction"],
             "properties": {
+                "window": {"type": "integer", "description": "Sway window id. x and y are then relative to its client area."},
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
@@ -86,6 +89,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "type": "object",
             "required": ["from", "to"],
             "properties": {
+                "window": {"type": "integer", "description": "Sway window id. from and to are then relative to its client area."},
                 "from": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
                 "to": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
                 "button": {"type": "integer", "minimum": 1, "maximum": 9, "default": 1},
@@ -104,6 +108,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "type": "object",
             "required": ["points"],
             "properties": {
+                "window": {"type": "integer", "description": "Sway window id. points are then relative to its client area."},
                 "points": {
                     "type": "array",
                     "minItems": 2,
@@ -125,6 +130,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "required": ["text"],
             "properties": {
                 "text": {"type": "string", "maxLength": 65536},
+                "window": {"type": "integer", "description": "Sway window id. X11 windows use xdotool for reliability."},
                 "ref": {"type": "string", "description": "Accessibility ref to set instead of typing into the focused widget."},
                 "method": {"type": "string", "enum": ["auto", "keys", "paste"], "default": "auto"},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
@@ -141,6 +147,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "required": ["key"],
             "properties": {
                 "key": {"type": "string", "description": "Keysym name, for example Return, Escape, Page_Up, or a single character."},
+                "window": {"type": "integer", "description": "Sway window id. X11 windows use xdotool for reliability."},
                 "state": {"type": "string", "enum": ["tap", "down", "up"], "default": "tap"},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
             }
@@ -156,6 +163,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "required": ["combo"],
             "properties": {
                 "combo": {"type": "string"},
+                "window": {"type": "integer", "description": "Sway window id. X11 windows use xdotool for reliability."},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
             }
         }),

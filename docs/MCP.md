@@ -87,25 +87,34 @@ window has no accessibility tree, `none` returns the error instead, and
 `always` attaches a screenshot even when AX succeeds.
 
 `screenshot` defaults to JPEG. `region` is `[x, y, width, height]` in session
-pixels. `quality` applies to JPEG. `path` may be a plain name, `/tmp/out/name`,
-or an absolute path directly inside the session out dir. `force` attaches a
-frame even when its digest matches the previous capture. A symlink destination
-is replaced atomically, never followed.
+pixels, or relative to a `window` id when one is given. For X11 windows it tries
+`import -window` first and reports `method: "x11-import"`, which also captures
+popups reliably; otherwise it uses `grim` on the window region. `quality`
+applies to JPEG. `path` may be a plain name, `/tmp/out/name`, or an absolute
+path directly inside the session out dir. `force` attaches a frame even when
+its digest matches the previous capture. A symlink destination is replaced
+atomically, never followed.
 
 ### Apps and windows
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `app` | `action` launch/list/close, `command`, `app_id`, `title`, `wait_ms` | A window, an app list, or a close summary |
+| `app` | `action` launch/list/close, `command`, `display`, `app_id`, `title`, `wait_ms` | A window, a pending launch, an app list, or a close summary |
 | `window` | `action` list/focus/close/resize/float/tile/move/fullscreen, `id`, `app_id`, `title`, `width`, `height`, `x`, `y` | Window state |
 
 `app action=launch` with `wait_ms` verifies that a new window belongs to a
-process started in this sandbox. `wait_ms` accepts up to 120 seconds. A short
-grace check runs after the deadline, so a window that appears just late is
-returned with `late: true`. Single-instance reuse returns `existing: true` and
+process started in this sandbox. The call blocks for at most 10 seconds. If a
+process is alive but no window is ready, it returns `pending: true` with a hint
+to call `wait_window`; it does not ask for a duplicate launch. A short grace
+check runs after the deadline, so a window that appears just late is returned
+with `late: true`. Single-instance reuse returns `existing: true` and
 `verified: false`. A command that only prints version or help information does
-not claim an existing window. `app action=close` closes the matching windows,
-then terminates matching sandbox processes.
+not claim an existing window.
+
+`display` is `auto`, `wayland`, or `x11`. Use `x11` for apps that reject the
+virtual keyboard, such as Blender under Flatpak. It removes `WAYLAND_DISPLAY`
+from the launch environment and uses Xwayland. `app action=close` closes the
+matching windows, then terminates matching sandbox processes.
 
 `window` accepts an `id` or an `app_id`/`title` filter. Closing waits up to
 five seconds for the window to disappear. Resize tolerates the usual GTK
@@ -126,12 +135,21 @@ client-side decoration difference.
 | `releasekeys` | none | Released count |
 
 Pointer input uses the Wayland virtual-pointer protocol. Keyboard input uses a
-Rust `zwp_virtual_keyboard_v1` client with an embedded US keymap. Named keys
-are resolved with `xkbcli` and a fallback table. Text under 4,096 ASCII
-characters is sent as key events; longer or non-ASCII text uses the sandbox
-clipboard and the correct paste shortcut for the focused terminal or app.
-`method=keys` forces direct keys and rejects non-ASCII. `method=paste` forces
-the clipboard path.
+persistent Rust `zwp_virtual_keyboard_v1` client with an embedded US keymap.
+Named keys are resolved with `xkbcli` and a fallback table. Text under 4,096
+ASCII characters is sent as key events; longer or non-ASCII text uses the
+sandbox clipboard and the correct paste shortcut for the focused terminal or
+app. `method=keys` forces direct keys and rejects non-ASCII. `method=paste`
+forces the clipboard path.
+
+X11 windows automatically use `xdotool` inside the sandbox, because several X11
+applications ignore virtual-keyboard events. Some Wayland applications, notably
+Blender, also reject the virtual keyboard. Launch them with `display: "x11"`
+and the X11 path becomes available.
+
+`move`, `click`, `scroll`, `drag`, `stroke`, `type`, `key`, and `hotkey` accept
+a `window` id. Coordinates are then relative to that window client area, not
+the screen or the Sway title bar. The tool focuses the window first.
 
 The pointer position persists between calls. `click` with a ref uses the AX
 action for a plain left click and falls back to the pointer for other
@@ -216,6 +234,8 @@ Protocol errors use JSON-RPC codes `-32700`, `-32600`, `-32601`, and `-32602`.
 - The approval dialog is not a same-UID security boundary.
 - Ptrace and non-native ABI execution stay blocked by seccomp. Wine debugger
   attach will not work. Use `sandbox_exec` with `capture: true` for logs.
+- Wayland-native Blender drops virtual-keyboard shortcuts on this host. Launch
+  it with `display: "x11"` and use the automatic `xdotool` path.
 - The sandbox scratch home is a fresh tmpfs. Host applications and libraries
   remain invisible until the user grants their paths.
 - Accessibility values and names are truncated and flattened before display.

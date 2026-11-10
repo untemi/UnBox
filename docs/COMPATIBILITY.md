@@ -38,19 +38,25 @@ filter generation, the 32-bit loader, and cgroup v2 controllers.
   waits against zenity and a two-window GTK app.
 - Long text: 30,000 and 60,000 character clipboard pastes, and four large
   pastes in one terminal, with exact byte equality.
-- Python `fuzz` (164 cases), adapted Python `compute_use`, and adapted Python
-  `smoke` against the Rust MCP.
+- Fuzz (164 cases), GUI control, and smoke parity suites against the MCP.
 - Write guards and the `--no-write-guards` override.
 - Escape suite, default hide list, and opt-in `/srv`, `/root`, `/var/log`.
 - Release binaries run from a clean temp prefix.
 - `sandbox_restart` preserves grants across a flag change.
 - Captured `sandbox_exec` stdout, stderr, exit codes, and timeouts.
 - Configurable tmpfs grant size and approval timeout.
+- Flatpak Blender 5.2.0 LTS launch, X11 fallback with `display: "x11"`,
+  window-relative clicks, `import -window` screenshots, and `F3` operator
+  search through the automatic xdotool path.
+- X11 window metadata (`x11_id`, class, instance) and app matching by class or
+  title when `app_id` is empty.
 - No orphan processes after stop.
 
 ## Not verified
 
-- Firefox, Chromium, Electron, Blender, and Flatpak.
+- Firefox, Chromium, Electron, and Flatpak apps other than Blender.
+- Wayland-native Blender keyboard shortcuts. Use `display: "x11"`.
+- A complete Blender modeling run.
 - GPU mode and `/dev/dri`.
 - Overlay on btrfs, xfs, encrypted, and network filesystems.
 - A live grant whose host file is replaced or renamed outside the sandbox.

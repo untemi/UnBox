@@ -308,7 +308,7 @@ mount any host path that user can read into the sandbox.
   workloads that need 32-bit libraries, and do not treat it as the default.
 - The 32-bit `int 0x80` path is only reachable with `--allow-32bit`. It uses the
   i386 table, so the i386 deny list applies.
-- Deny the oracle's syscall list plus `io_uring_setup`, `io_uring_enter`, and
+- Deny the reviewed syscall list plus `io_uring_setup`, `io_uring_enter`, and
   `io_uring_register`.
 - Deny `ioctl(fd, TIOCSTI, ...)`.
 - Every rule has a unit test that decodes the instruction sequence.

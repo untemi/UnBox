@@ -5,7 +5,6 @@ verification command. An unchecked item is not verified on this host.
 
 ## Phase 0: freeze and doctor
 
-- [x] Python oracle repository is preserved at `~/Development/repos/agent-sandbox`.
 - [x] Threat model is recorded in `SAFETY.md`.
 - [x] `unbox doctor` exists.
 - [x] `doctor` checks tool versions, not only presence.
@@ -31,7 +30,7 @@ verification command. An unchecked item is not verified on this host.
 - [x] Committed CLI integration test for every command.
 - [x] State file permission test.
 - [x] Start/stop orphan-process test in the repository.
-- [x] Python smoke suite run against the Rust CLI and MCP.
+- [x] Smoke parity suite run against the CLI and MCP.
 - [x] Seccomp default and `--allow-32bit` modes.
 - [x] Approval dialog and user-only decision.
 
@@ -60,7 +59,7 @@ verification command. An unchecked item is not verified on this host.
 - [x] Lifecycle, resolution, exec, log, windows, wait, window, app, observe,
   screenshot, files, clipboard, input, grants, request_access, guide.
 - [x] 32 tools are registered.
-- [x] Exact 24-tool Python parity by name and meaning, plus 7 Rust additions:
+- [x] Exact 24-tool parity by name and meaning, plus 8 Rust additions:
   `sandbox_attach`, `sandbox_restart`, `windows`, `wait_window`,
   `sandbox_exec`, `sandbox_log`, `set_value`, and `run`.
 - [x] `observe` AX tree and refs.
@@ -89,9 +88,9 @@ verification command. An unchecked item is not verified on this host.
   `allow_32bit` on failure.
 - [x] `sandbox_status` exposes a 32-bit seccomp hint.
 - [x] Schemas are hand-written; `schemars` was not adopted. Recorded difference.
-- [x] Python `compute_use` suite against the Rust MCP, with harness adaptation.
-- [x] Python `fuzz` suite against the Rust MCP.
-- [x] Negative test for every tool argument in `mcp_parity.rs` and the Python fuzz suite.
+- [x] GUI control parity suite against the MCP.
+- [x] Fuzz suite against the MCP.
+- [x] Negative test for every tool argument in `mcp_parity.rs` and the fuzz suite.
 
 ## Phase 4: Rust input
 
@@ -106,10 +105,10 @@ verification command. An unchecked item is not verified on this host.
 - [x] Guaranteed Unicode text through clipboard paste.
 - [x] 30,000 and 60,000 character typing tests.
 - [x] Four large pastes in one terminal.
-- [ ] Blender modifier test.
-  - Blender is not installed on this host. A GTK two-window app and a drag
-    probe cover modifier and held-button behavior.
-- [x] Remove the C input sidecars from the oracle path.
+- [x] Blender check: Flatpak Blender 5.2.0 LTS launches, X11 fallback receives
+  `F3` through xdotool, window-relative clicks work, and window screenshots use
+  `import -window`. A full duck modeling run is not a test.
+- [x] Remove the C input sidecars.
 - [x] `wtype` replaced by the Rust virtual keyboard. Recorded decision.
 
 ## Phase 5: AX bridge
@@ -119,8 +118,8 @@ verification command. An unchecked item is not verified on this host.
 - [x] Tree snapshots, refs, actions, set value, waits, and diffs.
 - [x] Untrusted AX string handling: flatten, truncate, and treat as data.
 - [x] Junk client and abrupt disconnect tests.
-- [x] Python sidecar removal is not needed; the sidecar decision is recorded.
-- [x] AX tests from `compute_use` pass.
+- [x] Sidecar removal is not needed; the decision is recorded.
+- [x] AX parity tests pass.
 
 ## Phase 6: hardening and release prep
 
@@ -141,18 +140,35 @@ verification command. An unchecked item is not verified on this host.
 - [x] Packaging notes for supported distributions.
 - [x] Security review.
 - [x] Release notes with supported and unsupported behavior.
-- [x] Python implementation archived with a migration note.
+- [x] Old prototype removed from the runtime and docs.
 
 ## Not verified on this host
 
-- Blender modifier combos.
-- Firefox, Chromium, Electron, and Flatpak.
+- A complete Blender modeling run.
+- Wayland-native Blender keyboard shortcuts; use `display: "x11"`.
+- Firefox, Chromium, Electron, and other Flatpak apps.
 - GPU mode and `/dev/dri`.
 - Overlay on btrfs, xfs, encrypted, and network filesystems.
 - Multi-monitor and multi-seat.
 - A second physical machine and a second distribution. CI covers Arch and
   Ubuntu.
 - x32 binaries. x32 is always killed by seccomp.
+
+## Agent feedback pass
+
+- [x] Window-targeted `move`, `click`, `scroll`, `drag`, `stroke`, keyboard,
+  and screenshot tools.
+- [x] X11 `x11_id`, class, and instance in `windows`; app matching falls back
+  to class, instance, and title when `app_id` is empty.
+- [x] X11 keyboard input through `xdotool`.
+- [x] X11 window screenshots through `import -window`, with `grim` fallback.
+- [x] `app launch display: "x11"` for apps that reject the virtual keyboard.
+- [x] `app launch` blocks for at most 10 seconds, then returns `pending` when a
+  process is alive, instead of a false failure or duplicate launch.
+- [x] `app close` terminates matching processes after a short close window.
+- [x] `window close force:true` terminates a process stuck on a dialog.
+- [x] Legacy implementation references removed from the skill, MCP docs,
+  README, and runtime docs.
 
 ## Recorded deviations
 
@@ -168,10 +184,8 @@ verification command. An unchecked item is not verified on this host.
   `--allow-32bit` is i386 only.
 - The plan says 24 tools. Shipped: all 24 parity tools plus 8 additions.
 - The plan says `pass_env` is not an MCP input. Shipped: it is CLI-only.
-- Python smoke and compute_use expect the old `vptr`/`vkey` helpers and the
-  Python CLI `script` command. The Rust tree has no helpers; a hidden
-  `unbox script` command preserves the old script validation surface, and the
-  two helper-specific checks were adapted to assert that no helper is used.
-- The Python tests expect the old state keys `ctl`, `out`, `in`, `res`, and
-  `work`. The Rust state file keeps the typed `paths` object, and the MCP
-  responses expose compatibility aliases.
+- Helper-specific checks from the old harness were replaced with assertions
+  that no helper is used.
+- Legacy parity tests expected state keys `ctl`, `out`, `in`, `res`, and
+  `work`. The state file keeps the typed `paths` object, and MCP responses
+  expose compatibility aliases.

@@ -115,6 +115,10 @@ fn collect(node: &Value, workspace: Option<&str>, out: &mut Vec<Window>) {
     if matches!(node_type, "con" | "floating_con") && has_window {
         let rect = node.get("rect").cloned().unwrap_or(Value::Null);
         let window_rect = node.get("window_rect").cloned().unwrap_or(Value::Null);
+        let properties = node
+            .get("window_properties")
+            .cloned()
+            .unwrap_or(Value::Null);
         out.push(Window {
             id: WindowId(node.get("id").and_then(Value::as_u64).unwrap_or(0)),
             title: node
@@ -129,6 +133,20 @@ fn collect(node: &Value, workspace: Option<&str>, out: &mut Vec<Window>) {
                 .to_string(),
             app_id: node
                 .get("app_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            x11_id: node
+                .get("window")
+                .and_then(Value::as_u64)
+                .filter(|id| *id > 0),
+            class: properties
+                .get("class")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            instance: properties
+                .get("instance")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
