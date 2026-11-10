@@ -5,11 +5,12 @@
 //! tool that approves a request, so the agent cannot make the decision for the
 //! user.
 //!
-//! This uses `zenity` instead of linking a GUI toolkit. It is a real window
-//! with a real button click, and it is already present on the target desktops.
-//! If `zenity` is unavailable, the caller falls back to the pending-request
-//! list and a notification.
+//! The primary UI is the sibling `unbox-approval` binary, a small GTK4 app.
+//! If it is missing, the helper falls back to `zenity`. Both are real windows
+//! with real button clicks. If neither is available, the caller falls back to
+//! the pending-request list and a notification.
 
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use unbox_core::GrantMode;
@@ -25,8 +26,56 @@ pub enum Decision {
 }
 
 pub fn ask(request: &AccessRequest) -> Decision {
-    let text = dialog_text(request);
     let timeout = approval_timeout();
+    if let Some(dialog) = dialog_binary() {
+        return run_dialog(&dialog, request, timeout);
+    }
+    zenity_ask(request, timeout)
+}
+
+fn dialog_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let path = exe.parent()?.join("unbox-approval");
+    path.is_file().then_some(path)
+}
+
+fn run_dialog(path: &Path, request: &AccessRequest, timeout: u64) -> Decision {
+    let output = Command::new(path)
+        .env("PATH", "/usr/bin:/bin")
+        .env("NO_AT_BRIDGE", "1")
+        .env("GTK_A11Y", "none")
+        .env("GDK_BACKEND", "wayland")
+        .arg("--path")
+        .arg(&request.path)
+        .arg("--mode")
+        .arg(request.mode.as_str())
+        .arg("--reason")
+        .arg(&request.reason)
+        .arg("--timeout")
+        .arg(timeout.to_string())
+        .stdin(Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => Decision::Approved,
+        Ok(output) => match output.status.code() {
+            Some(1) => Decision::Denied,
+            Some(5) => Decision::TimedOut,
+            other => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let detail = stderr.trim();
+                Decision::Unavailable(if detail.is_empty() {
+                    format!("unbox-approval exited with {other:?}")
+                } else {
+                    detail.to_string()
+                })
+            }
+        },
+        Err(error) => Decision::Unavailable(format!("could not start unbox-approval: {error}")),
+    }
+}
+
+fn zenity_ask(request: &AccessRequest, timeout: u64) -> Decision {
+    let text = dialog_text(request);
     let status = Command::new("/usr/bin/zenity")
         .env("PATH", "/usr/bin:/bin")
         .env("NO_AT_BRIDGE", "1")

@@ -10,7 +10,9 @@ The Python implementation stays in the `agent-sandbox` repository as the oracle 
 
 The controller slice works on Arch.
 
-- The workspace builds, formats, and tests in the five-crate layout.
+- The workspace builds, formats, and tests in the six-crate layout.
+- The approval prompt is a separate GTK4 app (`unbox-approval`), with zenity as
+  a fallback.
 - `unbox mcp` answers `initialize`, `tools/list`, and `tools/call` for
   `sandbox_status`, `grants`, and `request_access`.
 - The `unbox` binary exposes `start`, `stop`, `status`, `exec`, `windows`,
@@ -204,7 +206,7 @@ Acceptance gate:
 
 Scope:
 
-- Keep the target five-crate layout.
+- Keep the target six-crate layout.
 - `unbox-core`: policy, grants, state, paths, mount plan, errors.
 - Fix most-specific-wins in `can_read` and `can_write`.
 - Replace lexical `starts_with` with component-wise containment checks.
@@ -218,7 +220,7 @@ Scope:
 
 Acceptance gate:
 
-- The workspace compiles in the five-crate layout with one `unbox` binary.
+- The workspace compiles in the six-crate layout with one `unbox` binary.
 - `read` writes fail with `Read-only file system`.
 - `write` changes the host and survives stop.
 - `tmpfs` changes disappear at stop and leave the host unchanged.

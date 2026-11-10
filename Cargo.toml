@@ -4,6 +4,7 @@ members = [
     "crates/unbox-core",
     "crates/unbox-platform",
     "crates/unbox-sys",
+    "crates/unbox-approval",
     "crates/unbox-mcp",
     "crates/unbox",
 ]

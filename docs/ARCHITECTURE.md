@@ -2,7 +2,7 @@
 
 ## Target shape
 
-UnBox is one binary with five library crates.
+UnBox has one main binary, one approval binary, and five library crates.
 
 ```text
 unbox (binary)
@@ -13,6 +13,8 @@ unbox (binary)
   └── unbox-platform
         ├── unbox-core
         └── unbox-sys
+
+unbox-approval (binary, GTK4)
 ```
 
 `unbox-sys` is the only crate with `unsafe`. It exposes three syscall wrappers
@@ -119,6 +121,15 @@ Each function validates its arguments, checks the return value, and wraps the
 resulting descriptor in `OwnedFd`. The crate has `#![deny(unsafe_op_in_unsafe_fn)]`
 and a unit test for the ioctl. Nothing else in the workspace may use `unsafe`.
 
+### `unbox-approval`
+
+The GTK4 approval dialog. It is a separate binary so the MCP server and the CLI
+do not link a GUI toolkit. The grant helper finds it next to `unbox` and spawns
+it with the request path, mode, reason, and timeout. Exit codes are the
+decision: `0` approve, `1` deny, `5` timeout, `2` error.
+
+If the sibling binary is missing, the helper falls back to `zenity`.
+
 ### `unbox`
 
 The binary:
@@ -138,8 +149,9 @@ the CLI's short-lived grant helper.
 - `unbox-sys` depends only on `libc`.
 - `unbox-platform` depends on `unbox-core` and `unbox-sys`.
 - `unbox-mcp` depends on `unbox-core` and `unbox-platform`.
-- `unbox` depends on all of them.
-- No library depends on the binary.
+- `unbox-approval` depends on GTK4 only.
+- `unbox` depends on the libraries.
+- No library depends on a binary. The grant helper execs the sibling dialog.
 
 The graph stays a tree.
 

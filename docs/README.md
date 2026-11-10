@@ -7,7 +7,7 @@ the remaining target.
 Read them in this order:
 
 1. [PLAN.md](PLAN.md) for locked decisions, phases, and acceptance gates.
-2. [ARCHITECTURE.md](ARCHITECTURE.md) for the five-crate layout and live mount flow.
+2. [ARCHITECTURE.md](ARCHITECTURE.md) for the six-crate layout and live mount flow.
 3. [SAFETY.md](SAFETY.md) for the no-unsafe rule, process wrappers, path checks, and approval flow.
 4. [HOME_ACCESS.md](HOME_ACCESS.md) for `read`, `tmpfs`, and `write` grants.
 5. [TESTING.md](TESTING.md) for the test pyramid and parity gates.
@@ -15,7 +15,7 @@ Read them in this order:
 
 ## Status
 
-The workspace builds, formats, and tests in the five-crate layout. It starts a
+The workspace builds, formats, and tests in the six-crate layout. It starts a
 real headless Sway session, runs apps, lists windows, captures screenshots, and
 applies live `read`, `write`, and `tmpfs` grants. Input and AX are still
 placeholders. FUSE and `unbox-broker` are removed.

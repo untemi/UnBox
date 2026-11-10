@@ -77,9 +77,11 @@ Cover:
 - a direct helper call without a click times out and applies nothing
 - `wtype` on a real display approves a zenity question dialog (this is a
   bypass, not a pass criterion)
+- `wtype` can key the GTK4 approval dialog for the same reason
 - a nested Sway plus `wtype` approves a dialog on a fake display (bypass)
 - a custom namespace helper can mount without the dialog (bypass)
 - `/usr/bin/zenity` is used directly so `PATH` changes do not redirect it
+- `unbox-approval` is built next to `unbox` and is what the helper runs first
 - the dialog runs with `NO_AT_BRIDGE=1` and `GTK_A11Y=none`
 - `grant` with a valid and invalid request
 - `doctor` with each missing tool and each version mismatch

@@ -25,6 +25,7 @@ Read [docs/PLAN.md](docs/PLAN.md) first. The full set:
 | `unbox-platform` | Bubblewrap, session lifecycle, live mounts, seccomp, Sway IPC, requests, audit |
 | `unbox-mcp` | MCP JSON-RPC server, tool schemas, tool handlers |
 | `unbox-sys` | The only crate with `unsafe`: `open_tree`, `move_mount`, `NS_GET_USERNS` |
+| `unbox-approval` | GTK4 approval dialog, separate binary |
 | `unbox` | CLI, `mcp` subcommand, hidden grant helper |
 
 One binary:
@@ -40,10 +41,16 @@ unbox grant
 unbox mcp
 ```
 
-The workspace uses the five-crate layout. `start`, `stop`, `status`, `exec`,
-`windows`, `shot`, live `read`/`write`/`tmpfs` grants, and the first MCP tools
-work against a real headless Sway. Input and AX are not implemented yet.
-Firefox, Chromium, Electron, and Flatpak are untested.
+The workspace uses the six-crate layout. `start`, `stop`, `status`, `exec`,
+`windows`, `shot`, live `read`/`write`/`tmpfs` grants, the GTK4 approval
+dialog, and the first MCP tools work against a real headless Sway. Input and AX
+are not implemented yet. Firefox, Chromium, Electron, and Flatpak are untested.
+
+Build the whole workspace so the approval dialog is built next to the CLI:
+
+```sh
+cargo build --workspace
+```
 
 ## Rules
 

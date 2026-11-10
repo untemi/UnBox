@@ -1,0 +1,12 @@
+[package]
+name = "unbox-approval"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "unbox-approval"
+path = "src/main.rs"
+
+[dependencies]
+glib = "0.22.10"
+gtk4 = "0.11.5"

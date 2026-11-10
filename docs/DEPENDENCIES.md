@@ -27,6 +27,8 @@ Cargo writes `Cargo.lock`. Treat it as generated state. `cargo update` refreshes
 | `nix` | platform | Safe `setns` and `unshare` wrappers |
 | `libc` | unbox-sys only | Raw syscall and ioctl numbers |
 | `unbox-sys` | platform | `open_tree`, `move_mount`, `NS_GET_USERNS` |
+| `gtk4` | `unbox-approval` | Native approval dialog |
+| `glib` | `unbox-approval` | GTK main loop and timeouts |
 
 `seccompiler` was evaluated and is not used. The filter is a small hand-built
 cBPF program so every instruction and branch is visible and tested.
@@ -93,6 +95,14 @@ The MCP layer starts hand-rolled. `rmcp` is a candidate after the tool schema is
 - `toml` for the config file
 - `tracing` and `tracing-subscriber` for logs
 
+### `unbox-approval`
+
+- `gtk4` for the approval window
+- `glib` for the main loop and timeout
+
+This is a separate binary. The MCP server, CLI, and platform crates do not link
+GTK. The dialog is deliberately isolated so the rest of the tree stays small.
+
 ### `unbox-sys`
 
 - `libc`
@@ -136,6 +146,7 @@ FUSE is not part of the plan. The live grant path uses kernel bind mounts.
 | `dbus-run-session` / `dbus-daemon` | Private bus | None |
 | `at-spi2-core` services | Accessibility | None |
 | `libxkbcommon` | Keymap | Pure Rust XKB, only if chosen |
+| `gtk4` | Approval dialog (`unbox-approval`) | None for the native dialog; zenity is the fallback |
 
 ### Replaced by Rust
 
@@ -161,7 +172,7 @@ FUSE is not part of the plan. The live grant path uses kernel bind mounts.
 
 | Tool | Why |
 |---|---|
-| `zenity` | Dialog and form tests |
+| `zenity` | Fallback approval dialog and form tests |
 | `foot` | Terminal tests |
 | Blender Flatpak | Canvas app tests |
 
@@ -207,4 +218,6 @@ No first-party `unsafe` is allowed outside `unbox-sys`. A dependency that would 
   `unbox-sys` calls. `nix` is present only because `rustix` marks `unshare`
   unsafe and its `open_tree`/`move_mount` wrappers do not exist.
 - `libc` directly except inside `unbox-sys`.
+- A GUI toolkit outside `unbox-approval`. The approval UI is the only place a
+  GUI dependency is allowed.
 - Any crate that wants a global daemon, a network listener, or a second package manager.

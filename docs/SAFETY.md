@@ -262,8 +262,11 @@ What the build does block:
 
 - every apply path in `unbox`, including `grant add` and the hidden helper,
   opens the dialog; there is no silent command apply;
-- `/usr/bin/zenity` is used directly, so `PATH` cannot redirect the dialog;
-- the dialog runs on the Wayland backend with the accessibility bridge disabled;
+- the primary dialog is the separate `unbox-approval` GTK4 binary; the
+  `/usr/bin/zenity` fallback is also invoked directly, so `PATH` cannot redirect
+  the dialog;
+- both dialogs run on the Wayland backend with the accessibility bridge
+  disabled;
 - the dialog is modal, Deny is the default button, and the timeout is bounded.
 
 Removing the `input` group stops `ydotool`, direct `/dev/uinput` writes, and

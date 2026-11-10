@@ -13,6 +13,20 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 
 pub fn run() -> anyhow::Result<()> {
     let mut missing = 0;
+    let exe = std::env::current_exe()?;
+    let approval = exe
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("unbox-approval");
+    if approval.is_file() {
+        println!("ok   approval dialog: {}", approval.display());
+    } else {
+        missing += 1;
+        println!(
+            "FAIL approval dialog: {} (run cargo build --workspace)",
+            approval.display()
+        );
+    }
     for tool in ["bwrap", "sway", "dbus-run-session", "grim"] {
         match find_in_path(tool) {
             Some(path) => println!("ok   {tool}: {}", path.display()),
