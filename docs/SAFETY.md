@@ -209,7 +209,8 @@ The flow is:
 
 Rules:
 
-- The request is notification-only.
+- The request is notification-only. It sends a desktop notification through
+  `org.freedesktop.Notifications`; the notification has no approval action.
 - Cap pending requests at five.
 - The reason is shown as untrusted text.
 - No approval flag in the MCP tool.

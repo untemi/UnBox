@@ -5,6 +5,7 @@ pub mod ax;
 pub mod bwrap;
 pub mod grants;
 pub mod input;
+pub mod notify;
 pub mod requests;
 pub mod seccomp;
 pub mod session;

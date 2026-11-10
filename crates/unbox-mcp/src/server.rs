@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use unbox_core::{Grant, GrantMode};
-use unbox_platform::{audit, requests, session};
+use unbox_platform::{audit, notify, requests, session};
 
 use crate::protocol::{Request, Response};
 use crate::tools::{ToolRegistry, control, lifecycle};
@@ -183,6 +183,13 @@ impl Server {
 
         let request = requests::add(&self.base, &grant.path, mode, reason)
             .map_err(|error| error.to_string())?;
+        let notified = match notify::access_request(&request) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("warning: {error}");
+                false
+            }
+        };
         audit::record(
             &self.base,
             "request",
@@ -195,6 +202,7 @@ impl Server {
         Ok(json!({
             "status": request.status,
             "request": request,
+            "notified": notified,
             "note": "This is a request, not a grant. The user must run unbox grant add on the host.",
         }))
     }

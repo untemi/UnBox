@@ -132,7 +132,9 @@ The policy implements this and the tests cover both directions: write over read 
 The agent can request more access at any time while the session is running. The agent cannot approve the request.
 
 1. The agent calls `request_access` with path, mode, and reason.
-2. The MCP writes a pending request. It changes no grant.
+2. The MCP writes a pending request and sends a desktop notification. It
+   changes no grant. If no notification service is running, the request is
+   still recorded and `unbox grant list` remains the fallback.
 3. The `grants` tool lists active grants and pending requests.
 4. The user runs `unbox grant add PATH --mode MODE`.
 5. The CLI validates the path and spawns a short-lived mount helper.
