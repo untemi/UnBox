@@ -28,6 +28,7 @@ pub struct StartOptions {
     pub grants: Vec<Grant>,
     pub gpu: bool,
     pub net: bool,
+    pub allow_32bit: bool,
     pub pass_env: Vec<String>,
     pub strict_home: bool,
     pub hide_system_paths: bool,
@@ -115,7 +116,7 @@ pub fn start(options: &StartOptions) -> Result<SessionState> {
         grants.push(Grant::new(canonical, grant.mode)?);
     }
 
-    let filter = seccomp::filter_bytes()?;
+    let filter = seccomp::filter_bytes(options.allow_32bit)?;
     let (filter_reader, mut filter_writer) =
         UnixStream::pair().map_err(|source| io_error(options.base.join("session.json"), source))?;
     filter_writer
@@ -215,6 +216,7 @@ pub fn start(options: &StartOptions) -> Result<SessionState> {
         resolution: options.resolution,
         gpu: options.gpu,
         net: options.net,
+        allow_32bit: options.allow_32bit,
         pass_env: options.pass_env.clone(),
         grants,
         paths: SessionPaths {
@@ -497,6 +499,7 @@ impl std::fmt::Debug for StartOptions {
             .field("grants", &self.grants)
             .field("gpu", &self.gpu)
             .field("net", &self.net)
+            .field("allow_32bit", &self.allow_32bit)
             .field("pass_env", &self.pass_env)
             .field("strict_home", &self.strict_home)
             .field("hide_system_paths", &self.hide_system_paths)

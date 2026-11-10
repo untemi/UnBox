@@ -149,6 +149,7 @@ impl Server {
                     "resolution": state.resolution,
                     "gpu": state.gpu,
                     "net": state.net,
+                    "allow32Bit": state.allow_32bit,
                     "grants": state.grants,
                 })
             }

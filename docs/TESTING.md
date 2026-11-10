@@ -137,8 +137,9 @@ These are negative tests. They must fail closed.
 - a live mount survives an open file and a rename test.
 - a failed start leaves no processes.
 - a failed stop keeps state for recovery.
-- the seccomp filter kills a non-native ABI attempt.
-- the seccomp filter blocks x32 and `int 0x80` bypasses.
+- the seccomp filter kills a non-native ABI attempt by default.
+- `--allow-32bit` runs a 32-bit binary and still denies 32-bit ptrace.
+- x32 remains killed in both modes.
 
 ### Live mount tests
 
@@ -164,7 +165,10 @@ These are negative tests. They must fail closed.
 - Confirm inotify works.
 - Confirm git can read and write inside a `write` grant.
 - Confirm rename and delete behavior.
-- Confirm a 32-bit probe is killed with SIGSYS.
+- Confirm a 32-bit probe is killed with SIGSYS by default.
+- Confirm the same probe runs with `--allow-32bit`.
+- Confirm a 32-bit `ptrace(PTRACE_TRACEME)` returns EPERM with `--allow-32bit`.
+- Confirm x32 is still killed in both modes.
 - Confirm `ptrace(PTRACE_TRACEME)` returns EPERM inside the sandbox.
 
 The controller slice was verified on Arch with bubblewrap 0.13.1 and Sway. The

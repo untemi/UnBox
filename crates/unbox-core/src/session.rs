@@ -18,6 +18,8 @@ pub struct SessionState {
     pub resolution: Resolution,
     pub gpu: bool,
     pub net: bool,
+    #[serde(default)]
+    pub allow_32bit: bool,
     pub pass_env: Vec<String>,
     pub grants: Vec<Grant>,
     pub paths: SessionPaths,

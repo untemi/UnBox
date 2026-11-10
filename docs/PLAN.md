@@ -50,8 +50,10 @@ The controller slice works on Arch.
   app sees the new paths without a restart, nested user namespaces stay
   allowed, and the host mount table is not polluted.
 - The seccomp filter was exercised from a 32-bit binary inside the sandbox: the
-  process died with SIGSYS (exit 159). A `ptrace(PTRACE_TRACEME)` probe returned
-  EPERM, while a 64-bit app and a screenshot kept working.
+  process died with SIGSYS (exit 159) by default. A `ptrace(PTRACE_TRACEME)`
+  probe returned EPERM, while a 64-bit app and a screenshot kept working.
+  `unbox start --allow-32bit` runs the 32-bit probe and still denies 32-bit
+  ptrace. x32 stays killed.
 - `/proc/<bwrap-pid>/ns/mnt` is the monitor's host namespace, not the sandbox.
   `/proc/<child-pid>/ns/mnt` is the sandbox, and `NS_GET_USERNS` on it returns
   the setup user namespace. `/proc/<child-pid>/ns/user` is the inner namespace
@@ -156,7 +158,9 @@ This is a write-mode safety default, not a general deny list. It can be overridd
 - Use `nix` for `setns` and `unshare` in the single-threaded grant helper.
 - Use `command-fds` for file descriptor passing to bubblewrap. Do not use `pre_exec`.
 - Build the seccomp filter as a hand-written cBPF program in `seccomp.rs`.
-- Fail closed for non-native ABIs and x32 syscalls. Add an `int 0x80` regression test.
+- Fail closed for non-native ABIs and x32 syscalls by default. Add an `int 0x80`
+  regression test. `--allow-32bit` is the opt-in i386 mode with a separate
+  i386 deny list.
 - Start with a deny-list that fails closed. Move to an allowlist only after app compatibility testing.
 - Defer cgroup supervision to after the first release.
 - Keep the root read-only, with `/mnt`, `/media`, and `/run/media` hidden by default. A larger hide list and a minimal root are opt-in later.

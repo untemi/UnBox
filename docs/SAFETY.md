@@ -290,8 +290,15 @@ mount any host path that user can read into the sandbox.
 ## Seccomp
 
 - Build the filter as a hand-written cBPF program in `seccomp.rs`.
-- Fail closed for non-native ABIs and x32 syscalls. Both return
+- Fail closed for non-native ABIs and x32 syscalls by default. Both return
   `SECCOMP_RET_KILL_PROCESS`.
+- `--allow-32bit` is opt-in per start. It adds an i386 block with the i386
+  syscall numbers, not a copy of the x86_64 numbers. The i386 block keeps the
+  same deny-list policy and the `TIOCSTI` check. x32 stays killed.
+- The i386 ABI has an older and larger syscall surface. Enable this only for
+  workloads that need 32-bit libraries, and do not treat it as the default.
+- The 32-bit `int 0x80` path is only reachable with `--allow-32bit`. It uses the
+  i386 table, so the i386 deny list applies.
 - Deny the oracle's syscall list plus `io_uring_setup`, `io_uring_enter`, and
   `io_uring_register`.
 - Deny `ioctl(fd, TIOCSTI, ...)`.

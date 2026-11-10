@@ -13,6 +13,8 @@ pub struct StartArgs {
     pub gpu: bool,
     #[arg(long)]
     pub net: bool,
+    #[arg(long)]
+    pub allow_32bit: bool,
     #[arg(long = "pass-env")]
     pub pass_env: Vec<String>,
     #[arg(long = "grant", value_name = "PATH:MODE")]
@@ -41,6 +43,7 @@ pub fn run(args: StartArgs) -> anyhow::Result<()> {
         grants,
         gpu: args.gpu,
         net: args.net,
+        allow_32bit: args.allow_32bit,
         pass_env: args.pass_env,
         strict_home: args.strict_home,
         hide_system_paths: args.hide_system_paths,
