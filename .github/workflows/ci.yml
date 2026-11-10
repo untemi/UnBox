@@ -49,10 +49,13 @@ jobs:
         run: |
           cargo install cargo-audit --locked
           cargo install cargo-deny --locked
-          cargo install cargo-geiger --locked
       - name: Audit advisories
         run: cargo audit
       - name: Check licenses, bans, and sources
         run: cargo deny check
       - name: Check unsafe footprint
-        run: cargo geiger --workspace --all-targets
+        run: |
+          if grep -rnE --include='*.rs' 'unsafe[[:space:]]*(\{|fn|impl|trait|extern)' crates | grep -v '^crates/unbox-sys/'; then
+            echo "unsafe outside unbox-sys"
+            exit 1
+          fi

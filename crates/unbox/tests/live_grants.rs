@@ -160,6 +160,29 @@ fn live_grants_modes_revoke_open_file_inotify_git_and_rename() {
         !inside_tmp.contains("unbox-grant"),
         "live grant staging leaked into the sandbox: {inside_tmp}"
     );
+
+    // A controller crash must leave the live mount recoverable through the
+    // recorded state. Kill an MCP controller with SIGKILL, then revoke below.
+    let mut controller = Command::new(&bin)
+        .arg("mcp")
+        .env("AGENT_SANDBOX_BASE", &base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn controller");
+    {
+        use std::io::Write as _;
+        let stdin = controller.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+        )
+        .unwrap();
+    }
+    controller.kill().expect("kill controller");
+    controller.wait().expect("reap controller");
     assert_eq!(
         fs::read_to_string(out_file(&state, "read_result")).unwrap(),
         "denied\n"

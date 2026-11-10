@@ -82,7 +82,7 @@ Severity: low.
 
 - `cargo audit`: no known advisories at release time.
 - `cargo deny`: license, source, wildcard, and advisory gates in CI.
-- `cargo geiger`: only `unbox-sys` contains `unsafe`.
+- Source scan: no `unsafe` block, function, impl, trait, or extern outside `unbox-sys`.
 - `cargo clippy --workspace --all-targets -- -D warnings`.
 - Escape suite, seccomp tests, live grant tests, AX junk-client tests, and MCP
   negative tests.

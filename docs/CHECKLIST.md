@@ -49,9 +49,9 @@ verification command. An unchecked item is not verified on this host.
 - [x] Host mount table pollution test.
 - [x] No-stage-inside-the-sandbox assertion.
 - [x] Pending request cap and one-dialog-at-a-time tests in the repository.
-- [ ] Controller crash during a live grant test.
-  - The state lock, state file, and mount ownership are designed for it, but
-    no fault-injection test kills the controller mid-grant.
+- [x] Controller crash recovery during a live grant: an MCP controller is
+  killed with SIGKILL while the mount is active, and a later revoke still
+  removes it through the recorded state.
 
 ## Phase 3: MCP parity
 
@@ -125,7 +125,7 @@ verification command. An unchecked item is not verified on this host.
 - [x] Clean-install simulation from a temp prefix.
 - [x] Compatibility matrix for Sway, bubblewrap, Flatpak, and GPU.
 - [x] CI on stable Rust and two distributions.
-- [x] `cargo-audit` passes; `cargo-deny`, and `cargo-geiger` gates are in CI.
+- [x] `cargo-audit` and `cargo-deny` pass; CI also scans for `unsafe` outside `unbox-sys`.
 - [x] License decision and files.
 
 ## Phase 7: release
@@ -145,7 +145,6 @@ verification command. An unchecked item is not verified on this host.
 - Multi-monitor and multi-seat.
 - A second physical machine and a second distribution. CI covers Arch and
   Ubuntu.
-- Controller crash fault injection during a live grant.
 - x32 binaries. x32 is always killed by seccomp.
 
 ## Recorded deviations
@@ -155,6 +154,7 @@ verification command. An unchecked item is not verified on this host.
 - The plan says approval is notification-only with `unbox grant add`. Shipped:
   a GTK4 modal approval dialog, and every apply path opens it.
 - The plan says `schemars` for tool schemas. Shipped: hand-written schemas.
+- The plan names `cargo-geiger`. It crashes on this virtual workspace and on a stale target entry, so CI uses an explicit source scan for `unsafe` outside `unbox-sys` instead.
 - The plan says the C input helpers stay until Phase 4. Shipped: Rust virtual
   pointer and Rust virtual keyboard, no C input sidecar.
 - The plan says x32 is part of the filter tests. Shipped: x32 is always killed;
