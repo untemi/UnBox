@@ -20,7 +20,7 @@ window {
   color: @theme_fg_color;
 }
 .accent {
-  min-height: 4px;
+  min-height: 3px;
 }
 .accent-read { background-color: @theme_selected_bg_color; }
 .accent-write { background-color: #e5484d; }
@@ -29,54 +29,52 @@ window {
 .icon-write { color: #e5484d; }
 .icon-tmpfs { color: #f5a623; }
 .eyebrow {
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 700;
-  letter-spacing: 1px;
+  letter-spacing: 0.8px;
   color: alpha(@theme_fg_color, 0.55);
 }
 .title {
-  font-size: 22px;
+  font-size: 18px;
   font-weight: 700;
 }
 .subtitle {
-  font-size: 13px;
+  font-size: 12px;
   color: alpha(@theme_fg_color, 0.65);
 }
 .card {
   background-color: @theme_base_color;
   border: 1px solid alpha(@theme_fg_color, 0.10);
-  border-radius: 12px;
-  padding: 14px;
+  border-radius: 8px;
+  padding: 10px;
 }
 .path {
   font-family: monospace;
-  font-size: 13px;
+  font-size: 12px;
 }
 .reason {
-  font-size: 14px;
+  font-size: 12px;
 }
 .scope {
-  font-size: 13px;
+  font-size: 12px;
   color: alpha(@theme_fg_color, 0.75);
 }
 .warning {
   color: #f5a623;
   font-weight: 600;
-  font-size: 13px;
+  font-size: 11px;
 }
 .danger {
   color: #e5484d;
   font-weight: 600;
-  font-size: 13px;
-}
-.footer {
   font-size: 11px;
-  color: alpha(@theme_fg_color, 0.55);
 }
 button {
-  min-height: 42px;
-  border-radius: 8px;
+  min-height: 32px;
+  padding: 4px 14px;
+  border-radius: 6px;
   font-weight: 600;
+  font-size: 13px;
 }
 "#;
 
@@ -107,9 +105,9 @@ impl Mode {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::Read => "The agent wants to read a folder on your computer.",
-            Self::Write => "The agent wants to change real files on your computer.",
-            Self::Tmpfs => "The agent wants a temporary view of a folder.",
+            Self::Read => "The agent wants to read a folder. Only you can approve.",
+            Self::Write => "The agent wants to change real files. Only you can approve.",
+            Self::Tmpfs => "The agent wants a temporary view. Only you can approve.",
         }
     }
 
@@ -211,7 +209,7 @@ fn main() {
 
     let window = gtk::Window::builder()
         .title("UnBox Access Request")
-        .default_width(560)
+        .default_width(480)
         .resizable(false)
         .build();
     window.set_modal(true);
@@ -221,32 +219,30 @@ fn main() {
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let accent = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    accent.set_height_request(4);
+    accent.set_height_request(3);
     accent.add_css_class("accent");
     accent.add_css_class(args.mode.accent());
     root.append(&accent);
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 16);
-    content.set_margin_top(20);
-    content.set_margin_bottom(20);
-    content.set_margin_start(24);
-    content.set_margin_end(24);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    content.set_margin_start(20);
+    content.set_margin_end(20);
     root.append(&content);
 
     // Header
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let icon = gtk::Image::from_icon_name(args.mode.icon());
-    icon.set_pixel_size(44);
+    icon.set_pixel_size(34);
     icon.add_css_class(args.mode.icon_class());
     icon.set_valign(gtk::Align::Start);
     header.append(&icon);
 
-    let titles = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let titles = gtk::Box::new(gtk::Orientation::Vertical, 2);
     titles.set_hexpand(true);
-    let eyebrow = label("ACCESS REQUEST", "eyebrow");
     let title = label(args.mode.heading(), "title");
     let subtitle = label(args.mode.subtitle(), "subtitle");
-    titles.append(&eyebrow);
     titles.append(&title);
     titles.append(&subtitle);
     header.append(&titles);
@@ -276,21 +272,14 @@ fn main() {
         content.append(&warning);
     }
 
-    let footer = label(
-        "Only you can approve this request. The agent cannot.",
-        "footer",
-    );
-    content.append(&footer);
-
     // Buttons
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    buttons.set_homogeneous(true);
-    buttons.set_margin_top(4);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
     let deny = gtk::Button::with_label("Deny");
-    deny.set_hexpand(true);
+    deny.set_size_request(84, 34);
     deny.add_css_class("deny");
     let allow = gtk::Button::with_label(args.mode.allow_label());
-    allow.set_hexpand(true);
+    allow.set_size_request(168, 34);
     allow.add_css_class(match args.mode {
         Mode::Write => "destructive-action",
         Mode::Read | Mode::Tmpfs => "suggested-action",
@@ -385,7 +374,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut args: I) -> Result<Args, Stri
 }
 
 fn card() -> gtk::Box {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
     card.add_css_class("card");
     card.set_hexpand(true);
     card
