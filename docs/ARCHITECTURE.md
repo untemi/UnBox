@@ -2,7 +2,7 @@
 
 ## Target shape
 
-UnBox is one binary with four library crates.
+UnBox is one binary with five library crates.
 
 ```text
 unbox (binary)
@@ -11,8 +11,13 @@ unbox (binary)
   │     └── unbox-platform
   ├── unbox-core
   └── unbox-platform
-        └── unbox-core
+        ├── unbox-core
+        └── unbox-sys
 ```
+
+`unbox-sys` is the only crate with `unsafe`. It exposes three syscall wrappers
+(`open_tree`, `move_mount`, `NS_GET_USERNS`) that have no safe wrapper in
+`rustix` or `nix`.
 
 ```text
 unbox start
@@ -25,7 +30,10 @@ unbox grant
 unbox mcp
 ```
 
-The skeleton now uses this layout. `unbox-platform` contains the moved Sway, input, and AX skeletons plus bwrap, mount, and session placeholders. `unbox` is the only binary. FUSE and `unbox-broker` are removed.
+The workspace uses this layout. `unbox-platform` contains the bubblewrap
+planner, seccomp filter, session lifecycle, live grants, Sway IPC, and the
+input and AX placeholders. `unbox` is the only binary. FUSE and `unbox-broker`
+are removed.
 
 ## Crates
 
@@ -52,35 +60,27 @@ External interfaces:
 
 ```text
 src/
+  audit.rs
   bwrap.rs
-  namespace.rs
-  mounts.rs
+  grants.rs
+  requests.rs
   seccomp.rs
-  cgroup.rs
+  session.rs
   sway/
     client.rs
-    events.rs
-    window.rs
-  wayland/
-    pointer.rs
-    keyboard.rs
-    capture.rs
-    clipboard.rs
-  ax/
-    bridge.rs
-    python.rs
+    mod.rs
+  ax.rs
+  input.rs
 ```
 
 Responsibilities:
 
 - bubblewrap argv and lifecycle
-- namespace descriptors and identity
+- sandbox child identity and start time
 - live bind mounts and overlays
 - seccomp filter
-- optional cgroup scope
 - Sway IPC
-- Wayland input and capture
-- AX adapter
+- input and AX adapters
 
 Each file stays small. A module that passes 500 lines is split.
 
@@ -107,6 +107,18 @@ src/tools/
   control.rs
 ```
 
+### `unbox-sys`
+
+The only crate that contains `unsafe`:
+
+- `open_tree` (syscall 428)
+- `move_mount` (syscall 429)
+- `ns_get_userns` (`NS_GET_USERNS` ioctl)
+
+Each function validates its arguments, checks the return value, and wraps the
+resulting descriptor in `OwnedFd`. The crate has `#![deny(unsafe_op_in_unsafe_fn)]`
+and a unit test for the ioctl. Nothing else in the workspace may use `unsafe`.
+
 ### `unbox`
 
 The binary:
@@ -116,14 +128,17 @@ The binary:
 - process exit codes
 - top-level error reporting with `anyhow`
 
-Command implementations call `unbox-core` and `unbox-platform`. The binary does not own policy logic.
+Command implementations call `unbox-core` and `unbox-platform`. The binary does
+not own policy logic. It also has one hidden command, `internal-grant`, used by
+the CLI's short-lived grant helper.
 
 ## Dependency direction
 
 - `unbox-core` has no adapter dependencies.
-- `unbox-platform` depends on `unbox-core` for domain types.
+- `unbox-sys` depends only on `libc`.
+- `unbox-platform` depends on `unbox-core` and `unbox-sys`.
 - `unbox-mcp` depends on `unbox-core` and `unbox-platform`.
-- `unbox` depends on all three.
+- `unbox` depends on all of them.
 - No library depends on the binary.
 
 The graph stays a tree.
@@ -135,10 +150,9 @@ The state file is the source of truth for a running session:
 - state version
 - session id
 - boot id
-- PID and PID start time
-- process group and start time
-- user namespace descriptor path
-- mount namespace descriptor path
+- monitor PID and PID start time
+- process group
+- sandbox child PID and start time
 - Sway socket
 - helper sockets
 - cgroup path, if used
@@ -152,7 +166,9 @@ The state file is written atomically with mode `0600`.
 
 `pass_env` is not an MCP input. The MCP only reports it from a CLI-started session.
 
-The namespace descriptors are opened and pinned at start. Live grants never resolve a PID again.
+Live grants open `/proc/<sandbox-pid>/ns/mnt` on demand and verify the
+recorded start time before using it. The monitor PID can exit while the
+sandbox child lives, so both are recorded and both are checked.
 
 ## Data flow
 
@@ -164,8 +180,8 @@ unbox start --read ~/project --write ~/build
   → unbox-core builds a mount plan
   → unbox-platform builds typed bwrap argv
   → bwrap starts Sway and the helpers
-  → unbox-platform opens and pins the user and mount namespace fds
-  → unbox-platform connects to Sway
+  → unbox-platform reads the sandbox child pid from bwrap's info fd
+  → unbox-platform waits for the Sway sockets
   → unbox-core writes state with 0600
 ```
 
@@ -195,36 +211,42 @@ The scratch `$HOME` is a writable tmpfs. Host data is absent unless a grant moun
 agent calls request_access
   → unbox-mcp writes a pending request, no grant
   → user runs `unbox grant add PATH --mode MODE`
-  → host controller opens the pinned mount namespace
-  → controller gets the owning user namespace
-  → controller joins that user namespace
-  → controller unshares a private mount namespace with private propagation
-  → controller opens the source with openat2
-  → controller composes the grant: bind, read-only, overlay, or guards
-  → controller clones the finished tree with open_tree
-  → controller joins the sandbox mount namespace
-  → controller attaches the clone with move_mount
+  → the CLI locks the session and validates the request
+  → the CLI spawns a short-lived `unbox internal-grant add` helper
+  → the helper opens the sandbox child mount namespace
+  → the helper gets the owning user namespace
+  → the helper joins that user namespace
+  → the helper unshares a private mount namespace with private propagation
+  → the helper composes the grant: bind, read-only, overlay, or guards
+  → the helper clones the finished tree with open_tree
+  → the helper joins the sandbox mount namespace
+  → the helper creates the mountpoint and attaches the clone with move_mount
   → the running app sees the target
+  → the CLI writes the updated state
 ```
 
-`setns` and `mount` happen in one process with no `exec`. The mount code is not reachable from an MCP tool. There is no stage inside the sandbox.
+`setns` and `mount` happen in the helper with no `exec` after `setns`. The
+mount code is not reachable from an MCP tool. There is no stage inside the
+sandbox.
 
 ## Live mount model
 
-- Pin the mount namespace descriptor at start.
+- Record the sandbox child pid and start time at start.
+- Open `/proc/<sandbox-pid>/ns/mnt` at grant time and verify the start time.
 - Get the owning user namespace with `NS_GET_USERNS`.
 - Join the owning user namespace, then unshare a private mount namespace.
 - Make propagation private so nothing reaches the host mount table.
 - Compose the grant in the private namespace.
-- Use `rustix::mount::open_tree`, `move_mount`, `mount_bind`, `mount_remount`, and `mount`.
-- `rustix` does not expose `mount_setattr`. Compose read-only with bind plus remount.
-- Use `rustix::fs::openat2` with `RESOLVE_BENEATH` and `RESOLVE_NO_MAGICLINKS` for the source path.
-- Join the sandbox mount namespace and attach the clone with `move_mount`.
-- For revoke, lazy unmount and mount a read-only empty tmpfs on the same path.
+- Use `rustix::mount::{mount, mount_bind, mount_remount}` for composition.
+- Use `unbox_sys::{open_tree, move_mount}` for the descriptor hand-off.
+- `rustix` 1.1.6 does not expose `open_tree`, `move_mount`, or `mount_setattr`.
+  Read-only is bind plus remount; descriptor moves go through `unbox-sys`.
+- Join the sandbox mount namespace, create the mountpoint, and attach the clone.
+- For revoke, join the user and mount namespaces and lazy unmount the target.
+  The sandbox path underneath becomes visible again; no host path remains.
+- Serialize state changes with an advisory lock on `session.lock`.
 - Never use a path string check for access.
-- The mount controller is trusted host code. The sandbox gets no mount capability.
-
-`NS_GET_USERNS` has no safe `rustix` wrapper. Phase 2 must choose between a controller-created user namespace and a single reviewed `unbox-sys` ioctl crate. No other first-party crate may use `unsafe`.
+- The mount helper is trusted host code. The sandbox gets no mount capability.
 
 ## Root view
 

@@ -1,6 +1,8 @@
 # UnBox
 
-Rust rewrite of `agent-sandbox`. This is the main UnBox repository. The workspace is still a skeleton, but the plan is locked.
+Rust rewrite of `agent-sandbox`. This is the main UnBox repository. The controller
+slice is working: sandbox lifecycle, Sway control, screenshots, and user-approved
+live grants. Input and accessibility bridges are still placeholders.
 
 The Python implementation in the `agent-sandbox` repository stays as the reference until each parity gate passes.
 
@@ -19,10 +21,11 @@ Read [docs/PLAN.md](docs/PLAN.md) first. The full set:
 
 | Crate | Responsibility |
 |---|---|
-| `unbox-core` | Policy, grants, state, paths, mount plan, shared errors |
-| `unbox-platform` | Bubblewrap, namespaces, live mounts, Sway IPC, Wayland input, capture, AX adapter |
+| `unbox-core` | Policy, grants, state, paths, shared errors |
+| `unbox-platform` | Bubblewrap, session lifecycle, live mounts, seccomp, Sway IPC, requests, audit |
 | `unbox-mcp` | MCP JSON-RPC server, tool schemas, tool handlers |
-| `unbox` | CLI, `mcp` subcommand, approval command |
+| `unbox-sys` | The only crate with `unsafe`: `open_tree`, `move_mount`, `NS_GET_USERNS` |
+| `unbox` | CLI, `mcp` subcommand, hidden grant helper |
 
 One binary:
 
@@ -37,14 +40,19 @@ unbox grant
 unbox mcp
 ```
 
-The skeleton now uses the four-crate layout. The platform, MCP, and CLI behavior are still placeholders. Live grants, Sway control, input, and AX are not implemented yet.
+The workspace uses the five-crate layout. `start`, `stop`, `status`, `exec`,
+`windows`, `shot`, live `read`/`write`/`tmpfs` grants, and the first MCP tools
+work against a real headless Sway. Input and AX are not implemented yet.
+Firefox, Chromium, Electron, and Flatpak are untested.
 
 ## Rules
 
 - Keep files small. Split by domain, not by type. Treat 500 lines as a warning, not a target.
 - Put reusable behavior in library crates. The binary parses arguments and calls libraries.
 - Use typed errors. Do not add string-prefix error handling.
-- Every first-party crate uses `#![forbid(unsafe_code)]`. Do not add `unsafe`. If a feature seems to need it, redesign or use a safe dependency.
+- Every first-party crate uses `#![forbid(unsafe_code)]`, except `unbox-sys`.
+  Its three reviewed syscall wrappers are the only `unsafe` in the workspace.
+  If another feature seems to need `unsafe`, redesign or use a safe dependency.
 - Test the binaries through the MCP and CLI interfaces. Do not rewrite the Python test suite first.
 - No `unwrap` in library code outside tests.
 - Add packages with `cargo add -p <crate> <package>`. Do not hand-edit dependency versions.
@@ -89,4 +97,6 @@ cargo run -p unbox -- --help
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"review","version":"1"}}}' | cargo run -p unbox -- mcp
 ```
 
-`unbox mcp` answers `initialize` and `tools/list` with `sandbox_status` and `grants`. Every other call returns `not implemented`.
+`unbox mcp` answers `initialize`, `tools/list`, and `tools/call` for
+`sandbox_status`, `grants`, and `request_access`. `request_access` records a
+pending request only; the user must run `unbox grant add` to approve it.

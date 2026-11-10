@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/unbox-core",
     "crates/unbox-platform",
+    "crates/unbox-sys",
     "crates/unbox-mcp",
     "crates/unbox",
 ]
@@ -19,6 +20,7 @@ serde_json = "1"
 thiserror = "2"
 unbox-core = { path = "crates/unbox-core" }
 unbox-platform = { path = "crates/unbox-platform" }
+unbox-sys = { path = "crates/unbox-sys" }
 unbox-mcp = { path = "crates/unbox-mcp" }
 
 [profile.release]

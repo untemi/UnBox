@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
+use anyhow::{Context, bail};
 use clap::Args;
+use unbox_core::{Grant, GrantMode, Resolution};
+use unbox_platform::session::{self, StartOptions};
 
 #[derive(Debug, Args)]
 pub struct StartArgs {
@@ -22,6 +25,54 @@ pub struct StartArgs {
     pub config: Option<PathBuf>,
 }
 
-pub fn run(_args: StartArgs) -> anyhow::Result<()> {
-    anyhow::bail!("not implemented: start")
+pub fn run(args: StartArgs) -> anyhow::Result<()> {
+    if args.config.is_some() {
+        bail!("not implemented: config files");
+    }
+    let resolution: Resolution = args.res.parse().context("invalid resolution")?;
+    let mut grants = Vec::with_capacity(args.grant.len());
+    for spec in &args.grant {
+        grants.push(parse_grant(spec)?);
+    }
+    let base = super::base();
+    let state = session::start(&StartOptions {
+        base,
+        resolution,
+        grants,
+        gpu: args.gpu,
+        net: args.net,
+        pass_env: args.pass_env,
+        strict_home: args.strict_home,
+        hide_system_paths: args.hide_system_paths,
+    })?;
+    println!("{}", serde_json::to_string_pretty(&state)?);
+    Ok(())
+}
+
+fn parse_grant(spec: &str) -> anyhow::Result<Grant> {
+    let (path, mode) = spec
+        .rsplit_once(':')
+        .with_context(|| format!("grant must be PATH:MODE: {spec}"))?;
+    let mode: GrantMode = mode
+        .parse()
+        .with_context(|| format!("invalid grant mode: {mode}"))?;
+    let path = expand_home(path)?;
+    let path = std::fs::canonicalize(&path)
+        .with_context(|| format!("grant path does not exist: {}", path.display()))?;
+    Ok(Grant::new(path, mode)?)
+}
+
+fn expand_home(path: &str) -> anyhow::Result<PathBuf> {
+    if path == "~" {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("HOME is not set");
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return Ok(std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("HOME is not set")?
+            .join(rest));
+    }
+    Ok(PathBuf::from(path))
 }

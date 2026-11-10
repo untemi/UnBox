@@ -1,11 +1,13 @@
 # UnBox documentation
 
-UnBox is the Rust rewrite of `agent-sandbox`. The workspace is a skeleton with a locked plan. These documents define the target before the implementation grows.
+UnBox is the Rust rewrite of `agent-sandbox`. The controller slice is working
+and the plan is locked. These documents describe both the shipped behavior and
+the remaining target.
 
 Read them in this order:
 
 1. [PLAN.md](PLAN.md) for locked decisions, phases, and acceptance gates.
-2. [ARCHITECTURE.md](ARCHITECTURE.md) for the four-crate layout and live mount flow.
+2. [ARCHITECTURE.md](ARCHITECTURE.md) for the five-crate layout and live mount flow.
 3. [SAFETY.md](SAFETY.md) for the no-unsafe rule, process wrappers, path checks, and approval flow.
 4. [HOME_ACCESS.md](HOME_ACCESS.md) for `read`, `tmpfs`, and `write` grants.
 5. [TESTING.md](TESTING.md) for the test pyramid and parity gates.
@@ -13,13 +15,17 @@ Read them in this order:
 
 ## Status
 
-The workspace builds, formats, and tests in the four-crate layout. It does not start a sandbox yet. `unbox-platform`, `unbox-mcp`, and the CLI are skeletons. FUSE and `unbox-broker` are removed.
+The workspace builds, formats, and tests in the five-crate layout. It starts a
+real headless Sway session, runs apps, lists windows, captures screenshots, and
+applies live `read`, `write`, and `tmpfs` grants. Input and AX are still
+placeholders. FUSE and `unbox-broker` are removed.
 
 The Python implementation in the `agent-sandbox` repository remains the oracle until the Rust parity gates pass.
 
 ## Rules that apply to every document
 
-- No `unsafe` in first-party crates.
+- No `unsafe` in first-party crates, except the three reviewed `unbox-sys`
+  syscall wrappers.
 - No shell strings for built-in operations.
 - No hand-edited dependency versions.
 - No tool schemas or error codes that exist only as prose.

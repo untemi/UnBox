@@ -135,10 +135,16 @@ The agent can request more access at any time while the session is running. The 
 2. The MCP writes a pending request. It changes no grant.
 3. The `grants` tool lists active grants and pending requests.
 4. The user runs `unbox grant add PATH --mode MODE`.
-5. The host controller validates the path and applies the mount.
-6. The running app sees the new path without a restart.
+5. The CLI validates the path and spawns a short-lived mount helper.
+6. The helper joins the sandbox namespaces and attaches the mount.
+7. The CLI writes the updated state; the app sees the new path without a restart.
 
 Pending requests are capped at five. The reason is shown as untrusted model text.
+
+A live grant may be added under an existing grant; the deeper mount wins. Adding
+a parent grant over an existing nested grant is rejected, because it would
+shadow the nested decision. Revoke the nested grant first if the parent mode is
+the one you want.
 
 There are no approval tiers, TTLs, or rate-limit machinery in v1.
 
@@ -146,7 +152,9 @@ There are no approval tiers, TTLs, or rate-limit machinery in v1.
 
 ## Approval text
 
-`unbox grant add` must show the canonical path, the mode, the alias, and the recursive scope.
+`unbox grant add` must show the canonical path, the mode, and the recursive
+scope before it acts. The command itself is the approval; it is explicit and
+non-interactive so it can be scripted by the user.
 
 For `read`:
 
@@ -160,33 +168,48 @@ For `write`:
 
 > The agent can modify or delete the real files here. This persists after stop.
 
-The `write` prompt is the strongest. It must not use a friendly project name in place of the real path.
+The `write` text is the strongest. It must not use a friendly project name in
+place of the real path.
 
 ## Live mount design
 
 No FUSE. No broker daemon. No stage inside the sandbox.
 
-- Pin the mount namespace descriptor at session start.
+- Record the sandbox child pid and start time at session start.
+- Open `/proc/<sandbox-pid>/ns/mnt` at grant time and verify the start time.
 - Get the owning user namespace with `NS_GET_USERNS`.
 - Join the owning user namespace.
 - Unshare a private mount namespace with private propagation.
-- Open the source with `openat2`.
 - Compose the grant in the private namespace:
   - `read`: bind, then remount with `MS_RDONLY | MS_NOSUID | MS_NODEV`.
   - `write`: bind, then remount with `MS_NOSUID | MS_NODEV`.
-  - `tmpfs`: mount a size-capped tmpfs, create upper and work directories, mount the overlay with `userxattr`.
+  - `tmpfs`: mount a size-capped tmpfs, create upper and work directories,
+    mount the overlay with `userxattr`.
 - Add write guards as read-only bind mounts before cloning.
 - Clone the finished tree with `open_tree`.
-- Join the sandbox mount namespace and attach the clone with `move_mount`.
-- For revoke, lazy unmount and mount a read-only empty tmpfs on the same path. Already-open files stay readable.
+- Join the sandbox mount namespace, create the mountpoint, and attach the clone
+  with `move_mount`.
+- For revoke, join the user and mount namespaces and lazy unmount the target.
+  Already-open files stay readable; the sandbox path underneath becomes visible
+  again.
 - The sandbox does not get mount privileges.
 - The mount code is not reachable from an MCP tool.
+- Hold `session.lock` across the state read, the mount helper, and the state
+  write.
 
-`rustix` 1.1.6 has safe wrappers for `open_tree`, `move_mount`, `mount`, `mount_bind`, `mount_remount`, `openat2`, and `setns` under the names `move_into_link_name_space` and `move_into_thread_name_spaces`. It does not expose `mount_setattr`, so compose read-only with bind plus remount.
+`rustix` 1.1.6 has safe wrappers for `mount`, `mount_bind`, `mount_remount`,
+`mount_change`, `unmount`, and `flock`. It does not expose `open_tree`,
+`move_mount`, or `mount_setattr`, and it marks `unshare` unsafe. `nix` provides
+safe `setns` and `unshare`. The three missing syscall wrappers live in the
+reviewed `unbox-sys` crate.
 
-`NS_GET_USERNS` has no safe `rustix` wrapper. `/proc/<bwrap-pid>/ns/user` is not the owning namespace. Phase 2 must choose between a controller-created user namespace and a single reviewed `unbox-sys` ioctl crate. No other crate may use `unsafe`.
+`/proc/<bwrap-pid>/ns/mnt` is the monitor's host namespace, not the sandbox.
+`/proc/<child-pid>/ns/mnt` is the sandbox; `NS_GET_USERNS` on it returns the
+setup user namespace. `/proc/<child-pid>/ns/user` is the inner namespace and is
+not the owner.
 
-A live `tmpfs` grant is not complete until the overlay path is proven on the target kernel. Test the read-only and write bind paths first.
+The live `read`, `write`, and `tmpfs` paths were verified on Arch with
+bubblewrap 0.13.1. Overlay on other filesystems is still untested.
 
 ## Tests
 

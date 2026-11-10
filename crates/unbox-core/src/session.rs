@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Grant, Resolution, SessionPaths};
@@ -6,9 +8,12 @@ use crate::{Grant, Resolution, SessionPaths};
 pub struct SessionState {
     pub running: bool,
     pub boot_id: String,
+    pub session_id: String,
     pub pid: Option<u32>,
     pub pid_start: Option<u64>,
     pub pgid: Option<u32>,
+    pub sandbox_pid: Option<u32>,
+    pub sandbox_pid_start: Option<u64>,
     pub cgroup: Option<String>,
     pub resolution: Resolution,
     pub gpu: bool,
@@ -16,4 +21,8 @@ pub struct SessionState {
     pub pass_env: Vec<String>,
     pub grants: Vec<Grant>,
     pub paths: SessionPaths,
+    pub run: PathBuf,
+    pub sway_sock: Option<PathBuf>,
+    pub wayland: Option<String>,
+    pub log: PathBuf,
 }

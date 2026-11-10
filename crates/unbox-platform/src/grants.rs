@@ -1,0 +1,706 @@
+//! Live home grants.
+//!
+//! A grant is composed in a private mount namespace owned by the sandbox user
+//! namespace, then attached to the live sandbox mount namespace with
+//! `move_mount`. The agent never calls this path: only the CLI does, after the
+//! user runs `unbox grant add`.
+//!
+//! The process that performs the mount is a short-lived child of the CLI. It
+//! joins the user namespace that owns the sandbox mount namespace, composes
+//! the tree, attaches it, and exits. The parent writes the state file while it
+//! is still in the host namespaces.
+
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nix::sched::{CloneFlags, setns, unshare};
+use rustix::mount::{
+    MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_bind, mount_change,
+    mount_remount, unmount,
+};
+use unbox_core::{Error, Grant, GrantMode, Result, SessionState};
+
+use crate::audit;
+use crate::bwrap::GUARDS;
+use crate::session;
+
+pub struct GrantJob {
+    pub sandbox_pid: u32,
+    pub sandbox_start: u64,
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub scratch: PathBuf,
+    pub mode: GrantMode,
+}
+
+pub struct DetachJob {
+    pub sandbox_pid: u32,
+    pub sandbox_start: u64,
+    pub target: PathBuf,
+}
+
+pub fn add(base: &Path, grant: Grant) -> Result<SessionState> {
+    let _lock = session::lock(base)?;
+    let Some(mut state) = session::load(base)? else {
+        return Err(Error::NoSession("no session: run unbox start".into()));
+    };
+    if !session::is_alive(&state) {
+        return Err(Error::NoSession(
+            "the recorded session is not running".into(),
+        ));
+    }
+
+    let canonical = fs::canonicalize(&grant.path).map_err(|source| Error::Io {
+        path: grant.path.clone(),
+        source,
+    })?;
+    let grant = Grant::new(canonical.clone(), grant.mode)?;
+    if state
+        .grants
+        .iter()
+        .any(|existing| existing.path == grant.path)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "grant already exists: {}",
+            grant.path.display()
+        )));
+    }
+    if contains_nested(&state.grants, &grant.path) {
+        return Err(Error::InvalidArgument(format!(
+            "grant contains existing grants; revoke them first: {}",
+            grant.path.display()
+        )));
+    }
+
+    let home = home()?;
+    if !grant.path.starts_with(&home) || grant.path == home {
+        return Err(Error::InvalidArgument(format!(
+            "grant must be inside $HOME: {}",
+            grant.path.display()
+        )));
+    }
+    if grant.mode == GrantMode::Tmpfs && !grant.path.is_dir() {
+        return Err(Error::InvalidArgument(
+            "tmpfs grants require a directory".into(),
+        ));
+    }
+
+    let (sandbox_pid, sandbox_start) = sandbox_ids(&state)?;
+    let scratch = make_scratch()?;
+    let job = GrantJob {
+        sandbox_pid,
+        sandbox_start,
+        source: grant.path.clone(),
+        target: grant.path.clone(),
+        scratch: scratch.clone(),
+        mode: grant.mode,
+    };
+
+    let result = run_add_helper(&job);
+    let _ = fs::remove_dir_all(&scratch);
+    result?;
+
+    let path = grant.path.clone();
+    let mode = grant.mode;
+    state.grants.push(grant);
+    if let Err(error) = session::write_state(base, &state) {
+        let detach = DetachJob {
+            sandbox_pid,
+            sandbox_start,
+            target: path.clone(),
+        };
+        let _ = run_remove_helper(&detach);
+        return Err(error);
+    }
+    report_audit(base, "grant", &path, Some(mode));
+    Ok(state)
+}
+
+pub fn revoke(base: &Path, path: &Path) -> Result<SessionState> {
+    let _lock = session::lock(base)?;
+    let Some(mut state) = session::load(base)? else {
+        return Err(Error::NoSession("no session: run unbox start".into()));
+    };
+    if !session::is_alive(&state) {
+        return Err(Error::NoSession(
+            "the recorded session is not running".into(),
+        ));
+    }
+
+    let wanted = resolve_revoke(&state, path)?;
+    let (sandbox_pid, sandbox_start) = sandbox_ids(&state)?;
+    let detach = DetachJob {
+        sandbox_pid,
+        sandbox_start,
+        target: wanted.clone(),
+    };
+    run_remove_helper(&detach)?;
+
+    let mode = state
+        .grants
+        .iter()
+        .find(|grant| grant.path == wanted)
+        .map(|grant| grant.mode);
+    state
+        .grants
+        .retain(|grant| grant.path != wanted && !prefix(&wanted, &grant.path));
+    session::write_state(base, &state)?;
+    report_audit(base, "revoke", &wanted, mode);
+    Ok(state)
+}
+
+fn report_audit(base: &Path, action: &str, path: &Path, mode: Option<GrantMode>) {
+    if let Err(error) = audit::record(base, action, path, mode, "user", None) {
+        eprintln!("warning: could not write the audit log: {error}");
+    }
+}
+
+fn resolve_revoke(state: &SessionState, path: &Path) -> Result<PathBuf> {
+    if state.grants.iter().any(|grant| grant.path == path) {
+        return Ok(path.to_path_buf());
+    }
+    let canonical = fs::canonicalize(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if state.grants.iter().any(|grant| grant.path == canonical) {
+        return Ok(canonical);
+    }
+    Err(Error::InvalidArgument(format!(
+        "no such grant: {}",
+        path.display()
+    )))
+}
+
+fn prefix(prefix: &Path, path: &Path) -> bool {
+    path.starts_with(prefix)
+}
+
+fn contains_nested(grants: &[Grant], path: &Path) -> bool {
+    grants
+        .iter()
+        .any(|existing| existing.path != path && existing.path.starts_with(path))
+}
+
+fn sandbox_ids(state: &SessionState) -> Result<(u32, u64)> {
+    match (state.sandbox_pid, state.sandbox_pid_start) {
+        (Some(pid), Some(start)) => Ok((pid, start)),
+        _ => Err(Error::Protocol(
+            "state has no sandbox child pid; restart the session".into(),
+        )),
+    }
+}
+
+fn run_add_helper(job: &GrantJob) -> Result<()> {
+    let mut command = helper()?;
+    command
+        .arg("add")
+        .arg("--sandbox-pid")
+        .arg(job.sandbox_pid.to_string())
+        .arg("--sandbox-start")
+        .arg(job.sandbox_start.to_string())
+        .arg("--source")
+        .arg(&job.source)
+        .arg("--target")
+        .arg(&job.target)
+        .arg("--scratch")
+        .arg(&job.scratch)
+        .arg("--mode")
+        .arg(job.mode.as_str());
+    run_helper(command)
+}
+
+fn run_remove_helper(job: &DetachJob) -> Result<()> {
+    let mut command = helper()?;
+    command
+        .arg("remove")
+        .arg("--sandbox-pid")
+        .arg(job.sandbox_pid.to_string())
+        .arg("--sandbox-start")
+        .arg(job.sandbox_start.to_string())
+        .arg("--target")
+        .arg(&job.target);
+    run_helper(command)
+}
+
+fn helper() -> Result<Command> {
+    let exe = std::env::current_exe()
+        .map_err(|error| Error::Protocol(format!("could not locate the unbox binary: {error}")))?;
+    let mut command = Command::new(exe);
+    command.arg("internal-grant");
+    Ok(command)
+}
+
+fn run_helper(mut command: Command) -> Result<()> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| Error::Protocol(format!("could not run the grant helper: {error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(Error::Protocol(if detail.is_empty() {
+            format!("grant helper exited with {}", output.status)
+        } else {
+            format!("grant helper failed: {detail}")
+        }));
+    }
+    Ok(())
+}
+
+/// Compose and attach one grant. Runs in a child process with no other
+/// threads, which is why joining namespaces is safe here.
+pub fn apply_job(job: &GrantJob) -> Result<()> {
+    validate_job(job)?;
+    let home = home()?;
+    if !job.target.starts_with(&home) || job.target == home {
+        return Err(Error::InvalidArgument(format!(
+            "grant must be inside $HOME: {}",
+            job.target.display()
+        )));
+    }
+    if !job.source.starts_with(&home) || job.source == home {
+        return Err(Error::InvalidArgument(format!(
+            "grant source must be inside $HOME: {}",
+            job.source.display()
+        )));
+    }
+    let source_metadata = fs::symlink_metadata(&job.source).map_err(|source| Error::Io {
+        path: job.source.clone(),
+        source,
+    })?;
+    if !source_metadata.is_dir() && !source_metadata.is_file() {
+        return Err(Error::InvalidArgument(format!(
+            "grant source is not a file or directory: {}",
+            job.source.display()
+        )));
+    }
+    let source_is_dir = source_metadata.is_dir();
+
+    let mnt =
+        File::open(format!("/proc/{}/ns/mnt", job.sandbox_pid)).map_err(|source| Error::Io {
+            path: PathBuf::from(format!("/proc/{}/ns/mnt", job.sandbox_pid)),
+            source,
+        })?;
+    let userns = unbox_sys::ns_get_userns(mnt.as_fd()).map_err(|error| {
+        Error::Protocol(format!("could not get the sandbox user namespace: {error}"))
+    })?;
+
+    setns(&userns, CloneFlags::CLONE_NEWUSER)
+        .map_err(|error| Error::Protocol(format!("could not join the sandbox userns: {error}")))?;
+    unshare(CloneFlags::CLONE_NEWNS).map_err(|error| {
+        Error::Protocol(format!("could not create a private mount ns: {error}"))
+    })?;
+    mount_change(
+        "/",
+        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+    )
+    .map_err(|error| Error::Protocol(format!("could not make mounts private: {error}")))?;
+
+    fs::create_dir_all(&job.scratch).map_err(|source| Error::Io {
+        path: job.scratch.clone(),
+        source,
+    })?;
+    fs::set_permissions(&job.scratch, fs::Permissions::from_mode(0o700)).map_err(|source| {
+        Error::Io {
+            path: job.scratch.clone(),
+            source,
+        }
+    })?;
+    let size = if job.mode == GrantMode::Tmpfs {
+        "size=512m"
+    } else {
+        "size=16m"
+    };
+    let size = cstring(size)?;
+    mount(
+        "tmpfs",
+        &job.scratch,
+        "tmpfs",
+        MountFlags::empty(),
+        Some(size.as_c_str()),
+    )
+    .map_err(|error| Error::Protocol(format!("could not mount the grant workspace: {error}")))?;
+
+    let staged = match job.mode {
+        GrantMode::Tmpfs => compose_overlay(job)?,
+        GrantMode::Read => {
+            let staged = stage_bind(job)?;
+            mount_remount(
+                &staged,
+                MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
+                c"",
+            )
+            .map_err(|error| {
+                Error::Protocol(format!("could not make the grant read-only: {error}"))
+            })?;
+            staged
+        }
+        GrantMode::Write => {
+            let staged = stage_bind(job)?;
+            mount_remount(
+                &staged,
+                MountFlags::BIND | MountFlags::NOSUID | MountFlags::NODEV,
+                c"",
+            )
+            .map_err(|error| Error::Protocol(format!("could not harden the grant: {error}")))?;
+            staged
+        }
+    };
+
+    let tree = unbox_sys::open_tree(&cstring_path(&staged)?)
+        .map_err(|error| Error::Protocol(format!("could not clone the grant tree: {error}")))?;
+
+    let mut guards = Vec::new();
+    if job.mode == GrantMode::Write {
+        for rel in GUARDS {
+            let source = job.source.join(rel);
+            let Ok(canonical) = fs::canonicalize(&source) else {
+                continue;
+            };
+            if !canonical.starts_with(&job.source) {
+                continue;
+            }
+            let fd = unbox_sys::open_tree(&cstring_path(&canonical)?).map_err(|error| {
+                Error::Protocol(format!("could not clone guard {}: {error}", rel))
+            })?;
+            guards.push((rel, fd));
+        }
+    }
+
+    setns(&mnt, CloneFlags::CLONE_NEWNS).map_err(|error| {
+        Error::Protocol(format!("could not join the sandbox mount ns: {error}"))
+    })?;
+    create_mountpoint(&home, &job.target, source_is_dir)?;
+    unbox_sys::move_mount(tree.as_fd(), &cstring_path(&job.target)?)
+        .map_err(|error| Error::Protocol(format!("could not attach the grant: {error}")))?;
+
+    for (rel, fd) in guards {
+        let destination = job.target.join(rel);
+        if !destination.exists() {
+            continue;
+        }
+        if let Err(error) = unbox_sys::move_mount(fd.as_fd(), &cstring_path(&destination)?) {
+            let _ = unmount(&job.target, UnmountFlags::DETACH);
+            return Err(Error::Protocol(format!(
+                "could not attach guard {}: {error}",
+                rel
+            )));
+        }
+        if let Err(error) = mount_remount(
+            &destination,
+            MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
+            c"",
+        ) {
+            let _ = unmount(&job.target, UnmountFlags::DETACH);
+            return Err(Error::Protocol(format!(
+                "could not make guard {} read-only: {error}",
+                rel
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn stage_bind(job: &GrantJob) -> Result<PathBuf> {
+    let staged = job.scratch.join("root");
+    let metadata = fs::symlink_metadata(&job.source).map_err(|source| Error::Io {
+        path: job.source.clone(),
+        source,
+    })?;
+    if metadata.is_dir() {
+        fs::create_dir(&staged).map_err(|source| Error::Io {
+            path: staged.clone(),
+            source,
+        })?;
+    } else if metadata.is_file() {
+        File::create(&staged).map_err(|source| Error::Io {
+            path: staged.clone(),
+            source,
+        })?;
+    } else {
+        return Err(Error::InvalidArgument(format!(
+            "grant source is not a file or directory: {}",
+            job.source.display()
+        )));
+    }
+    mount_bind(&job.source, &staged)
+        .map_err(|error| Error::Protocol(format!("could not bind the grant source: {error}")))?;
+    Ok(staged)
+}
+
+fn compose_overlay(job: &GrantJob) -> Result<PathBuf> {
+    let lower = job.scratch.join("lower");
+    let upper = job.scratch.join("upper");
+    let work = job.scratch.join("work");
+    let merged = job.scratch.join("merged");
+    for dir in [&lower, &upper, &work, &merged] {
+        fs::create_dir(dir).map_err(|source| Error::Io {
+            path: dir.clone(),
+            source,
+        })?;
+    }
+    mount_bind(&job.source, &lower)
+        .map_err(|error| Error::Protocol(format!("could not bind the overlay source: {error}")))?;
+    let data = format!(
+        "lowerdir={},upperdir={},workdir={},userxattr",
+        lower.display(),
+        upper.display(),
+        work.display()
+    );
+    let data = cstring(&data)?;
+    mount(
+        "overlay",
+        &merged,
+        "overlay",
+        MountFlags::empty(),
+        Some(data.as_c_str()),
+    )
+    .map_err(|error| Error::Protocol(format!("could not compose the tmpfs grant: {error}")))?;
+    Ok(merged)
+}
+
+pub fn detach_job(job: &DetachJob) -> Result<()> {
+    if !session::process_alive(job.sandbox_pid, job.sandbox_start) {
+        return Err(Error::NoSession(
+            "the sandbox child is no longer running".into(),
+        ));
+    }
+    if !job.target.is_absolute() {
+        return Err(Error::InvalidArgument(
+            "grant paths must be absolute".into(),
+        ));
+    }
+    Grant::new(job.target.clone(), GrantMode::Read)?;
+    let home = home()?;
+    if !job.target.starts_with(&home) || job.target == home {
+        return Err(Error::InvalidArgument(format!(
+            "grant must be inside $HOME: {}",
+            job.target.display()
+        )));
+    }
+    let mnt =
+        File::open(format!("/proc/{}/ns/mnt", job.sandbox_pid)).map_err(|source| Error::Io {
+            path: PathBuf::from(format!("/proc/{}/ns/mnt", job.sandbox_pid)),
+            source,
+        })?;
+    let userns = unbox_sys::ns_get_userns(mnt.as_fd()).map_err(|error| {
+        Error::Protocol(format!("could not get the sandbox user namespace: {error}"))
+    })?;
+    setns(&userns, CloneFlags::CLONE_NEWUSER)
+        .map_err(|error| Error::Protocol(format!("could not join the sandbox userns: {error}")))?;
+    setns(&mnt, CloneFlags::CLONE_NEWNS).map_err(|error| {
+        Error::Protocol(format!("could not join the sandbox mount ns: {error}"))
+    })?;
+    match unmount(&job.target, UnmountFlags::DETACH) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::INVAL) => Ok(()),
+        Err(error) => Err(Error::Protocol(format!(
+            "could not detach the grant: {error}"
+        ))),
+    }
+}
+
+fn validate_job(job: &GrantJob) -> Result<()> {
+    if !session::process_alive(job.sandbox_pid, job.sandbox_start) {
+        return Err(Error::NoSession(
+            "the sandbox child is no longer running".into(),
+        ));
+    }
+    if !job.source.is_absolute() || !job.target.is_absolute() {
+        return Err(Error::InvalidArgument(
+            "grant paths must be absolute".into(),
+        ));
+    }
+    if job.source != job.target {
+        return Err(Error::InvalidArgument(
+            "a live grant must be attached at its canonical source path".into(),
+        ));
+    }
+    Grant::new(job.source.clone(), job.mode)?;
+    let canonical = fs::canonicalize(&job.source).map_err(|source| Error::Io {
+        path: job.source.clone(),
+        source,
+    })?;
+    if canonical != job.source {
+        return Err(Error::InvalidArgument(format!(
+            "grant source must be canonical: {}",
+            job.source.display()
+        )));
+    }
+    let scratch = job.scratch.to_string_lossy();
+    if !scratch.starts_with("/tmp/unbox-grant-") {
+        return Err(Error::InvalidArgument(format!(
+            "grant workspace must be under /tmp/unbox-grant-*: {}",
+            job.scratch.display()
+        )));
+    }
+    Ok(())
+}
+
+fn create_mountpoint(home: &Path, target: &Path, directory: bool) -> Result<()> {
+    create_parents(home, target)?;
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(Error::InvalidArgument(format!(
+                "grant target is a symlink: {}",
+                target.display()
+            )));
+        }
+        Ok(metadata) if directory && metadata.is_dir() => return Ok(()),
+        Ok(metadata) if !directory && metadata.is_file() => return Ok(()),
+        Ok(_) => {
+            return Err(Error::InvalidArgument(format!(
+                "grant target has the wrong type: {}",
+                target.display()
+            )));
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(Error::Io {
+                path: target.to_path_buf(),
+                source,
+            });
+        }
+    }
+    if directory {
+        fs::create_dir(target).map_err(|source| Error::Io {
+            path: target.to_path_buf(),
+            source,
+        })?;
+    } else {
+        File::create(target).map_err(|source| Error::Io {
+            path: target.to_path_buf(),
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+fn create_parents(home: &Path, target: &Path) -> Result<()> {
+    let relative = target.strip_prefix(home).map_err(|_| {
+        Error::InvalidArgument(format!("grant escapes $HOME: {}", target.display()))
+    })?;
+    let mut current = home.to_path_buf();
+    for component in relative.parent().unwrap_or(Path::new("")).components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::InvalidArgument(format!(
+                    "grant parent is a symlink: {}",
+                    current.display()
+                )));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(Error::InvalidArgument(format!(
+                    "grant parent is not a directory: {}",
+                    current.display()
+                )));
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current).map_err(|source| Error::Io {
+                    path: current.clone(),
+                    source,
+                })?;
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o755)).map_err(
+                    |source| Error::Io {
+                        path: current.clone(),
+                        source,
+                    },
+                )?;
+            }
+            Err(source) => {
+                return Err(Error::Io {
+                    path: current.clone(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn make_scratch() -> Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..100 {
+        let path = PathBuf::from(format!(
+            "/tmp/unbox-grant-{}-{nanos:x}-{attempt}",
+            std::process::id()
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(
+                    |source| Error::Io {
+                        path: path.clone(),
+                        source,
+                    },
+                )?;
+                return Ok(path);
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(Error::Io { path, source }),
+        }
+    }
+    Err(Error::Protocol("could not create a grant workspace".into()))
+}
+
+fn home() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::InvalidArgument("HOME is not set".into()))
+}
+
+fn cstring(value: &str) -> Result<CString> {
+    CString::new(value).map_err(|_| Error::InvalidArgument("value contains NUL".into()))
+}
+
+fn cstring_path(path: &Path) -> Result<CString> {
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| Error::InvalidArgument(format!("path contains NUL: {}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefix;
+    use std::path::Path;
+    use unbox_core::{Grant, GrantMode};
+
+    #[test]
+    fn a_parent_grant_cannot_shadow_a_nested_grant() {
+        let grants = vec![Grant::new("/home/u/project/src", GrantMode::Read).unwrap()];
+        assert!(super::contains_nested(
+            &grants,
+            std::path::Path::new("/home/u/project")
+        ));
+        assert!(!super::contains_nested(
+            &grants,
+            std::path::Path::new("/home/u/project/src")
+        ));
+        assert!(!super::contains_nested(
+            &grants,
+            std::path::Path::new("/home/u/project-secrets")
+        ));
+    }
+
+    #[test]
+    fn revoking_a_parent_removes_nested_entries() {
+        assert!(prefix(
+            Path::new("/home/u/project"),
+            Path::new("/home/u/project/src")
+        ));
+        assert!(!prefix(
+            Path::new("/home/u/project"),
+            Path::new("/home/u/project-secrets")
+        ));
+    }
+}

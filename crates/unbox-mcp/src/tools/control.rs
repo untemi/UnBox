@@ -16,5 +16,38 @@ pub fn register(registry: &mut ToolRegistry) {
         },
     });
 
+    registry.register(ToolSpec {
+        name: "request_access",
+        title: "Request home access",
+        description: "Ask the user for access to a path under their home directory. \
+                      This records a request only. It never grants access; the user \
+                      must approve it with the unbox CLI on the host.",
+        input_schema: json!({
+            "type": "object",
+            "required": ["path", "mode"],
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Absolute path inside the user's home directory."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["read", "write", "tmpfs"],
+                    "description": "read grants read-only access, write persists changes, tmpfs is ephemeral."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Short reason shown to the user. Treated as untrusted text."
+                }
+            }
+        }),
+        annotations: ToolAnnotations {
+            title: "Request home access",
+            read_only_hint: false,
+            destructive_hint: false,
+            open_world_hint: false,
+        },
+    });
+
     // TODO: set_value, clipboard, guide, run.
 }

@@ -38,16 +38,23 @@ Every first-party crate starts with:
 #![forbid(unsafe_code)]
 ```
 
-No module may add an exception. If Phase 2 proves that `NS_GET_USERNS` needs an ioctl, it lives in a separate single-purpose `unbox-sys` crate with one reviewed `unsafe` function. No other exception is allowed.
+The only exception is `unbox-sys`, a small crate with three reviewed
+functions: `open_tree`, `move_mount`, and `ns_get_userns` (`NS_GET_USERNS`).
+`rustix` 1.1.6 has no safe wrapper for the two syscalls, and its `unshare` is
+unsafe. No other crate may use `unsafe`.
 
 Use safe wrappers:
 
-- `rustix` for namespaces, mounts, filesystem checks, and process identity
+- `rustix` for mounts, filesystem checks, process identity, and file locks
+- `nix` for `setns` and `unshare` in a single-threaded helper
 - `command-fds` for file descriptor passing
-- `seccompiler` for the seccomp filter
 - `std::process::Command` for external binaries
 
-Do not use `pre_exec`, raw `libc`, or a hand-written syscall wrapper outside `unbox-sys`.
+The seccomp filter is hand-built cBPF in `unbox-platform/src/seccomp.rs`. No
+third-party filter compiler is used.
+
+Do not use `pre_exec`, raw `libc`, or a hand-written syscall wrapper outside
+`unbox-sys`.
 
 Dependencies may use `unsafe` internally. That is a review gate, not an invisible fact:
 
@@ -164,27 +171,31 @@ The host controller performs live mounts. The sandbox never gets mount privilege
 
 Rules:
 
-- Pin the mount namespace descriptor at session start.
+- Record the sandbox child pid and start time at session start.
+- Open `/proc/<sandbox-pid>/ns/mnt` at grant time and reject a changed start time.
 - Get the owning user namespace with `NS_GET_USERNS`.
 - Join the owning user namespace.
 - Unshare a private mount namespace with private propagation.
 - Compose the grant in that private namespace.
-- Open the source with `openat2`.
+- Bind, remount, or overlay the approved source there.
 - Clone the finished tree with `open_tree`.
-- Join the sandbox mount namespace and attach the clone with `move_mount`.
+- Join the sandbox mount namespace, create the mountpoint, and attach the clone with `move_mount`.
 - For read-only, compose with bind plus remount before cloning.
 - For `tmpfs`, mount a size-capped tmpfs, create upper and work directories, mount an overlay with `userxattr`, then clone it.
-- For revoke, lazy unmount and mount a read-only empty tmpfs on the same path.
-- Serialize mount operations per session.
-- Log every request, grant, mount, and unmount.
+- For revoke, join the user and mount namespaces and lazy unmount the target.
+- Hold `session.lock` while state is read, changed, and written.
+- Log every request, grant, and revoke.
 - Never accept a path or mode from the model for a mount that the user did not approve.
 - The mount code is not reachable from an MCP tool.
 
+The mount runs in a short-lived child of the CLI with no other threads. It
+calls `setns` and `unshare`, then mounts, then exits. The CLI parent stays in the
+host namespaces and writes the state file only after the helper succeeds.
+
 There is no stage inside the sandbox. A nested user namespace has nothing to find, so `--disable-userns` is not required.
 
-`rustix` does not expose `mount_setattr`. Use bind plus remount. Do not add `unsafe` to get it.
-
-The only possible unsafe exception is `NS_GET_USERNS`. `rustix` has no wrapper. Phase 2 must choose between a controller-created user namespace and a single reviewed `unbox-sys` ioctl crate. Every other crate stays `#![forbid(unsafe_code)]`.
+`rustix` does not expose `mount_setattr` or `move_mount`. Read-only uses bind
+plus remount; the descriptor moves live in `unbox-sys`.
 
 ## Request policy
 
@@ -209,13 +220,16 @@ Rules:
 
 ## Seccomp
 
-- Use `seccompiler` to compile the filter.
-- Fail closed for non-native ABIs and x32 syscalls.
-- Add an `int 0x80` regression test.
-- Do not copy the current deny-list unchanged.
+- Build the filter as a hand-written cBPF program in `seccomp.rs`.
+- Fail closed for non-native ABIs and x32 syscalls. Both return
+  `SECCOMP_RET_KILL_PROCESS`.
+- Deny the oracle's syscall list plus `io_uring_setup`, `io_uring_enter`, and
+  `io_uring_register`.
+- Deny `ioctl(fd, TIOCSTI, ...)`.
+- Every rule has a unit test that decodes the instruction sequence.
+- Add an `int 0x80` regression test with a 32-bit probe.
 - Start with a deny-list that fails closed. Move to an allowlist only after compatibility testing.
 - Test the filter from a 32-bit binary, an x32 binary if available, and a normal 64-bit binary.
-- Block `io_uring` setup or prove it is safe for the syscall set we allow.
 - A filter that allows an unknown ABI is a bug.
 
 ## Cgroups

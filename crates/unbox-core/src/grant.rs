@@ -73,6 +73,29 @@ impl GrantMode {
     pub fn persists_to_host(self) -> bool {
         matches!(self, Self::Write)
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Tmpfs => "tmpfs",
+        }
+    }
+}
+
+impl std::str::FromStr for GrantMode {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "read" => Ok(Self::Read),
+            "write" => Ok(Self::Write),
+            "tmpfs" => Ok(Self::Tmpfs),
+            other => Err(Error::InvalidArgument(format!(
+                "unknown grant mode: {other}"
+            ))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -103,5 +126,13 @@ mod tests {
         assert!(!GrantMode::Tmpfs.persists_to_host());
         assert!(GrantMode::Write.writes_allowed());
         assert!(GrantMode::Write.persists_to_host());
+    }
+
+    #[test]
+    fn modes_round_trip_through_text() {
+        for mode in [GrantMode::Read, GrantMode::Write, GrantMode::Tmpfs] {
+            assert_eq!(mode.as_str().parse::<GrantMode>().unwrap(), mode);
+        }
+        assert!("root".parse::<GrantMode>().is_err());
     }
 }

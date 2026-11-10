@@ -50,7 +50,7 @@ Each external interface gets a fake or a local fixture.
 - Live mounts: a throwaway sandbox with a pinned namespace.
 - Wayland input: a fake `Pointer` and `Keyboard` backend for tool tests.
 - D-Bus and AX: a private session bus and a test AT-SPI app.
-- Seccomp: a small probe that attempts blocked syscalls.
+- Seccomp: unit tests that decode the cBPF program, plus a probe that attempts blocked syscalls.
 
 ### CLI tests
 
@@ -68,6 +68,8 @@ Cover:
 - `exec` exit behavior
 - `windows` output shape
 - `shot` output path and format
+- `grant add`, `grant list`, and `grant revoke` for each mode
+- `request_access` records a request and creates no grant
 - `grant` with a valid and invalid request
 - `doctor` with each missing tool and each version mismatch
 
@@ -125,12 +127,14 @@ These are negative tests. They must fail closed.
 
 ### Live mount tests
 
-- Pin the mount namespace descriptor.
-- Resolve the owning user namespace with the Phase 2 approach: controller-created user namespace or the single reviewed `unbox-sys` ioctl.
+- Record the sandbox child pid and start time at start.
+- Open `/proc/<sandbox-pid>/ns/mnt` at grant time and verify the start time.
+- Resolve the owning user namespace with `NS_GET_USERNS` in `unbox-sys`.
 - Join the owning user namespace.
 - Unshare a private mount namespace with private propagation.
-- Compose and clone the grant with `open_tree`.
-- Join the sandbox mount namespace and attach with `move_mount`.
+- Compose and clone the grant with `open_tree` in `unbox-sys`.
+- Join the sandbox mount namespace, create the mountpoint, and attach with
+  `move_mount`.
 - Confirm the app sees the path without a restart.
 - Confirm `read` writes fail with `Read-only file system`.
 - Confirm `write` changes the host.
@@ -139,10 +143,32 @@ These are negative tests. They must fail closed.
 - Confirm the host mount table is not polluted.
 - Confirm nested user namespaces remain allowed.
 - Confirm no stage exists inside the sandbox.
+- Confirm a nested grant can override a parent grant.
+- Confirm revoking the parent removes nested grants and their state entries.
+- Confirm revoke with an open file.
 - Confirm inotify works.
 - Confirm git can read and write inside a `write` grant.
 - Confirm rename and delete behavior.
-- Confirm revoke with an open file.
+- Confirm a 32-bit probe is killed with SIGSYS.
+- Confirm `ptrace(PTRACE_TRACEME)` returns EPERM inside the sandbox.
+
+The controller slice was verified on Arch with bubblewrap 0.13.1 and Sway. The
+manual cycle used a temporary `AGENT_SANDBOX_BASE`, `foot` as the app, a
+screenshot, and this order:
+
+```sh
+unbox start --res 1280x720 --grant ~/project:read
+unbox exec foot
+unbox windows
+unbox shot --format jpeg
+unbox grant add ~/project --mode read
+unbox grant add ~/project/build --mode write
+unbox grant revoke ~/project
+unbox stop
+```
+
+The same run checked that no sandbox processes remain after `stop`, and that a
+second `start` refuses while a session is running.
 - Confirm the sandbox has no mount capability.
 
 ### Input tests

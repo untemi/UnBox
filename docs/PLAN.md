@@ -8,32 +8,60 @@ The Python implementation stays in the `agent-sandbox` repository as the oracle 
 
 ## Status
 
-The workspace is a skeleton.
+The controller slice works on Arch.
 
-- The workspace builds, formats, and tests in the target four-crate layout.
-- `unbox mcp` answers `initialize` and `tools/list` with `sandbox_status` and `grants`.
-- The `unbox` binary exposes `start`, `stop`, `status`, `exec`, `windows`, `shot`, `grant`, `doctor`, and `mcp`.
-- The policy fixes and tests for most-specific-wins and component containment are in place.
-- No sandbox lifecycle, Sway IPC, input, live grant, or AX behavior is implemented.
+- The workspace builds, formats, and tests in the five-crate layout.
+- `unbox mcp` answers `initialize`, `tools/list`, and `tools/call` for
+  `sandbox_status`, `grants`, and `request_access`.
+- The `unbox` binary exposes `start`, `stop`, `status`, `exec`, `windows`,
+  `shot`, `grant`, `doctor`, and `mcp`.
+- `start`, `status`, `exec`, `windows`, `shot`, and `stop` were verified against
+  a real headless Sway session, including a screenshot with a running app.
+- Live `read`, `write`, and `tmpfs` grants work while an app is running.
+  Revoke removes the mount.
+- `request_access` is notification-only, capped at five pending requests, and
+  has no approval path in MCP.
+- The policy fixes and tests for most-specific-wins and component containment
+  are in place.
+- Input and AX remain placeholders. Firefox, Chromium, Electron, and Flatpak
+  compatibility is untested.
 
 ## Verified assumptions
 
-- `rustix` 1.1.6 exposes safe wrappers for `open_tree`, `move_mount`, `mount`, `mount_bind`, `mount_remount`, `openat2`, and `setns` under the names `move_into_link_name_space` and `move_into_thread_name_spaces`.
-- `rustix` 1.1.6 does not expose `mount_setattr`. Read-only composition uses a bind mount plus `mount_remount`.
+- `rustix` 1.1.6 exposes safe wrappers for `mount`, `mount_bind`,
+  `mount_remount`, `mount_change`, `unmount`, and `flock`. It does **not**
+  expose `open_tree`, `move_mount`, or `mount_setattr`.
+- `rustix` 1.1.6 marks `unshare` unsafe. `nix` 0.31 has safe `setns` and
+  `unshare` wrappers.
+- Read-only composition uses a bind mount plus `mount_remount`. The descriptor
+  hand-off uses `unbox-sys`.
 - `fuser` 0.15 defaults to `libfuse`; `fuser` 0.18 defaults to no features. FUSE is removed either way.
 - The skeleton policy had two real bugs: `can_write` ignored most-specific-wins, and `Grant::contains` used `Path::starts_with`. Both are fixed and tested.
-- `command-fds` 0.3.3, `seccompiler` 0.5.0, and `schemars` 1.2.3 are available.
-- The private namespace flow works on Arch: join the owning user namespace, unshare a private mount namespace, compose the grant, clone it with `open_tree`, join the sandbox mount namespace, and attach it with `move_mount`.
-- The private namespace flow was tested with `read`, `write`, `tmpfs`, and a `write` grant with a read-only `hooks/` guard. The app saw the new paths without a restart, nested user namespaces stayed allowed, and the host mount table was not polluted.
+- `command-fds` 0.3.3 and `schemars` 1.2.3 are available. `seccompiler` was
+  evaluated and rejected in favor of a hand-built cBPF program.
+- The private namespace flow works on Arch: join the owning user namespace,
+  unshare a private mount namespace, compose the grant, clone it with
+  `open_tree`, join the sandbox mount namespace, and attach it with
+  `move_mount`.
+- The live path is tested with `read`, `write`, `tmpfs`, and nested grants. The
+  app sees the new paths without a restart, nested user namespaces stay
+  allowed, and the host mount table is not polluted.
+- The seccomp filter was exercised from a 32-bit binary inside the sandbox: the
+  process died with SIGSYS (exit 159). A `ptrace(PTRACE_TRACEME)` probe returned
+  EPERM, while a 64-bit app and a screenshot kept working.
+- `/proc/<bwrap-pid>/ns/mnt` is the monitor's host namespace, not the sandbox.
+  `/proc/<child-pid>/ns/mnt` is the sandbox, and `NS_GET_USERNS` on it returns
+  the setup user namespace. `/proc/<child-pid>/ns/user` is the inner namespace
+  and is not the owner.
+- `bwrap --info-fd` reports the child pid. The monitor can exit while the child
+  lives, so stop checks and signals both.
 
 ## Not verified on this host
 
-- Revocation under the private namespace flow.
 - Inotify and git behavior on live grants.
 - Overlay on btrfs, xfs, encrypted, or network filesystems.
 - Firefox, Chromium, Electron, and Flatpak under the final sandbox arguments.
-- `NS_GET_USERNS` from safe Rust. `rustix` has no wrapper, and `/proc/<bwrap-pid>/ns/user` is not the owning namespace. Phase 2 must choose the controller-created user namespace or a single reviewed ioctl exception.
-- The seccomp `int 0x80` bypass is a known risk in the current filter. The Rust filter must prove it is closed.
+- A live grant on a file that is replaced or renamed by the host.
 
 ## Locked decisions
 
@@ -119,10 +147,12 @@ This is a write-mode safety default, not a general deny list. It can be overridd
 
 ### Safety and supervision
 
-- Every first-party crate uses `#![forbid(unsafe_code)]`. The only possible exception is a single-purpose `unbox-sys` crate for `NS_GET_USERNS`; it is not added yet, and no other crate may use `unsafe`.
-- Use `rustix` for namespaces, mounts, filesystem checks, and process identity.
+- Every first-party crate uses `#![forbid(unsafe_code)]`. The only exception is
+  `unbox-sys`, which holds the three syscall wrappers with no safe alternative.
+- Use `rustix` for mounts, filesystem checks, process identity, and locks.
+- Use `nix` for `setns` and `unshare` in the single-threaded grant helper.
 - Use `command-fds` for file descriptor passing to bubblewrap. Do not use `pre_exec`.
-- Use `seccompiler` for the seccomp filter.
+- Build the seccomp filter as a hand-written cBPF program in `seccomp.rs`.
 - Fail closed for non-native ABIs and x32 syscalls. Add an `int 0x80` regression test.
 - Start with a deny-list that fails closed. Move to an allowlist only after app compatibility testing.
 - Defer cgroup supervision to after the first release.
@@ -173,21 +203,21 @@ Acceptance gate:
 
 Scope:
 
-- Keep the target four-crate layout.
+- Keep the target five-crate layout.
 - `unbox-core`: policy, grants, state, paths, mount plan, errors.
 - Fix most-specific-wins in `can_read` and `can_write`.
-- Replace lexical `starts_with` with `openat2` checks.
+- Replace lexical `starts_with` with component-wise containment checks.
 - `unbox-platform`: bubblewrap adapter, Sway IPC, session lifecycle, state file.
 - `unbox`: `start`, `stop`, `status`, `exec`, `windows`, `shot`.
 - Static `read`, `tmpfs`, and `write` modes.
 - Writable scratch `$HOME`.
 - Write guards.
-- State fields: boot id, PID start time, process group, grants, paths, resolution, GPU, network, `pass_env` for CLI only. Namespace descriptors live in the supervisor, not in the state file.
+- State fields: boot id, monitor PID and start time, process group, sandbox child PID and start time, grants, paths, resolution, GPU, network, `pass_env` for CLI only.
 - `pass_env` is not an MCP input.
 
 Acceptance gate:
 
-- The workspace compiles in the target four-crate layout with one `unbox` binary.
+- The workspace compiles in the five-crate layout with one `unbox` binary.
 - `read` writes fail with `Read-only file system`.
 - `write` changes the host and survives stop.
 - `tmpfs` changes disappear at stop and leave the host unchanged.
@@ -206,7 +236,7 @@ Scope:
 
 - Keep the Python MCP as the front end.
 - Route lifecycle, windows, and grants to the Rust controller.
-- Pin namespace file descriptors at start.
+- Record the sandbox child pid and start time at start.
 - Add the private namespace grant helper.
 - Implement `read` live grants first.
 - Implement `write` live grants next.
@@ -214,7 +244,7 @@ Scope:
 - Add `request_access` as a notification-only request. Cap pending requests at five.
 - Add the `grants` tool with active grants and pending requests.
 - Add the append-only audit log for grant add and revoke.
-- Resolve `NS_GET_USERNS` with either a controller-created user namespace or a single reviewed `unbox-sys` ioctl crate.
+- Use the reviewed `unbox-sys` crate for `NS_GET_USERNS`.
 
 Acceptance gate:
 
@@ -358,7 +388,7 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 | Live bind mounts need privilege | Keep the mount code in the host controller, pin namespace fds, and never give the sandbox mount rights |
 | The live overlay path is complex | Prove read and write modes first, then tmpfs |
 | Write grants can plant code | Write guards for hooks, editor tasks, and direnv |
-| Seccomp fails open | Use `seccompiler`, fail closed on non-native ABIs, and test `int 0x80` |
+| Seccomp fails open | Hand-build cBPF, fail closed on non-native ABIs, and test `int 0x80` |
 | A dependency adds unsafe code | Review, isolate, and run `cargo geiger`, `cargo deny`, and `cargo audit` |
 | A request is mistaken for a grant | Requests are notification-only, pending requests are capped, and the user runs `unbox grant add` |
 | The policy and the mount disagree | Differential tests against a real sandbox |
@@ -367,7 +397,8 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 ## Definition of done for 1.0
 
 - All parity gates pass.
-- Every first-party crate has `#![forbid(unsafe_code)]`, except a single reviewed `unbox-sys` ioctl crate if Phase 2 proves it is necessary.
+- Every first-party crate has `#![forbid(unsafe_code)]`, except the reviewed
+  three-function `unbox-sys` crate.
 - Every external process goes through a typed adapter.
 - Every grant mode has positive and negative tests.
 - Live grants work without a restart, without FUSE, and without a stage inside the sandbox.
@@ -385,5 +416,4 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 - Whether the seccomp policy stays a deny-list or moves to an allowlist.
 - Whether the minimal root ships at 1.0 or stays opt-in.
 - Whether the AX bridge becomes Rust or stays a Python sidecar.
-- Whether `NS_GET_USERNS` is solved by controller-created user namespaces or a single reviewed `unbox-sys` ioctl crate.
 - Whether the default root hide list stays at `/mnt`, `/media`, and `/run/media` or grows later.
