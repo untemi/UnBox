@@ -287,6 +287,14 @@ If the harness gives the model a host shell as the user, assume the model can
 approve any user-space dialog, can read anything that user can read, and can
 mount any host path that user can read into the sandbox.
 
+## Sandbox input
+
+- Pointer and keyboard input connect to the sandbox Wayland socket, not the host display.
+- `wtype` is invoked with the sandbox `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY`.
+- `clipboard` uses `wl-copy` and `wl-paste` on the sandbox display.
+- The host pointer, keyboard, and clipboard are not touched.
+- AX observation is not implemented. `observe` is a screenshot plus window list.
+
 ## Seccomp
 
 - Build the filter as a hand-written cBPF program in `seccomp.rs`.

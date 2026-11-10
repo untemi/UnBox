@@ -29,6 +29,8 @@ Cargo writes `Cargo.lock`. Treat it as generated state. `cargo update` refreshes
 | `unbox-sys` | platform | `open_tree`, `move_mount`, `NS_GET_USERNS` |
 | `gtk4` | `unbox-approval` | Native approval dialog |
 | `base64` | `unbox-mcp` | Image content blocks for screenshots |
+| `wayland-client` | platform | Sandbox pointer input |
+| `wayland-protocols-wlr` | platform | Sandbox virtual pointer protocol |
 | `glib` | `unbox-approval` | GTK main loop and timeouts |
 
 `seccompiler` was evaluated and is not used. The filter is a small hand-built
@@ -149,6 +151,8 @@ FUSE is not part of the plan. The live grant path uses kernel bind mounts.
 | `at-spi2-core` services | Accessibility | None |
 | `libxkbcommon` | Keymap | Pure Rust XKB, only if chosen |
 | `gtk4` | Approval dialog (`unbox-approval`) | None for the native dialog; zenity is the fallback |
+| `wtype` | Sandbox keyboard input | Rust virtual keyboard, deferred |
+| `wl-copy`, `wl-paste` | Sandbox clipboard | Rust clipboard protocol, deferred |
 
 ### Replaced by Rust
 

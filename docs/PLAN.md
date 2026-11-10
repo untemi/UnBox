@@ -13,9 +13,9 @@ The controller slice works on Arch.
 - The workspace builds, formats, and tests in the six-crate layout.
 - The approval prompt is a separate GTK4 app (`unbox-approval`), with zenity as
   a fallback.
-- `unbox mcp` answers lifecycle, exec, windows, wait, window control,
-  screenshot, log, file staging, grants, and request_access. Host access still
-  requires the user.
+- `unbox mcp` answers lifecycle, resolution, exec, apps, windows, wait, window
+  control, observe, screenshot, log, input, clipboard, file staging, grants,
+  and request_access. Host access still requires the user.
 - The `unbox` binary exposes `start`, `stop`, `status`, `exec`, `windows`,
   `shot`, `grant`, `doctor`, and `mcp`.
 - `start`, `status`, `exec`, `windows`, `shot`, and `stop` were verified against
@@ -27,8 +27,9 @@ The controller slice works on Arch.
   dialog, so there is no silent command apply.
 - The policy fixes and tests for most-specific-wins and component containment
   are in place.
-- Input and AX remain placeholders. Firefox, Chromium, Electron, and Flatpak
-  compatibility is untested.
+- Pointer and keyboard input are implemented in the Rust MCP. AX remains a
+  placeholder. Firefox, Chromium, Electron, and Flatpak compatibility is
+  untested.
 
 ## Verified assumptions
 
@@ -276,7 +277,8 @@ Scope:
 - JSON-RPC transport over stdio.
 - Typed errors and stable codes.
 - `unbox mcp` subcommand.
-- The C input helpers and Python AX bridge remain sidecars.
+- The Rust pointer uses the Wayland virtual-pointer protocol. Keyboard input
+  uses `wtype`. The Python AX bridge remains a sidecar until the Rust bridge.
 - Python `compute_use` and `fuzz` suites run against the Rust binary.
 
 Acceptance gate:

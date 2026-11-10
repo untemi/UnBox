@@ -34,8 +34,8 @@ unbox mcp
 
 The workspace uses this layout. `unbox-platform` contains the bubblewrap
 planner, seccomp filter, session lifecycle, live grants, Sway IPC, and the
-input and AX placeholders. `unbox` is the only binary. FUSE and `unbox-broker`
-are removed.
+input, and the AX placeholder. `unbox` and `unbox-approval` are the binaries.
+FUSE and `unbox-broker` are removed.
 
 ## Crates
 

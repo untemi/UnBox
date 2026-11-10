@@ -8,22 +8,29 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use unbox_core::{Error, Grant, GrantMode, Resolution, SessionState};
-use unbox_platform::{approval, audit, capture, grants as live_grants, notify, requests, session};
+use unbox_platform::input::{
+    Keyboard, ScrollDirection, TextMethod, WaylandKeyboard, WaylandPointer,
+};
+use unbox_platform::{
+    approval, audit, capture, clipboard, grants as live_grants, notify, requests, session,
+};
 
 use crate::protocol::{Request, Response};
-use crate::tools::{ToolRegistry, control, files, lifecycle, observe, windows};
+use crate::tools::{ToolRegistry, control, files, input, lifecycle, observe, windows};
 
 const SERVER_INSTRUCTIONS: &str = "\
 ONLY THE USER CAN APPROVE. The agent must never approve access. \
-UnBox sandbox control. You may start and stop the sandbox, run commands inside \
-it with sandbox_exec, list, wait for, close, move, or fullscreen windows, capture \
-screenshots, read the log, and stage or read text files. sandbox_exec runs \
-inside the sandbox, not on the host. Host access still requires request_access \
-and a user click. Never run host commands, synthesize input, use namespace \
-tools, or touch the dialog to approve. Do not claim access was granted until \
-the tool returns decision approved and applied true. Only the user can approve. \
-The agent must never approve. If the user has a host shell, the dialog is not a \
-same-UID security boundary.";
+UnBox sandbox control. You may start and stop the sandbox, set its resolution, \
+run commands inside it, launch and close apps, list, wait for, close, move, and \
+fullscreen windows, observe and screenshot the display, read the log, stage and \
+read text files, use the sandbox clipboard, and send sandbox pointer and \
+keyboard input. All of these act inside the sandbox, not on the host. Host \
+access still requires request_access and a user click. Never run host commands, \
+synthesize input against the approval dialog, use namespace tools, or touch the \
+dialog to approve. The pointer, keyboard, and clipboard tools act only inside \
+the sandbox. Do not claim access was granted until the tool returns decision \
+approved and applied true. Only the user can approve. The agent must never approve. If the user has \
+a host shell, the dialog is not a same-UID security boundary.";
 
 pub struct Server {
     tools: ToolRegistry,
@@ -47,6 +54,7 @@ impl Server {
         windows::register(&mut tools);
         observe::register(&mut tools);
         files::register(&mut tools);
+        input::register(&mut tools);
         Self {
             tools,
             base,
@@ -159,12 +167,27 @@ impl Server {
             "sandbox_stop" => self.stop().map(text),
             "sandbox_exec" => self.exec(arguments).map(text),
             "sandbox_log" => self.log(arguments).map(text),
+            "resolution" => self.resolution(arguments).map(text),
             "windows" => self.list_windows().map(text),
             "wait_window" => self.wait_window(arguments).map(text),
+            "wait" => self.wait(arguments).map(text),
             "window" => self.window(arguments).map(text),
+            "app" => self.app(arguments).map(text),
             "screenshot" => self.screenshot(arguments),
+            "observe" => self.observe(arguments),
             "copy_in" => self.copy_in(arguments).map(text),
             "copy_out" => self.copy_out(arguments).map(text),
+            "move" => self.pointer_move(arguments).map(text),
+            "click" => self.pointer_click(arguments).map(text),
+            "scroll" => self.pointer_scroll(arguments).map(text),
+            "drag" => self.pointer_drag(arguments).map(text),
+            "stroke" => self.pointer_stroke(arguments).map(text),
+            "type" => self.type_text(arguments).map(text),
+            "key" => self.key_tap(arguments).map(text),
+            "hotkey" => self.hotkey(arguments).map(text),
+            "releasekeys" => self.release_keys().map(text),
+            "clipboard" => self.clipboard(arguments).map(text),
+            "guide" => self.guide(arguments).map(text),
             "grants" => self.grants().map(text),
             "request_access" => self.request_access(arguments).map(text),
             other => Err(format!("unknown tool: {other}")),
@@ -310,6 +333,10 @@ impl Server {
             .and_then(Value::as_u64)
             .unwrap_or(5000)
             .clamp(100, 60_000);
+        let gone = arguments
+            .get("gone")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let state = self.live_state()?;
         let socket = state
             .sway_sock
@@ -320,12 +347,17 @@ impl Server {
         let deadline = Instant::now() + Duration::from_millis(timeout);
         loop {
             let windows = client.windows().map_err(|error| error.to_string())?;
-            if let Some(window) = windows.into_iter().find(|window| {
+            let found = windows.into_iter().find(|window| {
                 app_id.is_none_or(|app_id| window.app_id == app_id)
                     && title.is_none_or(|title| {
                         window.title.to_lowercase().contains(&title.to_lowercase())
                     })
-            }) {
+            });
+            if gone {
+                if found.is_none() {
+                    return Ok(json!({"gone": true}));
+                }
+            } else if let Some(window) = found {
                 return Ok(json!({"window": window}));
             }
             if Instant::now() >= deadline {
@@ -452,6 +484,400 @@ impl Server {
             "requests": pending,
             "note": "The agent cannot approve a request. The user must click Approve in the desktop dialog.",
         }))
+    }
+
+    fn pointer(&self) -> Result<WaylandPointer, String> {
+        let state = self.live_state()?;
+        let display = state
+            .wayland
+            .as_deref()
+            .ok_or_else(|| "state has no Wayland display".to_string())?;
+        WaylandPointer::connect(
+            &state.run,
+            display,
+            state.resolution.width,
+            state.resolution.height,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn keyboard(&self) -> Result<WaylandKeyboard, String> {
+        let state = self.live_state()?;
+        let display = state
+            .wayland
+            .as_deref()
+            .ok_or_else(|| "state has no Wayland display".to_string())?;
+        Ok(WaylandKeyboard::connect(&state.run, display))
+    }
+
+    fn settle(&self, arguments: &Value) -> Result<(), String> {
+        let ms = arguments
+            .get("settle_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(60_000);
+        if ms > 0 {
+            thread::sleep(Duration::from_millis(ms));
+        }
+        Ok(())
+    }
+
+    fn pointer_move(&self, arguments: &Value) -> Result<Value, String> {
+        let x = integer(arguments, "x")?;
+        let y = integer(arguments, "y")?;
+        self.pointer()?
+            .move_to(x, y)
+            .map_err(|error| error.to_string())?;
+        self.settle(arguments)?;
+        Ok(json!({"ok": true, "x": x, "y": y}))
+    }
+
+    fn pointer_click(&self, arguments: &Value) -> Result<Value, String> {
+        let x = integer(arguments, "x")?;
+        let y = integer(arguments, "y")?;
+        let button = arguments
+            .get("button")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 9) as u8;
+        let count = arguments
+            .get("count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 3);
+        let hold = arguments
+            .get("hold_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(12)
+            .clamp(1, 1000);
+        let mut pointer = self.pointer()?;
+        pointer.move_to(x, y).map_err(|error| error.to_string())?;
+        for index in 0..count {
+            pointer
+                .click(button, hold)
+                .map_err(|error| error.to_string())?;
+            if index + 1 < count {
+                thread::sleep(Duration::from_millis(80));
+            }
+        }
+        self.settle(arguments)?;
+        Ok(json!({"ok": true, "x": x, "y": y, "button": button, "count": count}))
+    }
+
+    fn pointer_scroll(&self, arguments: &Value) -> Result<Value, String> {
+        let x = integer(arguments, "x")?;
+        let y = integer(arguments, "y")?;
+        let direction = match arguments
+            .get("direction")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "direction is required".to_string())?
+        {
+            "up" => ScrollDirection::Up,
+            "down" => ScrollDirection::Down,
+            "left" => ScrollDirection::Left,
+            "right" => ScrollDirection::Right,
+            other => return Err(format!("unknown scroll direction: {other}")),
+        };
+        let count = arguments
+            .get("count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 100) as u32;
+        let mut pointer = self.pointer()?;
+        pointer.move_to(x, y).map_err(|error| error.to_string())?;
+        pointer
+            .scroll(direction, count)
+            .map_err(|error| error.to_string())?;
+        self.settle(arguments)?;
+        Ok(json!({"ok": true, "x": x, "y": y, "count": count}))
+    }
+
+    fn pointer_drag(&self, arguments: &Value) -> Result<Value, String> {
+        let from = point(arguments, "from")?;
+        let to = point(arguments, "to")?;
+        let button = arguments
+            .get("button")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 9) as u8;
+        self.pointer()?
+            .drag(from, to, button)
+            .map_err(|error| error.to_string())?;
+        self.settle(arguments)?;
+        Ok(json!({"ok": true, "from": from, "to": to, "button": button}))
+    }
+
+    fn pointer_stroke(&self, arguments: &Value) -> Result<Value, String> {
+        let points = arguments
+            .get("points")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "points are required".to_string())?
+            .iter()
+            .map(parse_point)
+            .collect::<Result<Vec<_>, _>>()?;
+        let rate = arguments
+            .get("rate_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(4)
+            .clamp(0, 1000);
+        self.pointer()?
+            .stroke(&points, rate)
+            .map_err(|error| error.to_string())?;
+        self.settle(arguments)?;
+        Ok(json!({"ok": true, "points": points.len()}))
+    }
+
+    fn type_text(&self, arguments: &Value) -> Result<Value, String> {
+        let text = arguments
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "text is required".to_string())?;
+        if text.len() > 65_536 {
+            return Err("text is limited to 65536 bytes".into());
+        }
+        self.keyboard()?
+            .type_text(text, TextMethod::Keys)
+            .map_err(|error| error.to_string())?;
+        self.settle(arguments)?;
+        Ok(json!({"ok": true, "chars": text.chars().count()}))
+    }
+
+    fn key_tap(&self, arguments: &Value) -> Result<Value, String> {
+        let key = arguments
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| "key is required".to_string())?;
+        self.keyboard()?
+            .tap(key)
+            .map_err(|error| error.to_string())?;
+        self.settle(arguments)?;
+        Ok(json!({"ok": true, "key": key}))
+    }
+
+    fn hotkey(&self, arguments: &Value) -> Result<Value, String> {
+        let combo = arguments
+            .get("combo")
+            .and_then(Value::as_str)
+            .filter(|combo| !combo.is_empty())
+            .ok_or_else(|| "combo is required".to_string())?;
+        self.keyboard()?
+            .hotkey(combo)
+            .map_err(|error| error.to_string())?;
+        self.settle(arguments)?;
+        Ok(json!({"ok": true, "combo": combo}))
+    }
+
+    fn release_keys(&self) -> Result<Value, String> {
+        self.keyboard()?
+            .release_all()
+            .map_err(|error| error.to_string())?;
+        Ok(json!({"ok": true}))
+    }
+
+    fn resolution(&self, arguments: &Value) -> Result<Value, String> {
+        let value = arguments
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "value is required".to_string())?;
+        let resolution: Resolution = value
+            .parse::<Resolution>()
+            .map_err(|error| error.to_string())?;
+        let state =
+            session::set_resolution(&self.base, resolution).map_err(|error| error.to_string())?;
+        Ok(json!({"resolution": state.resolution}))
+    }
+
+    fn clipboard(&self, arguments: &Value) -> Result<Value, String> {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "action is required".to_string())?;
+        let state = self.live_state()?;
+        let display = state
+            .wayland
+            .as_deref()
+            .ok_or_else(|| "state has no Wayland display".to_string())?;
+        match action {
+            "read" => Ok(json!({
+                "text": clipboard::read(&state.run, display).map_err(|error| error.to_string())?
+            })),
+            "write" => {
+                let text = arguments
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "text is required for write".to_string())?;
+                if text.len() > 65_536 {
+                    return Err("clipboard text is limited to 65536 bytes".into());
+                }
+                clipboard::write(&state.run, display, text).map_err(|error| error.to_string())?;
+                Ok(json!({"ok": true}))
+            }
+            other => Err(format!("unknown clipboard action: {other}")),
+        }
+    }
+
+    fn guide(&self, arguments: &Value) -> Result<Value, String> {
+        let topic = arguments
+            .get("topic")
+            .and_then(Value::as_str)
+            .unwrap_or("targeting");
+        let text = match topic {
+            "targeting" => {
+                "Call windows to get Sway ids, titles, app ids, and rects. Prefer the window id. Use window action=focus before typing. Screenshot coordinates are session pixels; click takes x,y."
+            }
+            "input" => {
+                "Keyboard: call window focus, then type, key, or hotkey. Pointer: move, click, scroll, drag, stroke. Click requires x,y. The pointer is absolute in session pixels. Use releasekeys after an interrupted input sequence."
+            }
+            "screenshots" => {
+                "screenshot returns an image block and a host path. JPEG is the default for lower cost; use PNG for text-heavy frames. scale divides coordinates in the returned image. The output size is in sandbox_status.resolution."
+            }
+            "recovery" => {
+                "If an app fails, call sandbox_log. If input is stuck, call releasekeys. If the session is stale, sandbox_stop then sandbox_start. Host access is never granted by these calls; use request_access and the user's approval."
+            }
+            "reference" => {
+                "Lifecycle: sandbox_status, sandbox_start, sandbox_stop, resolution, sandbox_log. Run: sandbox_exec. Observe: windows, wait_window, screenshot. Control: window. Input: move, click, scroll, drag, stroke, type, key, hotkey, releasekeys. Files: copy_in, copy_out. Clipboard: clipboard. Access: grants, request_access."
+            }
+            other => return Err(format!("unknown guide topic: {other}")),
+        };
+        Ok(json!({"topic": topic, "text": text}))
+    }
+
+    fn wait(&self, arguments: &Value) -> Result<Value, String> {
+        let kind = arguments
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "kind is required".to_string())?;
+        match kind {
+            "window" | "window_gone" => {
+                let mut wait = arguments.clone();
+                if let Some(object) = wait.as_object_mut() {
+                    object.insert("gone".into(), json!(kind == "window_gone"));
+                }
+                self.wait_window(&wait)
+            }
+            "time" => {
+                let ms = arguments
+                    .get("ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(60_000);
+                if ms > 0 {
+                    thread::sleep(Duration::from_millis(ms));
+                }
+                Ok(json!({"slept_ms": ms}))
+            }
+            other => Err(format!("unsupported wait kind: {other}")),
+        }
+    }
+
+    fn app(&self, arguments: &Value) -> Result<Value, String> {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "action is required".to_string())?;
+        let app_id = arguments.get("app_id").and_then(Value::as_str);
+        let title = arguments.get("title").and_then(Value::as_str);
+        let state = self.live_state()?;
+        let socket = state
+            .sway_sock
+            .clone()
+            .ok_or_else(|| "state has no Sway socket".to_string())?;
+        let client =
+            unbox_platform::sway::SwayClient::connect(socket).map_err(|error| error.to_string())?;
+        match action {
+            "list" => {
+                let windows = client.windows().map_err(|error| error.to_string())?;
+                let windows: Vec<_> = windows
+                    .into_iter()
+                    .filter(|window| matches_window(window, app_id, title))
+                    .collect();
+                Ok(json!({"windows": windows}))
+            }
+            "close" => {
+                if app_id.is_none() && title.is_none() {
+                    return Err("app close needs app_id or title".into());
+                }
+                let windows = client.windows().map_err(|error| error.to_string())?;
+                let mut closed = 0;
+                for window in windows
+                    .iter()
+                    .filter(|window| matches_window(window, app_id, title))
+                {
+                    client
+                        .run(&format!("[con_id={}] kill", window.id.0))
+                        .map_err(|error| error.to_string())?;
+                    closed += 1;
+                }
+                Ok(json!({"closed": closed}))
+            }
+            "launch" => {
+                let command = arguments
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .filter(|command| !command.trim().is_empty())
+                    .ok_or_else(|| "command is required for launch".to_string())?;
+                let existing: Vec<u64> = client
+                    .windows()
+                    .map_err(|error| error.to_string())?
+                    .iter()
+                    .map(|window| window.id.0)
+                    .collect();
+                client.exec(command).map_err(|error| error.to_string())?;
+                let wait = arguments
+                    .get("wait_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(60_000);
+                if wait == 0 {
+                    return Ok(json!({"ok": true, "command": command}));
+                }
+                let deadline = Instant::now() + Duration::from_millis(wait);
+                loop {
+                    let windows = client.windows().map_err(|error| error.to_string())?;
+                    if let Some(window) = windows.iter().find(|window| {
+                        !existing.contains(&window.id.0) && matches_window(window, app_id, title)
+                    }) {
+                        return Ok(json!({"window": window, "existing": false}));
+                    }
+                    if Instant::now() >= deadline {
+                        if let Some(window) = windows
+                            .iter()
+                            .find(|window| matches_window(window, app_id, title))
+                        {
+                            return Ok(json!({"window": window, "existing": true}));
+                        }
+                        return Err("launch_failed: no matching window appeared".into());
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            other => Err(format!("unknown app action: {other}")),
+        }
+    }
+
+    fn observe(&self, arguments: &Value) -> Result<ToolOutput, String> {
+        let app_id = arguments.get("app_id").and_then(Value::as_str);
+        let title = arguments.get("title").and_then(Value::as_str);
+        let state = self.live_state()?;
+        let socket = state
+            .sway_sock
+            .clone()
+            .ok_or_else(|| "state has no Sway socket".to_string())?;
+        let windows = unbox_platform::sway::SwayClient::connect(socket)
+            .map_err(|error| error.to_string())?
+            .windows()
+            .map_err(|error| error.to_string())?;
+        let windows: Vec<_> = windows
+            .into_iter()
+            .filter(|window| matches_window(window, app_id, title))
+            .collect();
+        let mut output = self.screenshot(arguments)?;
+        if let Some(object) = output.text.as_object_mut() {
+            object.insert("windows".into(), json!(windows));
+            object.insert("ax".into(), json!(false));
+        }
+        Ok(output)
     }
 
     fn request_access(&self, arguments: &Value) -> Result<Value, String> {
@@ -646,6 +1072,48 @@ fn render_text(value: &Value) -> String {
     }
 }
 
+fn integer(arguments: &Value, key: &str) -> Result<i32, String> {
+    arguments
+        .get(key)
+        .and_then(Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| format!("{key} is required"))
+}
+
+fn point(arguments: &Value, key: &str) -> Result<(i32, i32), String> {
+    arguments
+        .get(key)
+        .ok_or_else(|| format!("{key} is required"))
+        .and_then(parse_point)
+}
+
+fn parse_point(value: &Value) -> Result<(i32, i32), String> {
+    let array = value
+        .as_array()
+        .ok_or_else(|| "point must be [x, y]".to_string())?;
+    if array.len() != 2 {
+        return Err("point must be [x, y]".into());
+    }
+    let x = array[0]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| "point x is not an integer".to_string())?;
+    let y = array[1]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| "point y is not an integer".to_string())?;
+    Ok((x, y))
+}
+
+fn matches_window(
+    window: &unbox_platform::sway::Window,
+    app_id: Option<&str>,
+    title: Option<&str>,
+) -> bool {
+    app_id.is_none_or(|app_id| window.app_id == app_id)
+        && title.is_none_or(|title| window.title.to_lowercase().contains(&title.to_lowercase()))
+}
+
 fn safe_name(name: &str) -> Result<&str, String> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err("name must be a single file name with no slashes".into());
@@ -721,6 +1189,21 @@ mod tests {
             "screenshot",
             "copy_in",
             "copy_out",
+            "move",
+            "click",
+            "scroll",
+            "drag",
+            "stroke",
+            "type",
+            "key",
+            "hotkey",
+            "releasekeys",
+            "resolution",
+            "clipboard",
+            "guide",
+            "app",
+            "wait",
+            "observe",
         ] {
             assert!(server.tools().get(name).is_some(), "{name} is missing");
         }

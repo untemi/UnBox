@@ -27,7 +27,15 @@ pub fn run() -> anyhow::Result<()> {
             approval.display()
         );
     }
-    for tool in ["bwrap", "sway", "dbus-run-session", "grim"] {
+    for tool in [
+        "bwrap",
+        "sway",
+        "dbus-run-session",
+        "grim",
+        "wtype",
+        "wl-copy",
+        "wl-paste",
+    ] {
         match find_in_path(tool) {
             Some(path) => println!("ok   {tool}: {}", path.display()),
             None => {

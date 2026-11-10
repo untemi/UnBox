@@ -1,8 +1,9 @@
 # UnBox
 
-Rust rewrite of `agent-sandbox`. This is the main UnBox repository. The controller
-slice is working: sandbox lifecycle, Sway control, screenshots, and user-approved
-live grants. Input and accessibility bridges are still placeholders.
+Rust rewrite of `agent-sandbox`. This is the main UnBox repository. The
+controller is working: sandbox lifecycle, Sway control, screenshots, pointer and
+keyboard input, clipboard, and user-approved live grants. The accessibility
+bridge is still a placeholder.
 
 The Python implementation in the `agent-sandbox` repository stays as the reference until each parity gate passes.
 
@@ -15,6 +16,7 @@ Read [docs/PLAN.md](docs/PLAN.md) first. The full set:
 - [Safety](docs/SAFETY.md)
 - [Home access](docs/HOME_ACCESS.md)
 - [Testing](docs/TESTING.md)
+- [MCP tools](docs/MCP.md)
 - [Dependencies](docs/DEPENDENCIES.md)
 
 ## Target layout
@@ -43,8 +45,9 @@ unbox mcp
 
 The workspace uses the six-crate layout. `start`, `stop`, `status`, `exec`,
 `windows`, `shot`, live `read`/`write`/`tmpfs` grants, the GTK4 approval
-dialog, and the first MCP tools work against a real headless Sway. Input and AX
-are not implemented yet. Firefox, Chromium, Electron, and Flatpak are untested.
+dialog, and the MCP control surface work against a real headless Sway. Pointer
+and keyboard input use the sandbox Wayland protocols. AX trees are not
+implemented. Firefox, Chromium, Electron, and Flatpak are untested.
 
 Build the whole workspace so the approval dialog is built next to the CLI:
 
@@ -104,8 +107,18 @@ cargo run -p unbox -- --help
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"review","version":"1"}}}' | cargo run -p unbox -- mcp
 ```
 
-`unbox mcp` exposes sandbox control: `sandbox_start`, `sandbox_stop`,
-`sandbox_status`, `sandbox_exec`, `sandbox_log`, `windows`, `wait_window`,
-`window`, `screenshot`, `copy_in`, `copy_out`, `grants`, and `request_access`.
+`unbox mcp` exposes the sandbox control surface:
+
+- lifecycle: `sandbox_start`, `sandbox_stop`, `sandbox_status`, `resolution`,
+  `sandbox_log`
+- run and apps: `sandbox_exec`, `app`, `windows`, `wait_window`, `wait`,
+  `window`
+- observe: `observe`, `screenshot`
+- input: `move`, `click`, `scroll`, `drag`, `stroke`, `type`, `key`, `hotkey`,
+  `releasekeys`
+- files and clipboard: `copy_in`, `copy_out`, `clipboard`
+- access: `grants`, `request_access`
+- docs: `guide`
+
 Host access is the only user-gated part: `request_access` opens the approval
 dialog and only the user can click Approve.

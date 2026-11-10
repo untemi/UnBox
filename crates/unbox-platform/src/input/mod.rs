@@ -6,4 +6,4 @@ mod pointer;
 pub use error::{Error, Result};
 pub use keyboard::{Keyboard, TextMethod, WaylandKeyboard};
 pub use keymap::Keymap;
-pub use pointer::{Pointer, ScrollDirection, WaylandPointer};
+pub use pointer::{ScrollDirection, WaylandPointer};

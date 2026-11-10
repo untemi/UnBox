@@ -69,8 +69,9 @@ Cover:
 - `windows` output shape
 - `shot` output path and format
 - `grant add`, `grant list`, and `grant revoke` for each mode
-- MCP `sandbox_start`/`stop`, `sandbox_exec`, `windows`, `wait_window`,
-  `window`, `screenshot`, `sandbox_log`, `copy_in`, and `copy_out`
+- MCP lifecycle, resolution, `sandbox_exec`, `app`, `windows`, `wait`,
+  `window`, `observe`, `screenshot`, input, clipboard, log, `copy_in`, and
+  `copy_out`
 - `request_access` records a request and creates no grant in headless mode
 - the approval dialog text names the path, mode, and reason
 - only one approval dialog can be open
@@ -191,12 +192,14 @@ unbox stop
 The same run checked that no sandbox processes remain after `stop`, and that a
 second `start` refuses while a session is running.
 
-The MCP control path was verified in one fresh process: `sandbox_start`,
-`sandbox_exec foot`, `wait_window`, `windows`, `screenshot`, `copy_in`,
-`sandbox_exec` to copy the staged file to `/tmp/out`, `copy_out`,
-`sandbox_log`, `sandbox_stop`, and a final `sandbox_status`. The screenshot
-returned an `image/jpeg` content block, the copied text round-tripped, and no
-processes were left behind.
+The MCP control path was verified in fresh processes: `sandbox_start`,
+`app launch foot`, `wait_window`, `windows`, `observe`, `screenshot`,
+`resolution`, `copy_in`, `sandbox_exec` to copy the staged file to `/tmp/out`,
+`copy_out`, `sandbox_log`, `clipboard` read/write, `type` and `key` into a
+running terminal, pointer `move`/`click`/`scroll`/`drag`/`stroke`,
+`wait window_gone`, `app close`, `sandbox_stop`, and a final `sandbox_status`.
+The screenshot returned an image block at the new resolution, the typed text
+and copied text round-tripped, and no processes were left behind.
 - Confirm the sandbox has no mount capability.
 
 ### Input tests

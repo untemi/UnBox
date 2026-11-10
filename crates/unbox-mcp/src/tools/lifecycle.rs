@@ -73,6 +73,25 @@ pub fn register(registry: &mut ToolRegistry) {
     });
 
     registry.register(ToolSpec {
+        name: "resolution",
+        title: "Set resolution",
+        description: "Change the running sandbox output resolution. Updates the session state.",
+        input_schema: json!({
+            "type": "object",
+            "required": ["value"],
+            "properties": {
+                "value": {"type": "string", "description": "Resolution as WIDTHxHEIGHT."}
+            }
+        }),
+        annotations: ToolAnnotations {
+            title: "Set resolution",
+            read_only_hint: false,
+            destructive_hint: false,
+            open_world_hint: false,
+        },
+    });
+
+    registry.register(ToolSpec {
         name: "sandbox_log",
         title: "Read the sandbox log",
         description: "Return the tail of the sandbox log.",

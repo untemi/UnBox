@@ -21,6 +21,7 @@ use unbox_core::{Error, Grant, Resolution, Result, SessionPaths, SessionState};
 
 use crate::bwrap::{self, SandboxSpec};
 use crate::seccomp;
+use crate::sway::SwayClient;
 
 pub struct StartOptions {
     pub base: PathBuf,
@@ -282,6 +283,29 @@ pub fn stop(base: &Path) -> Result<bool> {
     }
     cleanup(base, &state);
     Ok(true)
+}
+
+pub fn set_resolution(base: &Path, resolution: Resolution) -> Result<SessionState> {
+    let _lock = lock(base)?;
+    let Some(mut state) = load(base)? else {
+        return Err(Error::NoSession("run unbox start".into()));
+    };
+    if !is_alive(&state) {
+        return Err(Error::NoSession(
+            "the recorded session is not running".into(),
+        ));
+    }
+    let socket = state
+        .sway_sock
+        .clone()
+        .ok_or_else(|| Error::Protocol("state has no Sway socket".into()))?;
+    SwayClient::connect(socket)
+        .map_err(|error| Error::Protocol(error.to_string()))?
+        .output_resolution(resolution.width, resolution.height)
+        .map_err(|error| Error::Protocol(error.to_string()))?;
+    state.resolution = resolution;
+    write_state(base, &state)?;
+    Ok(state)
 }
 
 pub fn is_alive(state: &SessionState) -> bool {

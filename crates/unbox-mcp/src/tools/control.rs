@@ -52,5 +52,43 @@ pub fn register(registry: &mut ToolRegistry) {
         },
     });
 
-    // TODO: set_value, clipboard, guide, run.
+    registry.register(ToolSpec {
+        name: "clipboard",
+        title: "Sandbox clipboard",
+        description: "Read or write the sandbox clipboard. The host clipboard is untouched.",
+        input_schema: json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "enum": ["read", "write"]},
+                "text": {"type": "string", "maxLength": 65536, "description": "Text to write. Required for action=write."}
+            }
+        }),
+        annotations: ToolAnnotations {
+            title: "Sandbox clipboard",
+            read_only_hint: false,
+            destructive_hint: false,
+            open_world_hint: false,
+        },
+    });
+
+    registry.register(ToolSpec {
+        name: "guide",
+        title: "Guide",
+        description: "Short usage guidance for targeting, input, screenshots, recovery, or a compact tool reference.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "enum": ["targeting", "input", "screenshots", "recovery", "reference"], "default": "targeting"}
+            }
+        }),
+        annotations: ToolAnnotations {
+            title: "Guide",
+            read_only_hint: true,
+            destructive_hint: false,
+            open_world_hint: false,
+        },
+    });
+
+    // TODO: set_value, run.
 }

@@ -11,14 +11,16 @@ Read them in this order:
 3. [SAFETY.md](SAFETY.md) for the no-unsafe rule, process wrappers, path checks, and approval flow.
 4. [HOME_ACCESS.md](HOME_ACCESS.md) for `read`, `tmpfs`, and `write` grants.
 5. [TESTING.md](TESTING.md) for the test pyramid and parity gates.
-6. [DEPENDENCIES.md](DEPENDENCIES.md) for crates, external tools, and the cargo policy.
+6. [MCP.md](MCP.md) for the full tool surface and schemas.
+7. [DEPENDENCIES.md](DEPENDENCIES.md) for crates, external tools, and the cargo policy.
 
 ## Status
 
 The workspace builds, formats, and tests in the six-crate layout. It starts a
 real headless Sway session, runs apps, lists windows, captures screenshots, and
-applies live `read`, `write`, and `tmpfs` grants. Input and AX are still
-placeholders. FUSE and `unbox-broker` are removed.
+applies live `read`, `write`, and `tmpfs` grants. Pointer and keyboard input
+work over the sandbox Wayland display. AX is still a placeholder. FUSE and
+`unbox-broker` are removed.
 
 The Python implementation in the `agent-sandbox` repository remains the oracle until the Rust parity gates pass.
 

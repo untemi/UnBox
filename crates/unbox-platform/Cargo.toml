@@ -12,3 +12,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 unbox-core.workspace = true
 unbox-sys = { version = "0.1.0", path = "../unbox-sys" }
+wayland-client = "0.31.15"
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }

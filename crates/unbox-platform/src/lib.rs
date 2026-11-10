@@ -5,6 +5,7 @@ pub mod audit;
 pub mod ax;
 pub mod bwrap;
 pub mod capture;
+pub mod clipboard;
 pub mod grants;
 pub mod input;
 pub mod notify;
