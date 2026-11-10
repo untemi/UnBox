@@ -8,9 +8,20 @@ Build the source release and the binary release with:
 
 ```sh
 cargo build --release --workspace --locked
-tar --exclude=target --exclude=.git -czf UnBox-1.0.0-src.tar.gz .
-tar -czf UnBox-1.0.0-x86_64-linux.tar.gz -C target/release unbox unbox-approval
+cd ..
+tar --exclude=UnBox/target --exclude=UnBox/.git \
+  --transform 's,^UnBox,UnBox-1.0.0,' \
+  -czf UnBox-1.0.0-src.tar.gz UnBox
+tar -czf UnBox-1.0.0-x86_64-linux.tar.gz \
+  -C UnBox/target/release unbox unbox-approval
 sha256sum UnBox-1.0.0-src.tar.gz UnBox-1.0.0-x86_64-linux.tar.gz
+```
+
+Release checksums:
+
+```text
+85af6110f0c44c1b4c85e1c8121bf93266db4d2cd64205895989c0615a0bae18  UnBox-1.0.0-src.tar.gz
+a202b5203e1d5440457f7b1a4a5fea5a9af1d5ad31f055d376934a04de57f37b  UnBox-1.0.0-x86_64-linux.tar.gz
 ```
 
 The binary archive contains:
