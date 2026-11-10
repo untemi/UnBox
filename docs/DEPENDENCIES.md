@@ -149,7 +149,8 @@ FUSE is not part of the plan. The live grant path uses kernel bind mounts.
 | `sway` | Headless compositor | None in this project |
 | `dbus-run-session` / `dbus-daemon` | Private bus | None |
 | `at-spi2-core` services | Accessibility | None |
-| `libxkbcommon` | Keymap | Pure Rust XKB, only if chosen |
+| `libxkbcommon` | Keymap for `wtype` | Pure Rust XKB, only if chosen |
+| `libwayland-client` | Sandbox pointer input | Pure Rust backend, deferred |
 | `gtk4` | Approval dialog (`unbox-approval`) | None for the native dialog; zenity is the fallback |
 | `wtype` | Sandbox keyboard input | Rust virtual keyboard, deferred |
 | `wl-copy`, `wl-paste` | Sandbox clipboard | Rust clipboard protocol, deferred |
