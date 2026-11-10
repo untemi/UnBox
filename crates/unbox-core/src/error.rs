@@ -18,6 +18,14 @@ pub enum Error {
     },
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("the user denied the access request")]
+    ApprovalDenied,
+    #[error("the access request timed out")]
+    ApprovalTimedOut,
+    #[error("another approval dialog is already open")]
+    ApprovalBusy,
+    #[error("the approval dialog is unavailable: {0}")]
+    ApprovalUnavailable(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

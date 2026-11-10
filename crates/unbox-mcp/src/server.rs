@@ -2,7 +2,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use unbox_core::{Grant, GrantMode};
+use unbox_core::{Error, Grant, GrantMode};
 use unbox_platform::{approval, audit, grants as live_grants, notify, requests, session};
 
 use crate::protocol::{Request, Response};
@@ -220,25 +220,13 @@ impl Server {
             }));
         }
 
-        let _approval = match requests::try_approval_lock(&self.base) {
-            Ok(Some(lock)) => lock,
-            Ok(None) => {
-                return Ok(json!({
-                    "status": "busy",
-                    "decision": "busy",
-                    "applied": false,
-                    "request": request,
-                    "note": "Another approval dialog is already open.",
-                }));
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-
         let running = session::load(&self.base)
             .map_err(|error| error.to_string())?
             .is_some_and(|state| session::is_alive(&state));
         if !running {
-            approval::no_session();
+            if let Ok(Some(_lock)) = requests::try_approval_lock(&self.base) {
+                approval::no_session();
+            }
             return Ok(json!({
                 "status": "pending",
                 "decision": "no_session",
@@ -248,36 +236,26 @@ impl Server {
             }));
         }
 
-        match approval::ask(&request) {
-            approval::Decision::Approved => {
-                let decision_grant =
-                    Grant::new(grant.path.clone(), mode).map_err(|error| error.to_string())?;
-                match live_grants::add(&self.base, decision_grant) {
-                    Ok(state) => {
-                        let applied = state
-                            .grants
-                            .iter()
-                            .find(|item| item.path == grant.path && item.mode == mode)
-                            .cloned();
-                        request.status = "approved".into();
-                        Ok(json!({
-                            "status": "approved",
-                            "decision": "approved",
-                            "applied": true,
-                            "request": request,
-                            "grant": applied,
-                            "note": "The user clicked Approve in the desktop dialog.",
-                        }))
-                    }
-                    Err(error) => {
-                        let _ = requests::set_status(&self.base, &grant.path, Some(mode), "error");
-                        Err(format!(
-                            "the user approved the request, but the grant failed: {error}"
-                        ))
-                    }
-                }
+        let decision_grant =
+            Grant::new(grant.path.clone(), mode).map_err(|error| error.to_string())?;
+        match live_grants::add_requested(&self.base, decision_grant, reason, &request.id) {
+            Ok(state) => {
+                let applied = state
+                    .grants
+                    .iter()
+                    .find(|item| item.path == grant.path && item.mode == mode)
+                    .cloned();
+                request.status = "approved".into();
+                Ok(json!({
+                    "status": "approved",
+                    "decision": "approved",
+                    "applied": true,
+                    "request": request,
+                    "grant": applied,
+                    "note": "The user clicked Approve in the desktop dialog.",
+                }))
             }
-            approval::Decision::Denied => {
+            Err(Error::ApprovalDenied) => {
                 requests::set_status(&self.base, &grant.path, Some(mode), "denied")
                     .map_err(|error| error.to_string())?;
                 request.status = "denied".into();
@@ -290,7 +268,7 @@ impl Server {
                     "note": "The user clicked Deny in the desktop dialog.",
                 }))
             }
-            approval::Decision::TimedOut => {
+            Err(Error::ApprovalTimedOut) => {
                 requests::set_status(&self.base, &grant.path, Some(mode), "expired")
                     .map_err(|error| error.to_string())?;
                 request.status = "expired".into();
@@ -303,7 +281,14 @@ impl Server {
                     "note": "The approval dialog timed out.",
                 }))
             }
-            approval::Decision::Unavailable(error) => {
+            Err(Error::ApprovalBusy) => Ok(json!({
+                "status": "busy",
+                "decision": "busy",
+                "applied": false,
+                "request": request,
+                "note": "Another approval dialog is already open.",
+            })),
+            Err(Error::ApprovalUnavailable(error)) => {
                 let notified = match notify::access_request(&request) {
                     Ok(()) => true,
                     Err(notify_error) => {
@@ -321,6 +306,12 @@ impl Server {
                         "Could not open the approval dialog: {error}. The request is pending."
                     ),
                 }))
+            }
+            Err(error) => {
+                let _ = requests::set_status(&self.base, &grant.path, Some(mode), "error");
+                Err(format!(
+                    "the user approved the request, but the grant failed: {error}"
+                ))
             }
         }
     }

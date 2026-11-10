@@ -132,20 +132,23 @@ The policy implements this and the tests cover both directions: write over read 
 The agent can request more access at any time while the session is running. The agent cannot approve the request.
 
 1. The agent calls `request_access` with path, mode, and reason.
-2. The MCP records a pending request and opens a modal Approve/Deny dialog on
-   the user's desktop.
-3. The user clicks Approve or Deny. The agent cannot click the dialog and the
-   MCP has no approval argument.
-4. On Approve, the MCP applies the grant to the running session, marks the
-   request `approved`, and the app sees the path without a restart. On Deny,
-   the request becomes `denied` and nothing is mounted.
+2. The MCP records a pending request and spawns the grant helper, which opens a
+   modal Approve/Deny dialog on the user's desktop.
+3. The user clicks Approve or Deny. The MCP has no approval argument.
+4. On Approve, the helper applies the grant to the running session, the MCP
+   marks the request `approved`, and the app sees the path without a restart.
+   On Deny, the request becomes `denied` and nothing is mounted.
 5. The `grants` tool lists the result.
+
+`unbox grant add` and the hidden helper use the same dialog. There is no
+non-interactive CLI or helper apply path. A command can open the dialog, but it
+cannot approve the request.
 
 Only one approval dialog can be open at a time. Pending requests are capped at
 five. If no graphical session is available, the MCP falls back to a desktop
 notification and the pending list.
 
-The CLI remains available for a manual grant:
+The CLI remains available for a manual grant. It also opens the dialog:
 
 ```sh
 unbox grant add PATH --mode MODE

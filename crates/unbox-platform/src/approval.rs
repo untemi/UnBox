@@ -26,6 +26,7 @@ pub enum Decision {
 
 pub fn ask(request: &AccessRequest) -> Decision {
     let text = dialog_text(request);
+    let timeout = approval_timeout();
     let status = Command::new("zenity")
         .arg("--question")
         .arg("--title=UnBox access request")
@@ -35,7 +36,7 @@ pub fn ask(request: &AccessRequest) -> Decision {
         .arg("--ok-label=Approve")
         .arg("--cancel-label=Deny")
         .arg("--width=560")
-        .arg("--timeout=180")
+        .arg(format!("--timeout={timeout}"))
         .arg("--icon=dialog-question")
         .arg(format!("--text={text}"))
         .stdin(Stdio::null())
@@ -52,6 +53,14 @@ pub fn ask(request: &AccessRequest) -> Decision {
         },
         Err(error) => Decision::Unavailable(error.to_string()),
     }
+}
+
+fn approval_timeout() -> u64 {
+    std::env::var("UNBOX_APPROVAL_TIMEOUT")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|value| value.clamp(1, 3600))
+        .unwrap_or(180)
 }
 
 pub fn no_session() {

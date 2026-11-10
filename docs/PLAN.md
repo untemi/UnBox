@@ -20,7 +20,8 @@ The controller slice works on Arch.
 - Live `read`, `write`, and `tmpfs` grants work while an app is running.
   Revoke removes the mount.
 - `request_access` opens a modal Approve/Deny dialog, capped at five pending
-  requests, and has no approval path in MCP.
+  requests, and has no approval path in MCP. The CLI and helper open the same
+  dialog, so there is no silent command apply.
 - The policy fixes and tests for most-specific-wins and component containment
   are in place.
 - Input and AX remain placeholders. Firefox, Chromium, Electron, and Flatpak

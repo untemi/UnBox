@@ -73,6 +73,8 @@ Cover:
 - the approval dialog text names the path, mode, and reason
 - only one approval dialog can be open
 - clicking Approve applies the grant and clicking Deny changes nothing
+- `unbox grant add` without a click times out and applies nothing
+- a direct helper call without a click times out and applies nothing
 - `grant` with a valid and invalid request
 - `doctor` with each missing tool and each version mismatch
 

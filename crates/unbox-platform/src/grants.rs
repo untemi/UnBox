@@ -32,13 +32,21 @@ use crate::requests;
 use crate::session;
 
 pub struct GrantJob {
+    pub base: PathBuf,
     pub sandbox_pid: u32,
     pub sandbox_start: u64,
     pub source: PathBuf,
     pub target: PathBuf,
     pub scratch: PathBuf,
     pub mode: GrantMode,
+    pub reason: String,
+    pub request_id: String,
 }
+
+pub const EXIT_DENIED: i32 = 10;
+pub const EXIT_TIMED_OUT: i32 = 11;
+pub const EXIT_BUSY: i32 = 12;
+pub const EXIT_UNAVAILABLE: i32 = 13;
 
 pub struct DetachJob {
     pub sandbox_pid: u32,
@@ -47,6 +55,15 @@ pub struct DetachJob {
 }
 
 pub fn add(base: &Path, grant: Grant) -> Result<SessionState> {
+    add_requested(base, grant, "manual grant", "manual")
+}
+
+pub fn add_requested(
+    base: &Path,
+    grant: Grant,
+    reason: &str,
+    request_id: &str,
+) -> Result<SessionState> {
     let _lock = session::lock(base)?;
     let Some(mut state) = session::load(base)? else {
         return Err(Error::NoSession("run unbox start".into()));
@@ -95,12 +112,15 @@ pub fn add(base: &Path, grant: Grant) -> Result<SessionState> {
     let (sandbox_pid, sandbox_start) = sandbox_ids(&state)?;
     let scratch = make_scratch()?;
     let job = GrantJob {
+        base: base.to_path_buf(),
         sandbox_pid,
         sandbox_start,
         source: grant.path.clone(),
         target: grant.path.clone(),
         scratch: scratch.clone(),
         mode: grant.mode,
+        reason: reason.to_string(),
+        request_id: request_id.to_string(),
     };
 
     let result = run_add_helper(&job);
@@ -219,7 +239,13 @@ fn run_add_helper(job: &GrantJob) -> Result<()> {
         .arg("--scratch")
         .arg(&job.scratch)
         .arg("--mode")
-        .arg(job.mode.as_str());
+        .arg(job.mode.as_str())
+        .arg("--base")
+        .arg(&job.base)
+        .arg("--reason")
+        .arg(&job.reason)
+        .arg("--request-id")
+        .arg(&job.request_id);
     run_helper(command)
 }
 
@@ -249,16 +275,31 @@ fn run_helper(mut command: Command) -> Result<()> {
         .stdin(Stdio::null())
         .output()
         .map_err(|error| Error::Protocol(format!("could not run the grant helper: {error}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        return Err(Error::Protocol(if detail.is_empty() {
-            format!("grant helper exited with {}", output.status)
-        } else {
-            format!("grant helper failed: {detail}")
-        }));
+    if output.status.success() {
+        return Ok(());
     }
-    Ok(())
+    match output.status.code() {
+        Some(EXIT_DENIED) => return Err(Error::ApprovalDenied),
+        Some(EXIT_TIMED_OUT) => return Err(Error::ApprovalTimedOut),
+        Some(EXIT_BUSY) => return Err(Error::ApprovalBusy),
+        Some(EXIT_UNAVAILABLE) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return Err(Error::ApprovalUnavailable(if detail.is_empty() {
+                "zenity is not available".into()
+            } else {
+                detail.into()
+            }));
+        }
+        _ => {}
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    Err(Error::Protocol(if detail.is_empty() {
+        format!("grant helper exited with {}", output.status)
+    } else {
+        format!("grant helper failed: {detail}")
+    }))
 }
 
 /// Compose and attach one grant. Runs in a child process with no other
@@ -514,7 +555,7 @@ pub fn detach_job(job: &DetachJob) -> Result<()> {
     }
 }
 
-fn validate_job(job: &GrantJob) -> Result<()> {
+pub fn validate_job(job: &GrantJob) -> Result<()> {
     if !session::process_alive(job.sandbox_pid, job.sandbox_start) {
         return Err(Error::NoSession(
             "the sandbox child is no longer running".into(),

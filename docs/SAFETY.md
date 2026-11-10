@@ -211,8 +211,13 @@ Rules:
 
 - The request is a user decision. It opens a modal dialog; it never grants by
   itself.
-- The agent has no approval tool and no approval argument. It cannot click the
-  dialog.
+- The MCP has no approval tool and no approval argument.
+- Every apply path, including `unbox grant add` and the hidden helper, opens the
+  same dialog. There is no silent command path.
+- A GUI dialog is not a boundary against an agent that runs as the same user
+  with a host shell and input access. That agent can synthesize a click, replace
+  a user-owned binary, or signal the dialog. Removing the shell or moving
+  approval to a separate security domain is required for a real boundary.
 - If no graphical session is available, the request falls back to a desktop
   notification and the pending list.
 - Only one approval dialog can be open at a time.
@@ -226,6 +231,29 @@ Rules:
   status is informational; the live mount and the state file are the truth.
 - `unbox grant add` alone is not out of band if the model has a host shell.
 - If the harness gives the model a host shell, no grant system matters.
+
+## Same-UID agents
+
+The approval dialog is a user-experience boundary, not a same-UID security
+boundary. If the agent can run commands as the user, it can also:
+
+- run any `unbox` command, although every apply now opens the dialog;
+- synthesize input with `wtype`, `ydotool`, or `/dev/uinput` and click the
+  dialog;
+- replace a user-owned binary or edit the source before it runs;
+- read the request and state files, and signal the dialog process.
+
+The command path is blocked: no apply command grants without a click. The input
+and binary paths are not blocked by user-space code. To make the dialog
+meaningful, one of these must hold:
+
+- the agent has no host shell, only the MCP tools;
+- the agent runs as a different UID without the Wayland socket, D-Bus session,
+  `input` group, or `/dev/uinput`;
+- approval happens outside the host, such as a phone or hardware token.
+
+If the harness gives the model a host shell as the user, assume the model can
+approve any user-space dialog and can read anything that user can read.
 
 ## Seccomp
 

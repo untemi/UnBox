@@ -1,9 +1,14 @@
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use unbox_core::GrantMode;
-use unbox_platform::grants::{DetachJob, GrantJob};
+use unbox_platform::approval;
+use unbox_platform::grants::{
+    self, DetachJob, EXIT_BUSY, EXIT_DENIED, EXIT_TIMED_OUT, EXIT_UNAVAILABLE, GrantJob,
+};
+use unbox_platform::requests::{self, AccessRequest};
 
 #[derive(Debug, Args)]
 pub struct InternalGrantArgs {
@@ -26,6 +31,12 @@ pub enum InternalGrantAction {
         scratch: PathBuf,
         #[arg(long)]
         mode: String,
+        #[arg(long)]
+        base: PathBuf,
+        #[arg(long, default_value = "manual grant")]
+        reason: String,
+        #[arg(long, default_value = "manual")]
+        request_id: String,
     },
     Remove {
         #[arg(long)]
@@ -46,16 +57,48 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
             target,
             scratch,
             mode,
+            base,
+            reason,
+            request_id,
         } => {
             let mode: GrantMode = mode.parse().context("invalid grant mode")?;
-            unbox_platform::grants::apply_job(&GrantJob {
+            let job = GrantJob {
+                base: base.clone(),
                 sandbox_pid,
                 sandbox_start,
                 source,
                 target,
                 scratch,
                 mode,
-            })?;
+                reason: reason.clone(),
+                request_id: request_id.clone(),
+            };
+            grants::validate_job(&job)?;
+
+            let _approval = match requests::try_approval_lock(&base)? {
+                Some(lock) => lock,
+                None => std::process::exit(EXIT_BUSY),
+            };
+            let request = AccessRequest {
+                id: request_id,
+                time: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0),
+                path: job.target.clone(),
+                mode,
+                reason,
+                status: "pending".into(),
+            };
+            match approval::ask(&request) {
+                approval::Decision::Approved => grants::apply_job(&job)?,
+                approval::Decision::Denied => std::process::exit(EXIT_DENIED),
+                approval::Decision::TimedOut => std::process::exit(EXIT_TIMED_OUT),
+                approval::Decision::Unavailable(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(EXIT_UNAVAILABLE);
+                }
+            }
         }
         InternalGrantAction::Remove {
             sandbox_pid,
