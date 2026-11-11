@@ -8,7 +8,7 @@ UnBox is the only implementation.
 
 ## Status
 
-Version 1.4.1 is implemented on Arch. The current state is tracked in
+Version 1.5.0 is implemented on Arch. The current state is tracked in
 `CHECKLIST.md`.
 
 - The workspace builds, formats, and tests in the six-crate layout.
@@ -29,9 +29,9 @@ Version 1.4.1 is implemented on Arch. The current state is tracked in
   dialog, so there is no silent command apply.
 - The policy fixes and tests for most-specific-wins and component containment
   are in place.
-- Pointer and keyboard input are Rust clients. AX uses the recorded Python
-  AT-SPI sidecar. Firefox, Chromium, Electron, Blender, and Flatpak
-  compatibility is untested.
+- Pointer and keyboard input are Rust clients. AX uses the Rust `atspi`/`zbus`
+  bridge. Chromium exposes a tree with accessibility flags. Blender exposes no
+  tree in Wayland or X11; Flatpak remains app-specific.
 
 ## Verified assumptions
 
@@ -149,8 +149,8 @@ This is a write-mode safety default, not a general deny list. It can be overridd
 | `unbox` | CLI and binary |
 
 - Delete `unbox-broker`. No FUSE.
-- The AX bridge stays a sidecar until the Rust bridge passes parity.
-- The C input helpers stay sidecars until the Rust input path passes parity.
+- The AX bridge is the Rust `atspi`/`zbus` bridge.
+- The C input helpers are removed; input is fully Rust.
 - Use `schemars` for tool schemas.
 - Defer `rmcp`. The hand-rolled JSON-RPC server is enough until the schema freezes.
 
@@ -278,7 +278,8 @@ Scope:
 - Typed errors and stable codes.
 - `unbox mcp` subcommand.
 - The Rust pointer uses the Wayland virtual-pointer protocol. Keyboard input
-  uses `wtype`. The AX bridge remains a sidecar until the Rust bridge.
+  uses the Rust virtual keyboard. The AX bridge is the Rust `atspi`/`zbus`
+  bridge.
 - GUI control and fuzz parity suites run against the Rust binary.
 
 Acceptance gate:
@@ -288,7 +289,7 @@ Acceptance gate:
 - Schemas match or have a recorded intentional difference.
 - The GUI control parity suite passes.
 - The fuzz parity suite passes.
-- Input and AX tests pass through the sidecars.
+- Input and AX tests pass through the Rust clients and bridge.
 - No `pass_env` input surface.
 - Every tool has a negative test for invalid input.
 
@@ -315,7 +316,7 @@ Acceptance gate:
 
 Scope:
 
-- Rust `atspi` and `zbus` bridge, or a recorded decision to keep the AT-SPI sidecar.
+- Rust `atspi` and `zbus` bridge.
 - Tree snapshots, refs, actions, set value, waits, and diffs.
 - Untrusted AX strings and prompt-injection handling.
 
@@ -323,8 +324,7 @@ Acceptance gate:
 
 - The AX parity tests pass.
 - The bridge survives junk clients and abrupt disconnects.
-- The AT-SPI sidecar can be removed without losing behavior.
-- If Rust AT-SPI is not ready, the sidecar decision is recorded with a reason.
+- The Python AT-SPI sidecar is removed without losing behavior.
 
 ### Phase 6: hardening and release prep
 
@@ -374,7 +374,8 @@ A phase is not complete until the relevant parity tests pass against the Rust bi
 
 The smoke parity suite alone is not enough. It makes four CLI calls. The Rust CLI needs its own tests for every command.
 
-Do not delete Python code because the Rust code compiles. Delete it when the parity gate is green.
+The Python AX sidecar and C input helpers are removed. The Rust parity gates
+are green.
 
 ## Versioning
 
@@ -385,7 +386,7 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 | `0.3` | Rust controller under the MCP and live grants |
 | `0.4` | MCP parity |
 | `0.5` | Rust input |
-| `0.6` | Rust AX bridge or a recorded sidecar decision |
+| `0.6` | Rust AX bridge |
 | `0.7` | Hardening, packaging, and release prep |
 | `1.0` | Release gate, security review, compatibility matrix |
 
@@ -425,7 +426,9 @@ Do not delete Python code because the Rust code compiles. Delete it when the par
 - License: MIT OR Apache-2.0.
 - The seccomp policy stays a deny-list with non-native ABIs killed.
 - The larger root hide list stays opt-in behind `hide_system_paths`.
-- The AX bridge stays a Python AT-SPI sidecar behind the typed Rust client.
+- The AX bridge is a Rust `atspi`/`zbus` process behind the typed Rust client.
+- AT-SPI event subscriptions are opt-in with `UNBOX_AX_EVENTS=1`; waits poll by
+  default because some toolkit event marshaling is unsafe.
 - The default root hide list stays `/mnt`, `/media`, and `/run/media`.
 - Keyboard input is a Rust virtual-keyboard client, not `wtype`.
-- The version is 1.4.1, with the 1.0.0 release gate plus the grant and diagnostics improvements.
+- The version is 1.5.0, with the 1.0.0 release gate plus the grant and diagnostics improvements.

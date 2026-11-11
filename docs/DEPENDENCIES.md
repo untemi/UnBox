@@ -63,7 +63,7 @@ Shipped adapters:
   pointer
 - `wayland-scanner` for the virtual-keyboard client, generated at compile time
 - `sha2` for screenshot and click digests
-- Python GI and Atspi for the AX sidecar, with a Rust JSON-line client
+- `atspi` and `zbus` for the Rust AT-SPI bridge, with a JSON-line socket client
 
 `rustix` 1.1.6 has safe wrappers for:
 
@@ -154,7 +154,7 @@ FUSE is not part of the plan. The live grant path uses kernel bind mounts.
 | `import` (ImageMagick) | X11 window screenshots | `grim` window region |
 | `xdotool` | X11 keyboard input | Wayland virtual keyboard |
 | `wl-copy`, `wl-paste` | Sandbox clipboard | None in this release |
-| Python 3, GI, Atspi | AX sidecar | Rust AT-SPI bridge, deferred |
+| `atspi`, `zbus` | Rust AT-SPI bridge | None; in-process crate dependencies |
 | `wayland-scanner` | Generates the virtual-keyboard client | Compile time |
 
 ### Replaced by Rust

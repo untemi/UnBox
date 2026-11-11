@@ -299,8 +299,10 @@ stage inside the sandbox.
 ### AT-SPI
 
 - private D-Bus session
-- Python AT-SPI sidecar behind a typed Rust client. The sidecar decision is recorded in `PLAN.md`.
-- the sidecar stays for 1.0; a Rust AT-SPI bridge is future work
+- Rust `atspi`/`zbus` bridge launched inside the sandbox over a Unix socket
+- the bridge binary is a read-only bind of the current `unbox` executable at
+  `/run/user/<uid>/unbox-bridge`
+- the bridge exposes reads and semantic actions only; it never injects input or opens host files
 
 ### Input
 
@@ -312,7 +314,8 @@ stage inside the sandbox.
 
 The default is blocking std.
 
-- No async runtime in core, CLI, or platform.
+- No general async runtime in core, CLI, or platform. The AX bridge uses
+  `futures-lite`'s `block_on` over `zbus` for its single-request loop.
 - The MCP stdio loop is blocking.
 - Sway events use a dedicated connection or a timed read.
 - Live mount operations run in the host controller, serialized per session.

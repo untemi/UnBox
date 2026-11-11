@@ -2,8 +2,8 @@
 
 ## Scope
 
-Review of the Rust implementation at version 1.4.1: policy, grants, live
-mounts, seccomp, session lifecycle, MCP transport, AX sidecar, input, file
+Review of the Rust implementation at version 1.5.0: policy, grants, live
+mounts, seccomp, session lifecycle, MCP transport, AX bridge, input, file
 tools, clipboard, and the approval dialog.
 
 ## Findings
@@ -21,7 +21,7 @@ in the MCP instructions and the `unbox` skill.
 
 Severity: accepted design limitation for the target threat model.
 
-### The AX sidecar trusts its sandbox peers
+### The AX bridge trusts its sandbox peers
 
 The bridge socket is `0600` and the Rust client verifies the peer uid and pid
 namespace. Any process in the sandbox can still connect to the bridge and ask
@@ -91,5 +91,6 @@ Severity: low.
 
 - A hardware-backed or out-of-band approval channel is needed before claiming
   same-UID isolation.
-- A Rust AT-SPI bridge would remove the Python dependency.
+- The AX bridge is Rust. The external `at-spi2-core` services remain a
+  distribution dependency.
 - GPU and Flatpak paths need a separate review when they are supported.

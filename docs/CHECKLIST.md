@@ -113,12 +113,11 @@ verification command. An unchecked item is not verified on this host.
 
 ## Phase 5: AX bridge
 
-- [x] Recorded decision to keep the Python AT-SPI sidecar instead of a Rust
-  `atspi`/`zbus` bridge.
+- [x] Replaced the Python AT-SPI sidecar with the Rust `atspi`/`zbus` bridge.
 - [x] Tree snapshots, refs, actions, set value, waits, and diffs.
 - [x] Untrusted AX string handling: flatten, truncate, and treat as data.
 - [x] Junk client and abrupt disconnect tests.
-- [x] Sidecar removal is not needed; the decision is recorded.
+- [x] The Python sidecar is removed; no Python runs at runtime.
 - [x] AX parity tests pass.
 
 ## Phase 6: hardening and release prep
@@ -188,12 +187,30 @@ verification command. An unchecked item is not verified on this host.
 ## Third agent feedback pass
 
 - [x] `type delay_ms` with a 12 ms default for keys mode.
-- [x] Blender text fields use clipboard paste automatically in auto mode.
+- [x] Blender auto mode uses keys. Paste is explicit for text fields only.
 - [x] `copy_out` pid priority and all-root fallback for Flatpak namespaces.
 - [x] Screenshot coordinate grid and click crosshair mark.
 - [x] Blender recipe in the skill and MCP guide.
 - [x] Popup and file-dialog guidance for Blender.
 - [x] Save-dialog guidance: target the popup window or press Return.
+
+## Rust AT-SPI bridge
+
+- [x] Replaced the Python sidecar with a Rust `atspi`/`zbus` process.
+- [x] Full tree snapshots with roles, names, text, states, actions, interfaces,
+  bounds, and table metadata.
+- [x] Refs, diffs, focus, click, toggle, expand, collapse, select, set value,
+  set text, waits, and per-request time budgets.
+- [x] The bridge starts with the session so the AT-SPI registry exists before
+  applications launch.
+- [x] Verified with zenity: tree, query bounds, ref click, ref text insertion,
+  selection, and slider `set_value`.
+- [x] Verified with Chromium: tree appears with accessibility flags; observation
+  and pointer clicks are stable; forced ATK text input can abort Chromium.
+- [x] Blender 5.2 Wayland and X11 both return `ax_unavailable`; screenshot
+  fallback still works.
+- [x] Junk clients, bad JSON, oversized requests, and abrupt disconnects pass
+  through the Rust bridge.
 
 ## Fourth agent feedback pass
 

@@ -17,7 +17,6 @@ them across `bin` and `libexec` needs a wrapper or a patch.
 - libxkbcommon and `xkbcli`
 - grim
 - wl-clipboard (`wl-copy`, `wl-paste`)
-- Python 3 with GI and Atspi for the AX sidecar
 - at-spi2-core and the AT-SPI registry
 
 `unbox doctor` checks the tools it can find and reports missing pieces.
@@ -28,15 +27,14 @@ A minimal PKGBUILD:
 
 ```bash
 pkgname=unbox
-pkgver=1.4.1
+pkgver=1.5.0
 pkgrel=1
 pkgdesc="Headless Sway sandbox with user-approved host grants"
 arch=('x86_64')
 url="https://example.invalid/unbox"
 license=('MIT' 'Apache-2.0')
 depends=('bubblewrap' 'sway' 'dbus' 'gtk4' 'libxkbcommon' 'grim'
-         'wl-clipboard' 'xdotool' 'imagemagick' 'python-gobject'
-         'at-spi2-core')
+         'wl-clipboard' 'xdotool' 'imagemagick' 'at-spi2-core')
 makedepends=('rust' 'cargo' 'pkgconf')
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')
@@ -63,8 +61,7 @@ Build dependencies:
 
 ```sh
 sudo apt install build-essential pkg-config libgtk-4-dev libxkbcommon-dev \
-  bubblewrap sway dbus grim wl-clipboard xdotool imagemagick python3-gi \
-  gir1.2-atspi-2.0 at-spi2-core
+  bubblewrap sway dbus grim wl-clipboard xdotool imagemagick at-spi2-core
 ```
 
 Run `cargo build --release --workspace --locked` and install both binaries to

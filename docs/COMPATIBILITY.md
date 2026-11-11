@@ -17,7 +17,6 @@ Tested on Arch Linux with:
 | xkbcli | 1.13.2 |
 | grim | 1.5.0 |
 | wl-clipboard | 2.3.0 |
-| Python GI / Atspi | 2.62.1 |
 
 `unbox doctor` checks the binaries, versions, user namespace access, seccomp
 filter generation, the 32-bit loader, and cgroup v2 controllers.

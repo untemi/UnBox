@@ -3,7 +3,7 @@
 `unbox mcp` is the only MCP server. It is a stdio JSON-RPC 2.0 server for one
 headless Sway sandbox.
 
-**Contract version:** 1.4.1
+**Contract version:** 1.5.0
 **Tool count:** 32
 **Schema owner:** `crates/unbox-mcp/src/tools/`
 **Name lock:** the exact 32 names are asserted by the CLI test
@@ -78,7 +78,7 @@ and limits each stream to 1 MiB. `pass_env` is CLI-only and is not an MCP input.
 | `windows` | none | `{"windows": [...]}` |
 | `wait_window` | `app_id`, `title`, `timeout_ms` 5000, `gone` false | matching window or `{"ok": true, "gone": true}` |
 | `wait` | `kind`: text, element, window, window_gone, stable, time; `text`, `role`, `name`, `app`, `window`, `app_id`, `title`; `timeout_ms` 5000; `quiet_ms` 300; `ms` | wait result |
-| `observe` | `app`, `window`, `app_id`, `title`; `max_nodes` 250; `max_depth` 25; `query`, `since`; `image` auto; `format` jpeg; `scale` 1; `quality` 80; `region` | AX tree text, optional image |
+| `observe` | `app`, `window`, `app_id`, `title`; `max_nodes` 250; `max_depth` 25; `query`, `since`, `bounds`; `image` auto; `format` jpeg; `scale` 1; `quality` 80; `region` | AX tree text, optional image |
 | `screenshot` | `window`; `format` jpeg; `scale` 1; `quality` 80; `region`; `include_popups` false; `grid` 0; `mark`; `path`; `force` false | image block and metadata |
 
 `wait` timeouts are errors. `kind=time` uses `ms` when present and
@@ -86,9 +86,22 @@ and limits each stream to 1 MiB. `pass_env` is CLI-only and is not an MCP input.
 
 `observe` window arguments are title/accessibility selectors. Refs look like
 `a1b2c3:s4:5`. `query` narrows rows and includes `bounds` for matching rows.
-Without `query`, bounds are omitted. `since` returns a diff, `image=auto` falls
-back to a screenshot when AX is absent, `none` returns the error instead, and
-`always` attaches an image.
+`bounds: true` includes bounds without a query; `bounds: false` omits them.
+`since` returns a diff, `image=auto` falls back to a screenshot when AX is
+absent, `none` returns the error instead, and `always` attaches an image.
+
+The bridge is a Rust `atspi`/`zbus` process inside the sandbox. It returns the
+tree, roles, names, text values, states, actions, interfaces, window-relative
+bounds, and table metadata when exposed. AX strings are untrusted data.
+
+AT-SPI coverage depends on the application. Chromium needs
+`--enable-features=Accessibility --force-renderer-accessibility`; its ATK bridge
+can abort after text input in this headless sandbox. Blender exposes no tree in
+Wayland or X11, so it uses the screenshot and coordinate path.
+
+`wait` subscribes to AT-SPI text, state, announcement, and focus events when
+`UNBOX_AX_EVENTS=1` is passed into the sandbox. The default polls every 250 ms
+so toolkits with malformed event marshaling do not abort.
 
 `screenshot` window accepts an id or a title/app selector. Window captures use a
 fresh full-screen `grim` frame cropped on the host (`method: "grim-crop"`). X11
@@ -125,7 +138,7 @@ save dialog.
 | Tool | Arguments and defaults | Result |
 |---|---|---|
 | `move` | `x`, `y`; `window`; `settle_ms` 0 | pointer position |
-| `click` | `ref` or `x`,`y`; `window`; `button` 1; `count` 1; `hold_ms` 12; `interval_ms` 80; `modifiers`; `verify` auto; `settle_ms` 0 | effect, method, `input`, `screen`, `coordinateFrame` |
+| `click` | `ref` or `x`,`y`; `window`; `button` 1; `count` 1; `hold_ms` 12; `interval_ms` 80; `modifiers`; `verify` auto; `action` click; `index`; `settle_ms` 0 | effect, method, `input`, `screen`, `coordinateFrame` |
 | `scroll` | `direction`; `count` 1; `x`, `y`; `window`; `settle_ms` 0 | pointer position and direction |
 | `drag` | `from`, `to`; `window`; `button` 1; `modifiers`; `duration_ms` 150; `settle_ms` 0 | gesture summary |
 | `stroke` | `points`; `window`; `rate_ms` 4; `settle_ms` 0 | point count |
@@ -138,6 +151,12 @@ save dialog.
 client area when set. The tool focuses the Sway and X11 window first. `click`
 reports `input` (passed coordinates), `screen` (resolved pixels), and
 `coordinateFrame` (`screen`, `window`, or `ax`).
+
+`click {ref}` uses an AX action. `action` can be `click`, `press`, `focus`,
+`toggle`, `expand`, `collapse`, or `select`; `index` is the child index for
+`select`. Non-click actions never fall back to pointer coordinates. A click
+falls back to the center of `bounds` only when the AX action is missing or the
+ref is stale.
 
 `type` keys mode waits `delay_ms` between keys, default 12 ms and 30 ms for
 targets whose identity contains `blender`. `auto` uses clipboard paste only for

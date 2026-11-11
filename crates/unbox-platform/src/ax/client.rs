@@ -118,7 +118,3 @@ impl AxClient {
         self.call(&json!({"cmd": "windows"}))
     }
 }
-
-pub fn expected_uid() -> u32 {
-    getuid().as_raw()
-}

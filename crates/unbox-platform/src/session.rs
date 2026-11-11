@@ -253,6 +253,11 @@ pub fn start(options: &StartOptions) -> Result<SessionState> {
         let _ = fs::remove_dir_all(&work);
         return Err(error);
     }
+    // Start the AX bridge before user applications. Some toolkits only embed
+    // their accessibility tree if the AT-SPI registry is already present.
+    if let Err(error) = crate::ax::ensure(&state) {
+        eprintln!("warning: accessibility bridge did not start: {error}");
+    }
     Ok(state)
 }
 

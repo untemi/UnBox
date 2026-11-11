@@ -110,7 +110,15 @@ Cover:
 
 The GUI control and fuzz parity suites are the primary protocol tests. They run against the Rust MCP binary path.
 
-Input is fully Rust: a virtual pointer and a virtual keyboard with an embedded US keymap. AX uses a Python AT-SPI sidecar behind a Rust client.
+Input is fully Rust: a virtual pointer and a virtual keyboard with an embedded US keymap. AX uses the Rust `atspi`/`zbus` bridge behind a Rust JSON-line client.
+
+The AX bridge is verified with zenity (tree, bounds, click, text insertion,
+selection, slider value) and Chromium with
+`--enable-features=Accessibility --force-renderer-accessibility` (tree and
+pointer clicks). Blender 5.2 exposes no tree in Wayland or X11; both `observe`
+calls return `ax_unavailable` and fall back to screenshots. Chromium's ATK
+bridge can abort after text input in the headless sandbox; that is an
+application bug, not a bridge failure.
 
 ### Security tests
 
@@ -278,23 +286,17 @@ Track:
 - file read and write latency through a live grant
 - FUSE is not benchmarked because it is not used
 
-The Rust implementation should meet or beat the current Python numbers on the same host. Record the host, resolution, GPU mode, and Sway version with every result.
+The Rust implementation should meet or beat the recorded baseline numbers on
+the same host. Record the host, resolution, GPU mode, and Sway version with
+every result.
 
-## Parity with Python
+## Parity baseline
 
-The parity suites are regression tests.
+The parity suites are regression tests. They run against the Rust binary:
 
-During Phase 1:
-
-- run the smoke suite against the Rust CLI
-- add CLI tests for the gaps
-- keep the Python CLI available for comparison
-
-During Phase 2:
-
-- keep the existing MCP front end during the transition
-- route lifecycle, windows, and grants to the Rust controller
-- test live grants through the existing MCP tools
+- CLI tests for every command
+- MCP lifecycle, windows, grants, input, screenshots, files, and AX
+- live grants through the existing MCP tools
 
 Completed against the Rust binary:
 
@@ -304,7 +306,7 @@ Completed against the Rust binary:
 - Rust `mcp_parity`, `input_parity`, `ax_bridge`, `live_grants`, `escape`,
   `cli`, and `seccomp_32bit` integration tests
 
-Recorded differences are listed in `CHECKLIST.md`. The old C helpers are not used. The AX sidecar remains because a Rust AT-SPI bridge was not required for parity.
+Recorded differences are listed in `CHECKLIST.md`. The old C helpers are not used. The AX bridge is Rust and uses `atspi`/`zbus`; the Python sidecar is removed.
 
 ## Test matrix
 
@@ -394,7 +396,7 @@ A phase is complete when:
 - its black-box tests pass
 - its negative tests pass
 - `cargo fmt --check`, `cargo clippy`, and `cargo test --workspace` pass
-- the Python parity suite passes
+- the MCP parity suite passes
 - no first-party `unsafe` is present
 - the docs match the behavior
 

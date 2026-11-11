@@ -294,7 +294,7 @@ mount any host path that user can read into the sandbox.
 - The Rust keyboard and pointer clients connect to the sandbox `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY`.
 - `clipboard` uses `wl-copy` and `wl-paste` on the sandbox display.
 - The host pointer, keyboard, and clipboard are not touched.
-- AX observation uses the Python AT-SPI sidecar. If a window has no tree, `observe` falls back to a screenshot.
+- AX observation uses the Rust AT-SPI bridge. If a window has no tree, `observe` falls back to a screenshot.
 
 ## Seccomp
 

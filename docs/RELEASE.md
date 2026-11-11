@@ -1,6 +1,6 @@
-# Release 1.4.1
+# Release 1.5.0
 
-UnBox 1.4.1 is the 1.0.0 release gate plus the runtime, input, and grant
+UnBox 1.5.0 is the 1.0.0 release gate plus the runtime, input, grant, and
 improvements reported by the first GUI control run.
 
 ## Artifacts
@@ -11,11 +11,11 @@ Build the source release and the binary release with:
 cargo build --release --workspace --locked
 cd ..
 tar --exclude=UnBox/target --exclude=UnBox/.git \
-  --transform 's,^UnBox,UnBox-1.4.1,' \
-  -czf UnBox-1.4.1-src.tar.gz UnBox
-tar -czf UnBox-1.4.1-x86_64-linux.tar.gz \
+  --transform 's,^UnBox,UnBox-1.5.0,' \
+  -czf UnBox-1.5.0-src.tar.gz UnBox
+tar -czf UnBox-1.5.0-x86_64-linux.tar.gz \
   -C UnBox/target/release unbox unbox-approval
-sha256sum UnBox-1.4.1-src.tar.gz UnBox-1.4.1-x86_64-linux.tar.gz
+sha256sum UnBox-1.5.0-src.tar.gz UnBox-1.5.0-x86_64-linux.tar.gz
 ```
 
 Checksums are published next to the artifacts in `SHA256SUMS`.
@@ -26,6 +26,20 @@ The binary archive contains:
 - `unbox-approval`
 
 Install both in the same directory.
+
+## Changes since 1.4.1
+
+- The Python AT-SPI sidecar is replaced by a Rust `atspi`/`zbus` bridge that
+  runs inside the sandbox.
+- Snapshots include the full tree, states, action names, interfaces, bounds,
+  and table metadata when the application exposes it.
+- AX actions add focus, toggle, expand, collapse, select, text selection,
+  scrolling, and named actions. `click` accepts `action` and `index`.
+- Waits wake on AT-SPI events and stay bounded by a snapshot time budget.
+- Snapshot refs, diffs, windows, bounds, and set value/text keep the same
+  JSON-line contract.
+- Blender 5.2 still exposes no AT-SPI tree in Wayland or X11; the bridge
+  returns `ax_unavailable` and `observe` falls back to a screenshot.
 
 ## Changes since 1.4.0
 
@@ -91,7 +105,7 @@ Install both in the same directory.
   `mcp`.
 - Static and live `read`, `write`, and `tmpfs` grants.
 - User-only approval through `unbox-approval` or zenity.
-- AX observation and refs through the Python AT-SPI sidecar.
+- AX observation and refs through the Rust AT-SPI bridge.
 - Rust virtual pointer and keyboard.
 - Clipboard, file staging, copy-out from app namespaces, screenshots, regions,
   batching, and waits.

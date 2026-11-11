@@ -19,7 +19,7 @@ Read them in this order:
 The workspace builds, formats, and tests in the six-crate layout. It starts a
 real headless Sway session, runs apps, lists windows, captures screenshots, and
 applies live `read`, `write`, and `tmpfs` grants. Pointer and keyboard input
-work over the sandbox Wayland display, and AX uses the Python AT-SPI sidecar. FUSE and
+work over the sandbox Wayland display, and AX uses the Rust AT-SPI bridge. FUSE and
 `unbox-broker` are removed.
 
 UnBox is the only implementation.

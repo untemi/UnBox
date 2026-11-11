@@ -91,9 +91,8 @@ fn bridge_survives_bad_json_and_abrupt_disconnects() {
     if !available("bwrap", &["--version"])
         || !available("sway", &["--version"])
         || !available("zenity", &["--version"])
-        || !available("python3", &["--version"])
     {
-        eprintln!("skipping: bwrap, sway, zenity, or python3 is unavailable");
+        eprintln!("skipping: bwrap, sway, or zenity is unavailable");
         return;
     }
     let base = base();

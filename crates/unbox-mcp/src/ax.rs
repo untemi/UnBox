@@ -116,6 +116,79 @@ pub fn render(response: &Value) -> String {
                 extras.push(format!("bounds={}", values.join(",")));
             }
         }
+        if let Some(states) = row.get("states").and_then(Value::as_array) {
+            let states: Vec<&str> = states
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|state| {
+                    matches!(
+                        *state,
+                        "checked"
+                            | "selected"
+                            | "expanded"
+                            | "collapsed"
+                            | "focused"
+                            | "active"
+                            | "pressed"
+                            | "busy"
+                            | "editable"
+                            | "invalid-entry"
+                            | "required"
+                            | "read-only"
+                            | "modal"
+                            | "is-default"
+                    )
+                })
+                .take(6)
+                .collect();
+            if !states.is_empty() {
+                extras.push(format!("state={}", states.join(",")));
+            }
+        }
+        if let Some(interfaces) = row.get("interfaces").and_then(Value::as_array) {
+            let caps: Vec<&str> = interfaces
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|name| {
+                    !matches!(
+                        *name,
+                        "accessible"
+                            | "component"
+                            | "action"
+                            | "text"
+                            | "application"
+                            | "hypertext"
+                            | "hyperlink"
+                            | "cache"
+                            | "socket"
+                    )
+                })
+                .take(6)
+                .collect();
+            if !caps.is_empty() {
+                extras.push(format!("caps={}", caps.join(",")));
+            }
+        }
+        if let Some(cell) = row.get("cell").and_then(Value::as_array) {
+            let values: Vec<String> = cell
+                .iter()
+                .filter_map(Value::as_i64)
+                .map(|value| value.to_string())
+                .collect();
+            if values.len() == 4 {
+                extras.push(format!("cell={}", values.join(",")));
+            }
+        }
+        if let Some(grid) = row.get("grid").and_then(Value::as_array) {
+            let values: Vec<String> = grid
+                .iter()
+                .filter_map(Value::as_i64)
+                .map(|value| value.to_string())
+                .collect();
+            if values.len() == 2 {
+                extras.push(format!("grid={}x{}", values[0], values[1]));
+            }
+        }
         let suffix = if extras.is_empty() {
             String::new()
         } else {

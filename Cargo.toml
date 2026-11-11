@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.4.1"
+version = "1.5.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -20,10 +20,10 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-unbox-core = { version = "1.4.1", path = "crates/unbox-core" }
-unbox-platform = { version = "1.4.1", path = "crates/unbox-platform" }
-unbox-sys = { version = "1.4.1", path = "crates/unbox-sys" }
-unbox-mcp = { version = "1.4.1", path = "crates/unbox-mcp" }
+unbox-core = { version = "1.5.0", path = "crates/unbox-core" }
+unbox-platform = { version = "1.5.0", path = "crates/unbox-platform" }
+unbox-sys = { version = "1.5.0", path = "crates/unbox-sys" }
+unbox-mcp = { version = "1.5.0", path = "crates/unbox-mcp" }
 
 [profile.release]
 lto = "thin"

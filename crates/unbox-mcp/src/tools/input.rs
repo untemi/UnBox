@@ -58,6 +58,8 @@ pub fn register(registry: &mut ToolRegistry) {
                 "interval_ms": {"type": "integer", "minimum": 10, "maximum": 1000, "default": 80},
                 "modifiers": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Modifiers to hold, such as ctrl+shift."},
                 "verify": {"type": "string", "enum": ["auto", "none", "pixels", "window"], "default": "auto"},
+                "action": {"type": "string", "enum": ["click", "press", "focus", "toggle", "expand", "collapse", "select"], "default": "click", "description": "AX action for a ref. Non-click actions do not fall back to pointer coordinates."},
+                "index": {"type": "integer", "description": "Child index for action=select."},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
             }
         }),

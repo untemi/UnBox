@@ -92,6 +92,14 @@ pub fn build(spec: &SandboxSpec<'_>) -> Result<Vec<String>> {
     push(&mut args, spec.run.display().to_string());
     push(&mut args, format!("/run/user/{uid}"));
 
+    // The AX bridge runs inside the sandbox. Bind the current executable so it
+    // does not depend on the caller's working tree being visible.
+    if let Ok(executable) = std::env::current_exe() {
+        push(&mut args, "--ro-bind");
+        push(&mut args, executable.display().to_string());
+        push(&mut args, format!("/run/user/{uid}/unbox-bridge"));
+    }
+
     if spec.seccomp {
         push(&mut args, "--seccomp");
         push(&mut args, "3");

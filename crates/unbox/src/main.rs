@@ -23,6 +23,8 @@ enum Command {
     Grant(commands::grant::GrantArgs),
     #[command(name = "internal-grant", hide = true)]
     InternalGrant(commands::internal_grant::InternalGrantArgs),
+    #[command(name = "internal-axbridge", hide = true)]
+    InternalAxbridge(commands::internal_axbridge::InternalAxbridgeArgs),
     Doctor,
     Mcp,
 }
@@ -39,6 +41,7 @@ fn main() -> anyhow::Result<()> {
         Command::Shot(args) => commands::shot::run(args),
         Command::Grant(args) => commands::grant::run(args),
         Command::InternalGrant(args) => commands::internal_grant::run(args),
+        Command::InternalAxbridge(args) => commands::internal_axbridge::run(args),
         Command::Doctor => commands::doctor::run(),
         Command::Mcp => {
             unbox_mcp::run_stdio()?;

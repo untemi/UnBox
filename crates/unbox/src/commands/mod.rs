@@ -5,6 +5,7 @@ use unbox_core::SessionState;
 pub mod doctor;
 pub mod exec;
 pub mod grant;
+pub mod internal_axbridge;
 pub mod internal_grant;
 pub mod restart;
 pub mod shot;

@@ -18,6 +18,7 @@ pub fn register(registry: &mut ToolRegistry) {
                 "max_depth": {"type": "integer", "minimum": 1, "maximum": 25, "default": 25},
                 "query": {"type": "string", "description": "Only keep rows whose name, value, or role contains this text."},
                 "since": {"type": "string", "description": "Previous snapshot id. Returns a diff when it matches the same window."},
+                "bounds": {"type": "boolean", "description": "Include window-relative bounds for rows. Defaults to true when query is set."},
                 "image": {"type": "string", "enum": ["auto", "none", "always"], "default": "auto", "description": "auto falls back to a screenshot when AX is unavailable; none errors; always attaches an image."},
                 "format": {"type": "string", "enum": ["jpeg", "png"], "default": "jpeg"},
                 "scale": {"type": "number", "minimum": 0.1, "maximum": 4.0, "default": 1.0},

@@ -103,7 +103,7 @@ pub fn is_infrastructure(pid: u32) -> bool {
         || command.contains("sway")
         || command.contains("dbus-daemon")
         || command.contains("dbus-run-session")
-        || command.contains("axbridge.py")
+        || command.contains("internal-axbridge")
         || command.contains("xdg-dbus-proxy")
 }
 
