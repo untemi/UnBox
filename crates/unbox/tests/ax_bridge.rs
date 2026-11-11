@@ -157,6 +157,38 @@ fn bridge_survives_bad_json_and_abrupt_disconnects() {
     );
     drop(third);
 
+    let mut fourth = connect(&socket);
+    fourth
+        .write_all(
+            b"{\"cmd\":\"snapshot\",\"window\":\"AX Junk\",\"query\":\"Value\",\"bounds\":true}\n",
+        )
+        .unwrap();
+    fourth.flush().unwrap();
+    let response = line(&fourth);
+    assert_eq!(response["ok"], true, "bounds snapshot: {response}");
+    let row = response["rows"]
+        .as_array()
+        .and_then(|rows| rows.first())
+        .expect("bounds row");
+    assert!(
+        row["bounds"]
+            .as_array()
+            .is_some_and(|bounds| bounds.len() == 4),
+        "bounds row: {row}"
+    );
+    fourth
+        .write_all(b"{\"cmd\":\"action\",\"ref\":\"stale\",\"action\":\"click\"}\n")
+        .unwrap();
+    fourth.flush().unwrap();
+    let response = line(&fourth);
+    assert_eq!(response["ok"], false);
+    assert!(
+        response["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("stale_ref"))
+    );
+    drop(fourth);
+
     let _ = run(&["stop"], &base);
     let _ = fs::remove_dir_all(base);
 }
