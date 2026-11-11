@@ -3,7 +3,7 @@
 `unbox mcp` is the only MCP server. It is a stdio JSON-RPC 2.0 server for one
 headless Sway sandbox.
 
-**Contract version:** 1.5.1
+**Contract version:** 1.6.0
 **Tool count:** 32
 **Schema owner:** `crates/unbox-mcp/src/tools/`
 **Name lock:** the exact 32 names are asserted by the CLI test
@@ -57,7 +57,7 @@ custom namespace helper. See `SAFETY.md`.
 | Tool | Arguments and defaults | Result |
 |---|---|---|
 | `sandbox_status` | none | running, stale, session id, pids, resolution, flags, grants, pointer, focus, paths |
-| `sandbox_start` | `res` default `1920x1080`; `gpu` false; `net` false; `allow_32bit` false; `strict_home` false; `hide_system_paths` false | session state, `attached: true` when reusing a compatible session |
+| `sandbox_start` | `res` default `1920x1080`; `gpu` true; `net` false; `allow_32bit` false; `strict_home` false; `hide_system_paths` false | session state, `attached: true` when reusing a compatible session |
 | `sandbox_attach` | none | running session state or `no_session` |
 | `sandbox_restart` | all start flags optional | session state, `restarted: true`, `grantsPreserved` |
 | `sandbox_stop` | none | `{"stopped": bool}` |
@@ -65,8 +65,13 @@ custom namespace helper. See `SAFETY.md`.
 | `sandbox_exec` | `command`; `capture` false; `timeout_ms` 30000, range 100 to 300000 | acknowledgement, or `stdout`, `stderr`, `exitCode`, `timedOut` |
 | `sandbox_log` | `lines` 200, range 1 to 2000 | `{"path", "text"}` |
 
-`start` attaches only when resolution, `gpu`, and `net` match. A mismatch returns
-`already_running`. `restart` preserves grants and never adds a path.
+`gpu` is on by default when a usable `/dev/dri` node is present. If no usable
+node exists, the session falls back to `pixman` and llvmpipe. Set `gpu: false`
+to force CPU mode.
+
+`start` attaches only when resolution and `net` match. An explicit `gpu` value
+must also match; omitting `gpu` attaches to the running session. A mismatch
+returns `already_running`. `restart` preserves grants and never adds a path.
 
 `exec` uses a shell. `capture: true` waits, stops the command with `timeout`,
 and limits each stream to 1 MiB. `pass_env` is CLI-only and is not an MCP input.

@@ -370,7 +370,15 @@ impl Server {
             .parse::<Resolution>()
             .map_err(|error| error.to_string())?;
         let pass_env = Vec::new();
-        let gpu = bool_arg(arguments, "gpu", false)?;
+        let gpu_request = match arguments.get("gpu") {
+            Some(value) => Some(
+                value
+                    .as_bool()
+                    .ok_or_else(|| "gpu must be a boolean".to_string())?,
+            ),
+            None => None,
+        };
+        let gpu = gpu_request.unwrap_or(true);
         let net = bool_arg(arguments, "net", false)?;
         if let Some(existing) = session::load(&self.base).map_err(|error| error.to_string())?
             && session::is_alive(&existing)
@@ -381,7 +389,9 @@ impl Server {
                     existing.resolution
                 ));
             }
-            if existing.gpu != gpu {
+            if let Some(gpu) = gpu_request
+                && existing.gpu != gpu
+            {
                 return Err(format!(
                     "already_running: session gpu={}; call sandbox_stop first",
                     existing.gpu

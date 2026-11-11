@@ -2,7 +2,7 @@
 
 ## Scope
 
-Review of the Rust implementation at version 1.5.1: policy, grants, live
+Review of the Rust implementation at version 1.6.0: policy, grants, live
 mounts, seccomp, session lifecycle, MCP transport, AX bridge, input, file
 tools, clipboard, and the approval dialog.
 
@@ -93,4 +93,8 @@ Severity: low.
   same-UID isolation.
 - The AX bridge is Rust. The external `at-spi2-core` services remain a
   distribution dependency.
-- GPU and Flatpak paths need a separate review when they are supported.
+- GPU mode is on by default when a usable DRM node exists. Sandbox apps get
+  direct `/dev/dri` access, equivalent to Flatpak `--device=dri`. There is no
+  GPU virtualization or VRAM isolation. This is accepted for the target threat
+  model. Set `gpu: false` for CPU-only sessions.
+- Flatpak paths still need a separate review when they are supported.

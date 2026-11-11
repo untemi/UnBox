@@ -141,6 +141,11 @@ pub fn start(options: &StartOptions) -> Result<SessionState> {
         .map_err(|source| io_error(&options.base, source))?;
     drop(filter_writer);
 
+    let gpu = options.gpu && crate::gpu::available();
+    if options.gpu && !gpu {
+        eprintln!("warning: /dev/dri is not usable; starting with the CPU renderer");
+    }
+
     let args = bwrap::build(&SandboxSpec {
         home: &home,
         run: &run,
@@ -148,7 +153,7 @@ pub fn start(options: &StartOptions) -> Result<SessionState> {
         input: &in_root,
         harness: &harness,
         resolution: options.resolution,
-        gpu: options.gpu,
+        gpu,
         net: options.net,
         pass_env: &options.pass_env,
         grants: &grants,
@@ -228,7 +233,7 @@ pub fn start(options: &StartOptions) -> Result<SessionState> {
         sandbox_pid_start: Some(sandbox_pid_start),
         cgroup: None,
         resolution: options.resolution,
-        gpu: options.gpu,
+        gpu,
         net: options.net,
         allow_32bit: options.allow_32bit,
         strict_home: options.strict_home,

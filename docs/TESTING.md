@@ -112,6 +112,10 @@ The GUI control and fuzz parity suites are the primary protocol tests. They run 
 
 Input is fully Rust: a virtual pointer and a virtual keyboard with an embedded US keymap. AX uses the Rust `atspi`/`zbus` bridge behind a Rust JSON-line client.
 
+GPU passthrough is on by default when a usable `/dev/dri` node is present. The
+suite starts CPU-only when no node is usable and GPU-enabled when one is. Set
+`gpu: false` to force CPU mode.
+
 The AX bridge is verified with zenity (tree, bounds, click, text insertion,
 selection, slider value) and Chromium with accessibility flags (tree and
 pointer clicks). A canvas benchmark exposes no tree in Wayland or X11; both

@@ -129,6 +129,10 @@ verification command. An unchecked item is not verified on this host.
 - [x] Escape suite.
 - [x] Clean-install simulation from a temp prefix.
 - [x] Compatibility matrix for Sway, bubblewrap, Flatpak, and GPU.
+- [x] GPU passthrough is on by default when `/dev/dri` is usable.
+- [x] CPU fallback uses `pixman` and llvmpipe when no usable DRM node exists.
+- [x] GPU smoke: Vulkan and EGL use Intel Iris Xe, and a 320x240 EEVEE render
+  completed.
 - [x] CI on stable Rust and two distributions.
 - [x] `cargo-audit` and `cargo-deny` pass; CI also scans for `unsafe` outside `unbox-sys`.
 - [x] License decision and files.
@@ -147,7 +151,6 @@ verification command. An unchecked item is not verified on this host.
 - Native-Wayland virtual-keyboard shortcuts in canvas apps; use
   `display: "x11"`.
 - Firefox, Electron, and other Flatpak apps.
-- GPU mode and `/dev/dri`.
 - Overlay on btrfs, xfs, encrypted, and network filesystems.
 - Multi-monitor and multi-seat.
 - A second physical machine and a second distribution. CI covers Arch and

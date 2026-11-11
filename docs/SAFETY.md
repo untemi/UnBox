@@ -295,6 +295,9 @@ mount any host path that user can read into the sandbox.
 - `clipboard` uses `wl-copy` and `wl-paste` on the sandbox display.
 - The host pointer, keyboard, and clipboard are not touched.
 - AX observation uses the Rust AT-SPI bridge. If a window has no tree, `observe` falls back to a screenshot.
+- GPU mode is on by default when a usable `/dev/dri` node is present. Sandbox
+  apps get direct DRM access, not a virtualized GPU. Set `gpu: false` for a
+  CPU-only session.
 
 ## Seccomp
 

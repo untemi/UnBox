@@ -49,6 +49,9 @@ filter generation, the 32-bit loader, and cgroup v2 controllers.
 - X11 window metadata (`x11_id`, class, instance) and app matching by class or
   title when `app_id` is empty.
 - No orphan processes after stop.
+- GPU mode on Intel Iris Xe: `/dev/dri` bind, `WLR_RENDERER=gles2`, Vulkan and
+  EGL use the Intel Mesa driver, and a 320x240 EEVEE render completed.
+- CPU fallback when `/dev/dri` is absent: `WLR_RENDERER=pixman` and llvmpipe.
 
 ## Not verified
 
@@ -56,7 +59,6 @@ filter generation, the 32-bit loader, and cgroup v2 controllers.
 - Native-Wayland virtual-keyboard shortcuts in canvas apps. Use
   `display: "x11"`.
 - A complete canvas app workflow.
-- GPU mode and `/dev/dri`.
 - Overlay on btrfs, xfs, encrypted, and network filesystems.
 - A live grant whose host file is replaced or renamed outside the sandbox.
 - x32 binaries. x32 is always killed.

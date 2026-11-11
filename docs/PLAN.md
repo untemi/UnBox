@@ -8,7 +8,7 @@ UnBox is the only implementation.
 
 ## Status
 
-Version 1.5.1 is implemented on Arch. The current state is tracked in
+Version 1.6.0 is implemented on Arch. The current state is tracked in
 `CHECKLIST.md`.
 
 - The workspace builds, formats, and tests in the six-crate layout.
@@ -431,4 +431,6 @@ are green.
   default because some toolkit event marshaling is unsafe.
 - The default root hide list stays `/mnt`, `/media`, and `/run/media`.
 - Keyboard input is a Rust virtual-keyboard client, not `wtype`.
-- The version is 1.5.1, with the 1.0.0 release gate plus the grant and diagnostics improvements.
+- GPU passthrough is on by default when a usable DRM node is present.
+  `--no-gpu` or `gpu: false` forces the CPU renderer.
+- The version is 1.6.0, with the 1.0.0 release gate plus the grant and diagnostics improvements.

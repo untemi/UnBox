@@ -27,7 +27,7 @@ A minimal PKGBUILD:
 
 ```bash
 pkgname=unbox
-pkgver=1.5.1
+pkgver=1.6.0
 pkgrel=1
 pkgdesc="Headless Sway sandbox with user-approved host grants"
 arch=('x86_64')

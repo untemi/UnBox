@@ -24,7 +24,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "type": "object",
             "properties": {
                 "res": {"type": "string", "description": "Resolution as WIDTHxHEIGHT.", "default": "1920x1080"},
-                "gpu": {"type": "boolean", "description": "Expose /dev/dri and use the GL renderer.", "default": false},
+                "gpu": {"type": "boolean", "description": "Expose a usable /dev/dri and use the GL renderer. Defaults to true; set false to force CPU.", "default": true},
                 "net": {"type": "boolean", "description": "Keep the host network namespace.", "default": false},
                 "allow_32bit": {"type": "boolean", "description": "Allow the i386 seccomp ABI. x32 stays killed.", "default": false},
                 "strict_home": {"type": "boolean", "description": "Remount the scratch home read-only after grants.", "default": false},

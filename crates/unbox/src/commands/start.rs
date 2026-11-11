@@ -9,8 +9,14 @@ use unbox_platform::session::{self, StartOptions};
 pub struct StartArgs {
     #[arg(long, default_value = "1920x1080")]
     pub res: String,
-    #[arg(long)]
+    #[arg(
+        long,
+        conflicts_with = "no_gpu",
+        help = "Expose a usable /dev/dri (default)"
+    )]
     pub gpu: bool,
+    #[arg(long, conflicts_with = "gpu", help = "Force the CPU renderer")]
+    pub no_gpu: bool,
     #[arg(long)]
     pub net: bool,
     #[arg(long)]
@@ -43,7 +49,7 @@ pub fn run(args: StartArgs) -> anyhow::Result<()> {
         base,
         resolution,
         grants,
-        gpu: args.gpu,
+        gpu: args.gpu || !args.no_gpu,
         net: args.net,
         allow_32bit: args.allow_32bit,
         pass_env: args.pass_env,

@@ -7,9 +7,9 @@ use unbox_platform::session::{self, RestartOptions};
 pub struct RestartArgs {
     #[arg(long)]
     pub res: Option<String>,
-    #[arg(long, conflicts_with = "no_gpu")]
+    #[arg(long, conflicts_with = "no_gpu", help = "Enable GPU passthrough")]
     pub gpu: bool,
-    #[arg(long)]
+    #[arg(long, help = "Disable GPU passthrough")]
     pub no_gpu: bool,
     #[arg(long, conflicts_with = "no_net")]
     pub net: bool,

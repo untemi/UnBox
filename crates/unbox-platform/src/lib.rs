@@ -6,6 +6,7 @@ pub mod ax;
 pub mod bwrap;
 pub mod capture;
 pub mod clipboard;
+pub mod gpu;
 pub mod grants;
 pub mod input;
 pub mod notify;

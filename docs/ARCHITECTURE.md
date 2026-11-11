@@ -171,7 +171,7 @@ The state file is the source of truth for a running session:
 - cgroup path, if used
 - work, out, input, and shots paths
 - resolution
-- GPU and network flags
+- GPU and network flags; GPU defaults on when a usable DRM node is present
 - `pass_env` names for CLI-started sessions only
 - grants
 

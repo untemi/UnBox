@@ -1,6 +1,6 @@
-# Release 1.5.1
+# Release 1.6.0
 
-UnBox 1.5.1 is the 1.0.0 release gate plus the runtime, input, grant, and
+UnBox 1.6.0 is the 1.0.0 release gate plus the runtime, input, grant, and
 improvements reported by the first GUI control run.
 
 ## Artifacts
@@ -11,11 +11,11 @@ Build the source release and the binary release with:
 cargo build --release --workspace --locked
 cd ..
 tar --exclude=UnBox/target --exclude=UnBox/.git \
-  --transform 's,^UnBox,UnBox-1.5.1,' \
-  -czf UnBox-1.5.1-src.tar.gz UnBox
-tar -czf UnBox-1.5.1-x86_64-linux.tar.gz \
+  --transform 's,^UnBox,UnBox-1.6.0,' \
+  -czf UnBox-1.6.0-src.tar.gz UnBox
+tar -czf UnBox-1.6.0-x86_64-linux.tar.gz \
   -C UnBox/target/release unbox unbox-approval
-sha256sum UnBox-1.5.1-src.tar.gz UnBox-1.5.1-x86_64-linux.tar.gz
+sha256sum UnBox-1.6.0-src.tar.gz UnBox-1.6.0-x86_64-linux.tar.gz
 ```
 
 Checksums are published next to the artifacts in `SHA256SUMS`.
@@ -26,6 +26,16 @@ The binary archive contains:
 - `unbox-approval`
 
 Install both in the same directory.
+
+## Changes since 1.5.1
+
+- GPU passthrough is on by default when a usable `/dev/dri` node is present.
+- The sandbox falls back to `pixman` and llvmpipe when no usable DRM node is
+  available.
+- `unbox start --no-gpu` and `sandbox_start {gpu: false}` force CPU mode.
+- GPU mode was verified on Intel Iris Xe: Vulkan and EGL use the Intel Mesa
+  driver, and EEVEE rendered a nonblank 320x240 frame.
+- Existing sessions keep their GPU state on restart unless `gpu` is set.
 
 ## Changes since 1.5.0
 
