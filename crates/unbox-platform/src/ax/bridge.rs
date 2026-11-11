@@ -241,6 +241,10 @@ impl Bridge {
             .get("bounds")
             .and_then(Value::as_bool)
             .unwrap_or(!query.is_empty());
+        let include_values = request
+            .get("values")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let mut picked = None;
         for _ in 0..retries {
@@ -262,6 +266,7 @@ impl Bridge {
             &query,
             &since,
             include_bounds,
+            include_values,
             Duration::from_secs(8),
         )
         .await
@@ -278,6 +283,7 @@ impl Bridge {
         query: &str,
         since: &str,
         include_bounds: bool,
+        include_values: bool,
         time_budget: Duration,
     ) -> Result<Value> {
         let snap = format!("s{}", self.counter + 1);
@@ -324,9 +330,8 @@ impl Bridge {
                 })
                 .unwrap_or_default();
             let actions = self.actions(&node).await.unwrap_or_default();
-            let allow_value = !picked.app_name.to_lowercase().contains("chromium");
             let value = self
-                .text_of(&node, &role_name, allow_value)
+                .text_of(&node, &role_name, include_values)
                 .await
                 .unwrap_or_default();
             let mut keep = true;
@@ -345,11 +350,7 @@ impl Bridge {
                     None
                 };
                 let interfaces = self.interface_names(&node).await.unwrap_or_default();
-                let (cell, grid) = if allow_value {
-                    self.table_meta(&node, &role_name).await
-                } else {
-                    (None, None)
-                };
+                let (cell, grid) = self.table_meta(&node, &role_name).await;
                 rows.push(Row {
                     reference: reference.clone(),
                     depth,
@@ -533,15 +534,30 @@ impl Bridge {
                 .parse()
                 .map_err(|_| Error("invalid_value: value must be a number".into()))?;
             if proxy.set_current_value(target).await.is_ok() {
-                thread::sleep(Duration::from_millis(30));
-                let current = proxy.current_value().await.ok();
+                let deadline = Instant::now() + Duration::from_millis(500);
+                let mut current = proxy.current_value().await.ok();
+                while current.is_some_and(|value| (value - target).abs() > 1e-6)
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(30));
+                    current = proxy.current_value().await.ok();
+                }
                 let confirmed = current.is_some_and(|value| (value - target).abs() < 1e-6);
-                return Ok(json!({
-                    "ok": true,
-                    "effect": if confirmed { "confirmed" } else { "changed" },
-                    "method": "ax",
-                    "value": current,
-                }));
+                return Ok(if confirmed {
+                    json!({
+                        "ok": true,
+                        "effect": "confirmed",
+                        "method": "ax",
+                        "value": current,
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "effect": "changed",
+                        "method": "ax",
+                        "verified": false,
+                    })
+                });
             }
         }
         self.action_set_text(node, text).await
@@ -557,7 +573,7 @@ impl Bridge {
         }
         let editable = self.editable(node).await?;
         let done = editable.set_text_contents(text).await?;
-        let current = self.text_of(node, "", true).await.unwrap_or_default();
+        let current = self.text_of(node, "", false).await.unwrap_or_default();
         Ok(json!({
             "ok": done,
             "effect": if current == text { "confirmed" } else { "changed" },
@@ -759,6 +775,7 @@ impl Bridge {
                             MAX_DEPTH,
                             if kind == "text" { &text } else { &role },
                             "",
+                            false,
                             false,
                             deadline
                                 .saturating_duration_since(Instant::now())
@@ -1087,7 +1104,7 @@ impl Bridge {
         &self,
         node: &atspi::ObjectRefOwned,
         role: &str,
-        allow_value: bool,
+        include_values: bool,
     ) -> Result<String> {
         if role == "password text" {
             return Ok("[redacted]".into());
@@ -1104,10 +1121,7 @@ impl Bridge {
                 parts.push(text);
             }
         }
-        // Chromium's ATK bridge aborts on some Value.CurrentValue calls. Keep
-        // the value probe for other toolkits, where sliders and spin buttons
-        // expose useful text.
-        if allow_value
+        if include_values
             && matches!(
                 role,
                 "slider" | "spin button" | "progress bar" | "level bar" | "dial" | "meter"

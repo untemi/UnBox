@@ -1,6 +1,6 @@
-# Release 1.5.0
+# Release 1.5.1
 
-UnBox 1.5.0 is the 1.0.0 release gate plus the runtime, input, grant, and
+UnBox 1.5.1 is the 1.0.0 release gate plus the runtime, input, grant, and
 improvements reported by the first GUI control run.
 
 ## Artifacts
@@ -11,11 +11,11 @@ Build the source release and the binary release with:
 cargo build --release --workspace --locked
 cd ..
 tar --exclude=UnBox/target --exclude=UnBox/.git \
-  --transform 's,^UnBox,UnBox-1.5.0,' \
-  -czf UnBox-1.5.0-src.tar.gz UnBox
-tar -czf UnBox-1.5.0-x86_64-linux.tar.gz \
+  --transform 's,^UnBox,UnBox-1.5.1,' \
+  -czf UnBox-1.5.1-src.tar.gz UnBox
+tar -czf UnBox-1.5.1-x86_64-linux.tar.gz \
   -C UnBox/target/release unbox unbox-approval
-sha256sum UnBox-1.5.0-src.tar.gz UnBox-1.5.0-x86_64-linux.tar.gz
+sha256sum UnBox-1.5.1-src.tar.gz UnBox-1.5.1-x86_64-linux.tar.gz
 ```
 
 Checksums are published next to the artifacts in `SHA256SUMS`.
@@ -27,6 +27,18 @@ The binary archive contains:
 
 Install both in the same directory.
 
+## Changes since 1.5.0
+
+- Removed app-specific branches. No code path keys on an application name.
+- `type` now uses a 12 ms key delay for every app. Callers can set `delay_ms`.
+- Clipboard paste uses `ctrl+v` by default. Callers can set `paste_combo`, for
+  example `ctrl+shift+v` in a terminal.
+- The `guide` topic `blender` is replaced by the generic `canvas` topic.
+- AX numeric values are opt-in with `observe {values: true}`. This replaces the
+  application-name check that skipped Value probes for one toolkit.
+- Removed application-specific recipes, compatibility entries, and test names.
+- Canvas guidance and benchmark notes are now generic.
+
 ## Changes since 1.4.1
 
 - The Python AT-SPI sidecar is replaced by a Rust `atspi`/`zbus` bridge that
@@ -35,34 +47,37 @@ Install both in the same directory.
   and table metadata when the application exposes it.
 - AX actions add focus, toggle, expand, collapse, select, text selection,
   scrolling, and named actions. `click` accepts `action` and `index`.
+- Numeric AX values are opt-in with `observe {values: true}`. Snapshots skip
+  Value probes by default so broken toolkit implementations cannot abort an
+  app.
 - Waits wake on AT-SPI events and stay bounded by a snapshot time budget.
 - Snapshot refs, diffs, windows, bounds, and set value/text keep the same
   JSON-line contract.
-- Blender 5.2 still exposes no AT-SPI tree in Wayland or X11; the bridge
+- Canvas apps still expose no AT-SPI tree in Wayland or X11; the bridge
   returns `ax_unavailable` and `observe` falls back to a screenshot.
 
 ## Changes since 1.4.0
 
-- `type` auto mode no longer pastes into Blender targets. Numeric modal input
-  uses keys with a 30 ms default delay.
+- `type` auto mode no longer pastes into app targets. Paste is explicit for
+  text fields, and numeric modal input uses keys.
 - Clipboard paste waits 50 ms for clipboard ownership before sending the paste
   shortcut.
 - `key` and `hotkey` add a short settle when the caller does not set one.
 - Virtual-keyboard hotkeys pause between modifier press and the key.
 - Screenshot metadata includes `coordinateFrame`, `origin`, and `size`.
-- Skill and MCP docs warn about Blender numeric paste, tab-strip clicks,
-  scroll side effects, and blank EEVEE renders.
+- Skill and MCP docs warn about numeric modal paste, tab clicks, scroll side
+  effects, and blank GPU renders.
 
 ## Changes since 1.3.0
 
 - `type delay_ms` spaces key events and defaults to 12 ms.
-- Blender text fields use clipboard paste by default in `type` auto mode.
+- Text fields use clipboard paste by default in `type` auto mode for long or
+  non-ASCII text.
 - `screenshot grid:N` draws a labeled coordinate grid.
 - `screenshot mark:[x,y]` draws a crosshair for click diagnostics.
 - `copy_out` gives an explicit pid priority, searches all app roots when
   `app_id` does not match, and falls back to the sandbox root.
-- The Blender recipe covers X11 launch, popup windows, paste search, and
-  Workbench Object Color.
+- Canvas guidance covers X11 launch, popup windows, and paste search.
 
 ## Changes since 1.2.0
 
@@ -118,7 +133,7 @@ Install both in the same directory.
 
 - same-UID approval isolation from an agent with a host shell.
 - GPU mode beyond the code path; no GPU was tested.
-- Flatpak, Firefox, Chromium, Electron, Blender.
+- Flatpak, Firefox, Electron, and untested apps.
 - Multi-monitor, multi-seat, and aarch64.
 - x32 binaries. x32 is always killed.
 - Controller crash recovery during an active grant.

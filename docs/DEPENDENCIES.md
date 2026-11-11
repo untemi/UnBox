@@ -182,7 +182,6 @@ FUSE is not part of the plan. The live grant path uses kernel bind mounts.
 |---|---|
 | `zenity` | Fallback approval dialog and form tests |
 | `foot` | Terminal tests |
-| Blender Flatpak | Canvas app tests |
 
 ## Adding a dependency
 

@@ -136,6 +136,7 @@ pub fn register(registry: &mut ToolRegistry) {
                 "ref": {"type": "string", "description": "Accessibility ref to set instead of typing into the focused widget."},
                 "method": {"type": "string", "enum": ["auto", "keys", "paste"], "default": "auto"},
                 "delay_ms": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 12, "description": "Delay between key events in keys mode."},
+                "paste_combo": {"type": "string", "description": "Paste shortcut when method is auto or paste. Default ctrl+v. Some terminals use ctrl+shift+v."},
                 "settle_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}
             }
         }),

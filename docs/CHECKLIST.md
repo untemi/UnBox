@@ -105,9 +105,9 @@ verification command. An unchecked item is not verified on this host.
 - [x] Guaranteed Unicode text through clipboard paste.
 - [x] 30,000 and 60,000 character typing tests.
 - [x] Four large pastes in one terminal.
-- [x] Blender check: Flatpak Blender 5.2.0 LTS launches, X11 fallback receives
+- [x] Canvas app check: a Flatpak canvas app launches, X11 fallback receives
   `F3` through xdotool, window-relative clicks work, and window screenshots use
-  `import -window`. A full duck modeling run is not a test.
+  `import -window`. A full canvas workflow is not a test.
 - [x] Remove the C input sidecars.
 - [x] `wtype` replaced by the Rust virtual keyboard. Recorded decision.
 
@@ -143,9 +143,10 @@ verification command. An unchecked item is not verified on this host.
 
 ## Not verified on this host
 
-- A complete Blender modeling run.
-- Wayland-native Blender keyboard shortcuts; use `display: "x11"`.
-- Firefox, Chromium, Electron, and other Flatpak apps.
+- A complete canvas app workflow.
+- Native-Wayland virtual-keyboard shortcuts in canvas apps; use
+  `display: "x11"`.
+- Firefox, Electron, and other Flatpak apps.
 - GPU mode and `/dev/dri`.
 - Overlay on btrfs, xfs, encrypted, and network filesystems.
 - Multi-monitor and multi-seat.
@@ -187,11 +188,11 @@ verification command. An unchecked item is not verified on this host.
 ## Third agent feedback pass
 
 - [x] `type delay_ms` with a 12 ms default for keys mode.
-- [x] Blender auto mode uses keys. Paste is explicit for text fields only.
+- [x] `type auto` uses keys. Paste is explicit for text fields only.
 - [x] `copy_out` pid priority and all-root fallback for Flatpak namespaces.
 - [x] Screenshot coordinate grid and click crosshair mark.
-- [x] Blender recipe in the skill and MCP guide.
-- [x] Popup and file-dialog guidance for Blender.
+- [x] Canvas guidance in the skill and MCP guide.
+- [x] Popup and file-dialog guidance.
 - [x] Save-dialog guidance: target the popup window or press Return.
 
 ## Rust AT-SPI bridge
@@ -207,25 +208,23 @@ verification command. An unchecked item is not verified on this host.
   selection, and slider `set_value`.
 - [x] Verified with Chromium: tree appears with accessibility flags; observation
   and pointer clicks are stable; forced ATK text input can abort Chromium.
-- [x] Blender 5.2 Wayland and X11 both return `ax_unavailable`; screenshot
-  fallback still works.
+- [x] Canvas benchmark: Wayland and X11 both return `ax_unavailable`;
+  screenshot fallback still works.
 - [x] Junk clients, bad JSON, oversized requests, and abrupt disconnects pass
   through the Rust bridge.
 
 ## Fourth agent feedback pass
 
-- [x] `type auto` defaults to keys for Blender; paste is explicit for text
-  fields only.
-- [x] Blender keys use a 30 ms delay. Other targets use 12 ms.
+- [x] `type auto` defaults to keys; paste is explicit for text fields only.
+- [x] The key delay defaults to 12 ms and stays caller-controlled.
 - [x] Clipboard paste waits for ownership before the shortcut.
 - [x] `key` and `hotkey` add a short settle. Virtual keyboard hotkeys pause
   between modifiers and the key.
 - [x] Screenshot metadata exposes `coordinateFrame`, `origin`, and `size`.
-- [x] Skill warns about numeric modal paste, dropped modifiers, Properties tab
-  clicks, scroll side effects, coordinate frame mixing, and blank EEVEE
-  renders.
-- [x] Blender recipe recommends keys for transforms and paste only for text
-  fields.
+- [x] Skill warns about numeric modal paste, dropped modifiers, tab clicks,
+  scroll side effects, coordinate frame mixing, and blank GPU renders.
+- [x] Canvas guidance recommends keys for numeric modal input and paste only
+  for text fields.
 
 ## Recorded deviations
 

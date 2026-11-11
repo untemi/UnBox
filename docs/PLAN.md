@@ -8,7 +8,7 @@ UnBox is the only implementation.
 
 ## Status
 
-Version 1.5.0 is implemented on Arch. The current state is tracked in
+Version 1.5.1 is implemented on Arch. The current state is tracked in
 `CHECKLIST.md`.
 
 - The workspace builds, formats, and tests in the six-crate layout.
@@ -30,8 +30,8 @@ Version 1.5.0 is implemented on Arch. The current state is tracked in
 - The policy fixes and tests for most-specific-wins and component containment
   are in place.
 - Pointer and keyboard input are Rust clients. AX uses the Rust `atspi`/`zbus`
-  bridge. Chromium exposes a tree with accessibility flags. Blender exposes no
-  tree in Wayland or X11; Flatpak remains app-specific.
+  bridge. Some apps expose a tree with accessibility flags; canvas apps expose
+  no tree in Wayland or X11. Flatpak remains app-specific.
 
 ## Verified assumptions
 
@@ -309,7 +309,7 @@ Acceptance gate:
 - Key tap, down, up, hotkey, Unicode, and long text match.
 - Type 30,000 and 60,000 characters in `auto` mode without wedging the app or losing bytes.
 - Four large pastes in one terminal work, and later commands still run.
-- Modifier combos work in Blender and a GTK app and do not stay stuck.
+- Modifier combos work in a canvas app and a GTK app and do not stay stuck.
 - The C helpers are removed only after the Rust tests pass.
 
 ### Phase 5: AX bridge
@@ -367,7 +367,7 @@ A phase is not complete until the relevant parity tests pass against the Rust bi
 
 - CLI parity: smoke tests plus the new CLI tests.
 - MCP parity: GUI control and fuzz suites.
-- Input parity: input tests and Blender checks.
+- Input parity: input tests and canvas checks.
 - AX parity: AX tests and security tests.
 - Home access: mode tests and negative tests.
 - Live grants: bind mount, overlay, revoke, crash, and race tests.
@@ -431,4 +431,4 @@ are green.
   default because some toolkit event marshaling is unsafe.
 - The default root hide list stays `/mnt`, `/media`, and `/run/media`.
 - Keyboard input is a Rust virtual-keyboard client, not `wtype`.
-- The version is 1.5.0, with the 1.0.0 release gate plus the grant and diagnostics improvements.
+- The version is 1.5.1, with the 1.0.0 release gate plus the grant and diagnostics improvements.

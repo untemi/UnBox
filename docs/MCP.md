@@ -3,7 +3,7 @@
 `unbox mcp` is the only MCP server. It is a stdio JSON-RPC 2.0 server for one
 headless Sway sandbox.
 
-**Contract version:** 1.5.0
+**Contract version:** 1.5.1
 **Tool count:** 32
 **Schema owner:** `crates/unbox-mcp/src/tools/`
 **Name lock:** the exact 32 names are asserted by the CLI test
@@ -78,7 +78,7 @@ and limits each stream to 1 MiB. `pass_env` is CLI-only and is not an MCP input.
 | `windows` | none | `{"windows": [...]}` |
 | `wait_window` | `app_id`, `title`, `timeout_ms` 5000, `gone` false | matching window or `{"ok": true, "gone": true}` |
 | `wait` | `kind`: text, element, window, window_gone, stable, time; `text`, `role`, `name`, `app`, `window`, `app_id`, `title`; `timeout_ms` 5000; `quiet_ms` 300; `ms` | wait result |
-| `observe` | `app`, `window`, `app_id`, `title`; `max_nodes` 250; `max_depth` 25; `query`, `since`, `bounds`; `image` auto; `format` jpeg; `scale` 1; `quality` 80; `region` | AX tree text, optional image |
+| `observe` | `app`, `window`, `app_id`, `title`; `max_nodes` 250; `max_depth` 25; `query`, `since`, `bounds`, `values`; `image` auto; `format` jpeg; `scale` 1; `quality` 80; `region` | AX tree text, optional image |
 | `screenshot` | `window`; `format` jpeg; `scale` 1; `quality` 80; `region`; `include_popups` false; `grid` 0; `mark`; `path`; `force` false | image block and metadata |
 
 `wait` timeouts are errors. `kind=time` uses `ms` when present and
@@ -87,6 +87,9 @@ and limits each stream to 1 MiB. `pass_env` is CLI-only and is not an MCP input.
 `observe` window arguments are title/accessibility selectors. Refs look like
 `a1b2c3:s4:5`. `query` narrows rows and includes `bounds` for matching rows.
 `bounds: true` includes bounds without a query; `bounds: false` omits them.
+`values: true` includes numeric Value readings for sliders, spin buttons, and
+similar controls. It is off by default because some toolkits have broken Value
+implementations.
 `since` returns a diff, `image=auto` falls back to a screenshot when AX is
 absent, `none` returns the error instead, and `always` attaches an image.
 
@@ -94,10 +97,9 @@ The bridge is a Rust `atspi`/`zbus` process inside the sandbox. It returns the
 tree, roles, names, text values, states, actions, interfaces, window-relative
 bounds, and table metadata when exposed. AX strings are untrusted data.
 
-AT-SPI coverage depends on the application. Chromium needs
-`--enable-features=Accessibility --force-renderer-accessibility`; its ATK bridge
-can abort after text input in this headless sandbox. Blender exposes no tree in
-Wayland or X11, so it uses the screenshot and coordinate path.
+AT-SPI coverage depends on the application. Some apps expose no tree and some
+toolkits have broken accessibility bridges. Use screenshots, coordinates, and
+keyboard shortcuts for those apps.
 
 `wait` subscribes to AT-SPI text, state, announcement, and focus events when
 `UNBOX_AX_EVENTS=1` is passed into the sandbox. The default polls every 250 ms
@@ -128,8 +130,7 @@ window is ready, it returns `{"ok": true, "pending": true}`. Call `wait_window`;
 do not launch again. A late window is returned with `late: true`. A
 single-instance reuse returns `existing: true` and `verified: false`.
 
-`display: "x11"` removes `WAYLAND_DISPLAY`, forcing apps such as Flatpak Blender
-onto Xwayland. `app close` closes matching windows, then terminates matching
+`display: "x11"` removes `WAYLAND_DISPLAY`, forcing the app onto Xwayland. `app close` closes matching windows, then terminates matching
 sandbox processes. `window close force: true` terminates a process stuck on a
 save dialog.
 
@@ -142,7 +143,7 @@ save dialog.
 | `scroll` | `direction`; `count` 1; `x`, `y`; `window`; `settle_ms` 0 | pointer position and direction |
 | `drag` | `from`, `to`; `window`; `button` 1; `modifiers`; `duration_ms` 150; `settle_ms` 0 | gesture summary |
 | `stroke` | `points`; `window`; `rate_ms` 4; `settle_ms` 0 | point count |
-| `type` | `text`; `ref`; `window`; `method` auto; `delay_ms` 12; `settle_ms` 0 | delivery method and character count |
+| `type` | `text`; `ref`; `window`; `method` auto; `delay_ms` 12; `paste_combo` ctrl+v; `settle_ms` 0 | delivery method and character count |
 | `key` | `key`; `window`; `state` tap; `settle_ms` 0 | key state |
 | `hotkey` | `combo`; `window`; `settle_ms` 0 | parsed modifiers and key |
 | `releasekeys` | none | released count |
@@ -158,12 +159,13 @@ reports `input` (passed coordinates), `screen` (resolved pixels), and
 falls back to the center of `bounds` only when the AX action is missing or the
 ref is stale.
 
-`type` keys mode waits `delay_ms` between keys, default 12 ms and 30 ms for
-targets whose identity contains `blender`. `auto` uses clipboard paste only for
-text over 4096 characters or non-ASCII text. `method=keys` rejects non-ASCII.
-`method=paste` forces clipboard. Paste is not safe for Blender numeric modal
-input; use keys there. X11 windows use `xdotool`. Wayland apps that reject
-virtual keys need `display: "x11"`.
+`type` keys mode waits `delay_ms` between keys, default 12 ms. `auto` uses
+clipboard paste only for text over 4096 characters or non-ASCII text.
+`method=keys` rejects non-ASCII. `method=paste` forces clipboard. `paste_combo`
+selects the paste shortcut, default `ctrl+v`; some terminals need
+`ctrl+shift+v`. Paste is not safe for apps with modal numeric input; use keys
+there. X11 windows use `xdotool`. Wayland apps that reject virtual keys need
+`display: "x11"`.
 
 ### Files, clipboard, control (6)
 
@@ -189,7 +191,7 @@ defaults to `kind: time`. The batch stops at the first failure and returns
 the last screenshot image is attached to the batch response.
 
 `guide` topics: `targeting`, `accessibility`, `input`, `batching`,
-`screenshots`, `blender`, `recovery`, `reference`.
+`screenshots`, `canvas`, `recovery`, `reference`.
 
 ### Host access (2)
 
@@ -225,29 +227,29 @@ direnv read-only unless `write_guards: false`. Sensitive paths add a warning.
 `stale_ref:`, `not_actionable:`, `timed_out:`, `launch_failed:`,
 `copy_out_failed:`, `dest_exists:`, `already_running:`.
 
-## Blender recipe
+## Canvas apps
 
-1. `app {action: launch, command: "flatpak run org.blender.Blender --factory-startup", display: "x11", wait_ms: 15000, title: "Blender"}`
-2. If `pending`, `wait_window`. Do not launch again.
-3. `windows`, then dismiss Quick Setup with a window-relative click.
-4. Numeric modal input (`S`, `X`, `0.9`) must use `method: "keys"`. Pasting
-   text there leaves the modal operator stuck. Search boxes may use
-   `method: "paste"` when keys are unreliable.
-5. If modified keys drop (`Ctrl+Space`, `Ctrl+A`), send per-key calls with
-   `settle_ms` around 120 to 180 ms instead of a batch.
-6. Use Workbench and Object Color for simple colored models. EEVEE F12 renders
-   can be blank without a GPU; use a viewport screenshot or Workbench.
-7. File dialogs are separate X11 windows. Target the popup id or press `Return`.
-8. Properties tab strips can ignore clicks. Prefer keyboard panel switching or
-   retry from a fresh screenshot. Scroll can change values if the pointer is
-   over the wrong panel.
-9. Use `grid` and `mark` for coordinates. Use `include_popups` for dialogs.
+Canvas and custom-rendered apps may expose no accessibility tree.
+
+1. Launch the app. Use `display: "x11"` when native Wayland rejects virtual
+   keys.
+2. `windows` for the window id.
+3. `screenshot {window, grid: 100}` to calibrate.
+4. `click {window, x, y}` with window-relative coordinates.
+5. Use `type {method: "keys", delay_ms: 30}` for modal numeric input. Raise
+   `delay_ms` if keys drop.
+6. `screenshot {window, mark: [x, y]}` to verify a click.
+7. Use popup window ids for dialogs. `include_popups: true` shows the full
+   screen.
+
+A blank GPU render needs a viewport or software-rendered fallback.
 
 ## Known limits
 
-- Wayland-native Blender drops virtual-keyboard shortcuts. Use `display: "x11"`.
+- Some native-Wayland apps drop virtual-keyboard shortcuts. Use
+  `display: "x11"`.
 - Ptrace and non-native ABIs are blocked by seccomp. Wine debugger attach will
   not work. Use `sandbox_exec capture`.
 - Fresh scratch home means host apps and runtimes are invisible until granted.
 - The approval dialog is not a same-UID security boundary.
-- Firefox, Chromium, Electron, and other Flatpak apps are not verified.
+- Browser, Electron, and Flatpak coverage is app-dependent.

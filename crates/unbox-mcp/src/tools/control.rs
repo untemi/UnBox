@@ -100,7 +100,7 @@ pub fn register(registry: &mut ToolRegistry) {
         input_schema: json!({
             "type": "object",
             "properties": {
-                "topic": {"type": "string", "enum": ["targeting", "accessibility", "input", "batching", "screenshots", "blender", "recovery", "reference"], "default": "targeting"}
+                "topic": {"type": "string", "enum": ["targeting", "accessibility", "input", "batching", "screenshots", "canvas", "recovery", "reference"], "default": "targeting"}
             }
         }),
         annotations: ToolAnnotations {
@@ -162,6 +162,7 @@ pub fn register(registry: &mut ToolRegistry) {
                             "settle_ms": {"type": "integer"},
                             "method": {"type": "string", "enum": ["auto", "keys", "paste"]},
                             "delay_ms": {"type": "integer"},
+                            "paste_combo": {"type": "string"},
                             "modifiers": {"type": ["string", "array"], "items": {"type": "string"}},
                             "verify": {"type": "string", "enum": ["auto", "none", "pixels", "window"]},
                             "button": {"type": "integer"},

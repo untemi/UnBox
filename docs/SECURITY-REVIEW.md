@@ -2,7 +2,7 @@
 
 ## Scope
 
-Review of the Rust implementation at version 1.5.0: policy, grants, live
+Review of the Rust implementation at version 1.5.1: policy, grants, live
 mounts, seccomp, session lifecycle, MCP transport, AX bridge, input, file
 tools, clipboard, and the approval dialog.
 

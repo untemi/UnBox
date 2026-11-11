@@ -132,7 +132,12 @@ fn long_text_and_four_large_pastes_reach_a_terminal() {
     for text in [&a, &b, &c, &d] {
         let result = mcp.text(
             "type",
-            json!({"text": text, "method": "auto", "settle_ms": 500}),
+            json!({
+                "text": text,
+                "method": "auto",
+                "paste_combo": "ctrl+shift+v",
+                "settle_ms": 500
+            }),
         );
         assert_eq!(result["method"], "clipboard", "type: {result}");
         assert_eq!(

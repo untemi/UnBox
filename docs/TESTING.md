@@ -113,12 +113,11 @@ The GUI control and fuzz parity suites are the primary protocol tests. They run 
 Input is fully Rust: a virtual pointer and a virtual keyboard with an embedded US keymap. AX uses the Rust `atspi`/`zbus` bridge behind a Rust JSON-line client.
 
 The AX bridge is verified with zenity (tree, bounds, click, text insertion,
-selection, slider value) and Chromium with
-`--enable-features=Accessibility --force-renderer-accessibility` (tree and
-pointer clicks). Blender 5.2 exposes no tree in Wayland or X11; both `observe`
-calls return `ax_unavailable` and fall back to screenshots. Chromium's ATK
-bridge can abort after text input in the headless sandbox; that is an
-application bug, not a bridge failure.
+selection, slider value) and Chromium with accessibility flags (tree and
+pointer clicks). A canvas benchmark exposes no tree in Wayland or X11; both
+`observe` calls return `ax_unavailable` and fall back to screenshots.
+Chromium's ATK bridge can abort after text input in the headless sandbox; that
+is an application bug, not a bridge failure.
 
 ### Security tests
 
@@ -316,7 +315,7 @@ Recorded differences are listed in `CHECKLIST.md`. The old C helpers are not use
 | Architecture | x86_64 first, aarch64 later |
 | Session | GPU off, GPU on |
 | Network | off, on |
-| Apps | GTK, terminal, Flatpak, Blender |
+| Apps | GTK, terminal, Flatpak, canvas |
 | Home modes | read, write, tmpfs, scratch, absent |
 | Runtime grants | none, read, tmpfs, write, revoke |
 | Controller | normal, crash, restart |

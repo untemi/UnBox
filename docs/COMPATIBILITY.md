@@ -44,18 +44,18 @@ filter generation, the 32-bit loader, and cgroup v2 controllers.
 - `sandbox_restart` preserves grants across a flag change.
 - Captured `sandbox_exec` stdout, stderr, exit codes, and timeouts.
 - Configurable tmpfs grant size and approval timeout.
-- Flatpak Blender 5.2.0 LTS launch, X11 fallback with `display: "x11"`,
-  window-relative clicks, `import -window` screenshots, and `F3` operator
-  search through the automatic xdotool path.
+- Flatpak app launch, X11 fallback with `display: "x11"`, window-relative
+  clicks, and `import -window` screenshots.
 - X11 window metadata (`x11_id`, class, instance) and app matching by class or
   title when `app_id` is empty.
 - No orphan processes after stop.
 
 ## Not verified
 
-- Firefox, Chromium, Electron, and Flatpak apps other than Blender.
-- Wayland-native Blender keyboard shortcuts. Use `display: "x11"`.
-- A complete Blender modeling run.
+- Firefox, Electron, and Flatpak apps not exercised by the suite.
+- Native-Wayland virtual-keyboard shortcuts in canvas apps. Use
+  `display: "x11"`.
+- A complete canvas app workflow.
 - GPU mode and `/dev/dri`.
 - Overlay on btrfs, xfs, encrypted, and network filesystems.
 - A live grant whose host file is replaced or renamed outside the sandbox.
