@@ -85,7 +85,8 @@ and limits each stream to 1 MiB. `pass_env` is CLI-only and is not an MCP input.
 `timeout_ms` otherwise.
 
 `observe` window arguments are title/accessibility selectors. Refs look like
-`a1b2c3:s4:5`. `query` narrows rows, `since` returns a diff, `image=auto` falls
+`a1b2c3:s4:5`. `query` narrows rows and includes `bounds` for matching rows.
+Without `query`, bounds are omitted. `since` returns a diff, `image=auto` falls
 back to a screenshot when AX is absent, `none` returns the error instead, and
 `always` attaches an image.
 
