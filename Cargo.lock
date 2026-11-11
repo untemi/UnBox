@@ -954,7 +954,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "unbox"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-approval"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "glib",
  "gtk4",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-core"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-mcp"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "base64",
  "serde",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-platform"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "command-fds",
  "nix",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-sys"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "libc",
 ]

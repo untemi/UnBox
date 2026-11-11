@@ -195,6 +195,21 @@ verification command. An unchecked item is not verified on this host.
 - [x] Popup and file-dialog guidance for Blender.
 - [x] Save-dialog guidance: target the popup window or press Return.
 
+## Fourth agent feedback pass
+
+- [x] `type auto` defaults to keys for Blender; paste is explicit for text
+  fields only.
+- [x] Blender keys use a 30 ms delay. Other targets use 12 ms.
+- [x] Clipboard paste waits for ownership before the shortcut.
+- [x] `key` and `hotkey` add a short settle. Virtual keyboard hotkeys pause
+  between modifiers and the key.
+- [x] Screenshot metadata exposes `coordinateFrame`, `origin`, and `size`.
+- [x] Skill warns about numeric modal paste, dropped modifiers, Properties tab
+  clicks, scroll side effects, coordinate frame mixing, and blank EEVEE
+  renders.
+- [x] Blender recipe recommends keys for transforms and paste only for text
+  fields.
+
 ## Recorded deviations
 
 - The plan says one binary and four crates. Shipped: `unbox` and

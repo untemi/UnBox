@@ -882,6 +882,8 @@ impl Server {
                     None,
                     "grim-full",
                     (state.resolution.width, state.resolution.height),
+                    (0, 0),
+                    "screen",
                 );
             }
             let origin_x = window.rect.x + window.window_rect.x;
@@ -931,6 +933,8 @@ impl Server {
                     None,
                     "grim-crop",
                     (absolute.width, absolute.height),
+                    (absolute.x, absolute.y),
+                    "window",
                 );
             }
             if region.is_none()
@@ -971,6 +975,8 @@ impl Server {
                                     None,
                                     "x11-import",
                                     (width, height),
+                                    (origin_x, origin_y),
+                                    "window",
                                 );
                             }
                             break;
@@ -991,6 +997,8 @@ impl Server {
                 Some(absolute),
                 "grim-region",
                 (absolute.width, absolute.height),
+                (absolute.x, absolute.y),
+                "window",
             );
         }
         let path = screenshot_path(&state, arguments.get("path"), &format)?;
@@ -999,7 +1007,10 @@ impl Server {
         let size = region
             .map(|region| (region.width, region.height))
             .unwrap_or((state.resolution.width, state.resolution.height));
-        self.finish_screenshot(arguments, &path, &format, &bytes, region, "grim", size)
+        let origin = region.map(|region| (region.x, region.y)).unwrap_or((0, 0));
+        self.finish_screenshot(
+            arguments, &path, &format, &bytes, region, "grim", size, origin, "screen",
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1012,6 +1023,8 @@ impl Server {
         region: Option<capture::Region>,
         method: &str,
         size: (u32, u32),
+        origin: (i32, i32),
+        frame: &str,
     ) -> Result<ToolOutput, String> {
         let grid = uint_arg(arguments, "grid", 0, 0, 1000)?;
         let mark = parse_mark(arguments.get("mark"), size)?;
@@ -1088,6 +1101,9 @@ impl Server {
                 "sha256": &digest[..16],
                 "unchanged": unchanged,
                 "method": method,
+                "origin": [origin.0, origin.1],
+                "size": [size.0, size.1],
+                "coordinateFrame": frame,
             }),
             image: Some((data, mime)),
         })
@@ -1979,11 +1995,11 @@ impl Server {
         if method == "keys" && non_ascii {
             return Err("method=keys is US-keymap only; use auto or paste for non-ASCII".into());
         }
-        let delay_ms = uint_arg(arguments, "delay_ms", 12, 0, 1000)?;
-        let long = text.chars().count() > 4096;
         let identity = self.window_identity(arguments).unwrap_or_default();
-        let paste = method == "paste"
-            || (method == "auto" && (long || non_ascii || identity.contains("blender")));
+        let default_delay = if identity.contains("blender") { 30 } else { 12 };
+        let delay_ms = uint_arg(arguments, "delay_ms", default_delay, 0, 1000)?;
+        let long = text.chars().count() > 4096;
+        let paste = method == "paste" || (method == "auto" && (long || non_ascii));
         if paste {
             let display = state
                 .wayland
@@ -1997,6 +2013,7 @@ impl Server {
                 text,
             )
             .map_err(|error| error.to_string())?;
+            thread::sleep(Duration::from_millis(50));
             let combo = self.paste_combo(state)?;
             if let Some(window) = self.x11_target(arguments)? {
                 self.x11_hotkey(&window, &combo)?;
@@ -2109,6 +2126,9 @@ impl Server {
                 other => return Err(format!("unknown key state: {other}")),
             }
         }
+        if arguments.get("settle_ms").is_none() {
+            thread::sleep(Duration::from_millis(10));
+        }
         self.settle(arguments)?;
         Ok(json!({"ok": true, "key": key, "state": state, "effect": "delivered"}))
     }
@@ -2158,6 +2178,9 @@ impl Server {
             self.with_keyboard(|keyboard| {
                 keyboard.hotkey(combo).map_err(|error| error.to_string())
             })?;
+        }
+        if arguments.get("settle_ms").is_none() {
+            thread::sleep(Duration::from_millis(10));
         }
         self.settle(arguments)?;
         Ok(json!({

@@ -270,7 +270,9 @@ impl WaylandKeyboard {
             self.press_code(*code)?;
         }
         self.set_modifiers(mask)?;
+        std::thread::sleep(Duration::from_millis(12));
         self.tap_code(press.code)?;
+        std::thread::sleep(Duration::from_millis(8));
         for code in codes.iter().rev() {
             self.release_code(*code)?;
         }

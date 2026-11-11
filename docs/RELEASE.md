@@ -1,6 +1,6 @@
-# Release 1.4.0
+# Release 1.4.1
 
-UnBox 1.4.0 is the 1.0.0 release gate plus the runtime, input, and grant
+UnBox 1.4.1 is the 1.0.0 release gate plus the runtime, input, and grant
 improvements reported by the first GUI control run.
 
 ## Artifacts
@@ -11,11 +11,11 @@ Build the source release and the binary release with:
 cargo build --release --workspace --locked
 cd ..
 tar --exclude=UnBox/target --exclude=UnBox/.git \
-  --transform 's,^UnBox,UnBox-1.4.0,' \
-  -czf UnBox-1.4.0-src.tar.gz UnBox
-tar -czf UnBox-1.4.0-x86_64-linux.tar.gz \
+  --transform 's,^UnBox,UnBox-1.4.1,' \
+  -czf UnBox-1.4.1-src.tar.gz UnBox
+tar -czf UnBox-1.4.1-x86_64-linux.tar.gz \
   -C UnBox/target/release unbox unbox-approval
-sha256sum UnBox-1.4.0-src.tar.gz UnBox-1.4.0-x86_64-linux.tar.gz
+sha256sum UnBox-1.4.1-src.tar.gz UnBox-1.4.1-x86_64-linux.tar.gz
 ```
 
 Checksums are published next to the artifacts in `SHA256SUMS`.
@@ -26,6 +26,18 @@ The binary archive contains:
 - `unbox-approval`
 
 Install both in the same directory.
+
+## Changes since 1.4.0
+
+- `type` auto mode no longer pastes into Blender targets. Numeric modal input
+  uses keys with a 30 ms default delay.
+- Clipboard paste waits 50 ms for clipboard ownership before sending the paste
+  shortcut.
+- `key` and `hotkey` add a short settle when the caller does not set one.
+- Virtual-keyboard hotkeys pause between modifier press and the key.
+- Screenshot metadata includes `coordinateFrame`, `origin`, and `size`.
+- Skill and MCP docs warn about Blender numeric paste, tab-strip clicks,
+  scroll side effects, and blank EEVEE renders.
 
 ## Changes since 1.3.0
 

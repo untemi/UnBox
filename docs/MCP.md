@@ -3,7 +3,7 @@
 `unbox mcp` is the only MCP server. It is a stdio JSON-RPC 2.0 server for one
 headless Sway sandbox.
 
-**Contract version:** 1.4.0
+**Contract version:** 1.4.1
 **Tool count:** 32
 **Schema owner:** `crates/unbox-mcp/src/tools/`
 **Name lock:** the exact 32 names are asserted by the CLI test
@@ -97,6 +97,11 @@ separate popup and dialog windows. `grid: N` draws a labeled grid. `mark: [x, y]
 draws a crosshair. `force` attaches an unchanged image. A symlink destination is
 replaced atomically.
 
+Metadata includes `coordinateFrame` (`screen` or `window`), `origin`, and
+`size`. Use the matching frame for clicks: full-screen or `include_popups`
+images use screen coordinates; window images use the same window id and
+window-relative coordinates.
+
 ### Apps and windows (2)
 
 | Tool | Arguments and defaults | Result |
@@ -133,11 +138,12 @@ client area when set. The tool focuses the Sway and X11 window first. `click`
 reports `input` (passed coordinates), `screen` (resolved pixels), and
 `coordinateFrame` (`screen`, `window`, or `ax`).
 
-`type` keys mode waits `delay_ms` between keys. `auto` uses clipboard paste for
-text over 4096 characters, non-ASCII text, and targets whose identity contains
-`blender`. `method=keys` rejects non-ASCII. `method=paste` forces clipboard.
-X11 windows use `xdotool`. Wayland apps that reject virtual keys need
-`display: "x11"`.
+`type` keys mode waits `delay_ms` between keys, default 12 ms and 30 ms for
+targets whose identity contains `blender`. `auto` uses clipboard paste only for
+text over 4096 characters or non-ASCII text. `method=keys` rejects non-ASCII.
+`method=paste` forces clipboard. Paste is not safe for Blender numeric modal
+input; use keys there. X11 windows use `xdotool`. Wayland apps that reject
+virtual keys need `display: "x11"`.
 
 ### Files, clipboard, control (6)
 
@@ -204,10 +210,18 @@ direnv read-only unless `write_guards: false`. Sensitive paths add a warning.
 1. `app {action: launch, command: "flatpak run org.blender.Blender --factory-startup", display: "x11", wait_ms: 15000, title: "Blender"}`
 2. If `pending`, `wait_window`. Do not launch again.
 3. `windows`, then dismiss Quick Setup with a window-relative click.
-4. `type` auto-pastes for Blender. Use `method: "paste"` if a field still drops.
-5. Use Workbench and Object Color for simple colored models.
-6. File dialogs are separate X11 windows. Target the popup id or press `Return`.
-7. Use `grid` and `mark` for coordinates. Use `include_popups` for dialogs.
+4. Numeric modal input (`S`, `X`, `0.9`) must use `method: "keys"`. Pasting
+   text there leaves the modal operator stuck. Search boxes may use
+   `method: "paste"` when keys are unreliable.
+5. If modified keys drop (`Ctrl+Space`, `Ctrl+A`), send per-key calls with
+   `settle_ms` around 120 to 180 ms instead of a batch.
+6. Use Workbench and Object Color for simple colored models. EEVEE F12 renders
+   can be blank without a GPU; use a viewport screenshot or Workbench.
+7. File dialogs are separate X11 windows. Target the popup id or press `Return`.
+8. Properties tab strips can ignore clicks. Prefer keyboard panel switching or
+   retry from a fresh screenshot. Scroll can change values if the pointer is
+   over the wrong panel.
+9. Use `grid` and `mark` for coordinates. Use `include_popups` for dialogs.
 
 ## Known limits
 
