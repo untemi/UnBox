@@ -55,7 +55,7 @@ pub fn register(registry: &mut ToolRegistry) {
                 "app_id": {"type": "string", "description": "Sway app_id substring for window and window_gone."},
                 "title": {"type": "string", "description": "Sway title substring for window and window_gone."},
                 "app": {"type": "string", "description": "Accessibility app filter for text and element."},
-                "window": {"type": "string", "description": "Accessibility window title filter for text and element."},
+                "window": {"type": ["integer", "string"], "description": "Sway window id or title filter for text and element."},
                 "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 5000},
                 "quiet_ms": {"type": "integer", "minimum": 50, "maximum": 5000, "default": 300},
                 "ms": {"type": "integer", "minimum": 0, "maximum": 60000, "default": 0}

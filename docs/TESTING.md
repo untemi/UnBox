@@ -112,6 +112,10 @@ The GUI control and fuzz parity suites are the primary protocol tests. They run 
 
 Input is fully Rust: a virtual pointer and a virtual keyboard with an embedded US keymap. AX uses the Rust `atspi`/`zbus` bridge behind a Rust JSON-line client.
 
+Batch access requests open one overlay dialog for up to 16 paths. The dialog is
+a layer-shell surface, so a fullscreen window cannot cover it. Approval and
+denial apply to the whole batch, and partial application is reported per path.
+
 GPU passthrough is on by default when a usable `/dev/dri` node is present. The
 suite starts CPU-only when no node is usable and GPU-enabled when one is. Set
 `gpu: false` to force CPU mode.
@@ -143,7 +147,7 @@ These are negative tests. They must fail closed.
 - a helper socket without the session token is rejected.
 - a model request cannot approve itself.
 - a pending request changes nothing.
-- pending requests are capped at five.
+- pending requests are capped at sixteen.
 - a revoked grant stops serving.
 - a live `read` mount is read-only.
 - a live `tmpfs` mount is discarded.

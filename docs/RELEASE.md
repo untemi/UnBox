@@ -1,31 +1,33 @@
-# Release 1.6.0
+# Release 1.7.0
 
-UnBox 1.6.0 is the 1.0.0 release gate plus the runtime, input, grant, and
+UnBox 1.7.0 is the 1.0.0 release gate plus the runtime, input, grant, and
 improvements reported by the first GUI control run.
 
-## Artifacts
-
-Build the source release and the binary release with:
+## Build
 
 ```sh
 cargo build --release --workspace --locked
-cd ..
-tar --exclude=UnBox/target --exclude=UnBox/.git \
-  --transform 's,^UnBox,UnBox-1.6.0,' \
-  -czf UnBox-1.6.0-src.tar.gz UnBox
-tar -czf UnBox-1.6.0-x86_64-linux.tar.gz \
-  -C UnBox/target/release unbox unbox-approval
-sha256sum UnBox-1.6.0-src.tar.gz UnBox-1.6.0-x86_64-linux.tar.gz
 ```
 
-Checksums are published next to the artifacts in `SHA256SUMS`.
+The binary release contains `unbox` and `unbox-approval`. Install both in the
+same directory.
 
-The binary archive contains:
+## Changes since 1.6.0
 
-- `unbox`
-- `unbox-approval`
-
-Install both in the same directory.
+- `request_access` accepts a `paths` batch of up to 16 paths. One approval
+  dialog covers the whole batch. Each path keeps its own mode, reason, guards,
+  and tmpfs size. Partial application is reported per path.
+- The approval dialog is a Wayland layer-shell surface on the overlay layer.
+  Normal and fullscreen windows cannot cover it.
+- `grants` now separates active session grants from request history. It returns
+  the session state, active grants, pending requests, the last 20 records, and
+  a status summary. Request records carry `session_id` and `status_reason`.
+- `sandbox_restart` keeps active grants; `sandbox_stop` or a new start clears
+  them. The output and note now say this explicitly.
+- Grant errors store their cause and show it in `recent`.
+- Pending requests are capped at 16.
+- `observe` and `wait` accept a numeric window id, a numeric string, or a title
+  selector, matching `screenshot`.
 
 ## Changes since 1.5.1
 

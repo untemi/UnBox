@@ -239,6 +239,26 @@ fn mcp_parity_lifecycle_ax_input_files_and_negative_arguments() {
         .as_str()
         .expect("observe tree");
     assert!(tree.contains("Parity Test"), "tree: {tree}");
+
+    let numeric = mcp.call("observe", json!({"window": launch_window, "image": "none"}));
+    assert!(
+        numeric["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Parity Test"),
+        "numeric window id: {numeric}"
+    );
+    let numeric_string = mcp.call(
+        "observe",
+        json!({"window": launch_window.to_string(), "image": "none"}),
+    );
+    assert!(
+        numeric_string["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Parity Test"),
+        "numeric string window id: {numeric_string}"
+    );
     let text_ref = tree
         .lines()
         .find(|line| line.contains("] text "))
@@ -270,6 +290,11 @@ fn mcp_parity_lifecycle_ax_input_files_and_negative_arguments() {
         json!({"kind": "text", "text": "AX typed", "timeout_ms": 2000}),
     );
     assert_eq!(wait_text["ok"], true);
+    let wait_by_id = mcp.text(
+        "wait",
+        json!({"kind": "text", "text": "AX typed", "window": launch_window, "timeout_ms": 2000}),
+    );
+    assert_eq!(wait_by_id["ok"], true, "wait by window id: {wait_by_id}");
     let wait_element = mcp.text(
         "wait",
         json!({"kind": "element", "role": "button", "name": "OK", "timeout_ms": 2000}),
@@ -386,6 +411,12 @@ fn mcp_parity_lifecycle_ax_input_files_and_negative_arguments() {
         ("screenshot", json!({"format": "gif"})),
         ("screenshot", json!({"scale": 9})),
         ("screenshot", json!({"region": [0, 0, -1, 10]})),
+        ("request_access", json!({"paths": []})),
+        ("request_access", json!({"paths": [{"path": "/home/u/x"}]})),
+        (
+            "request_access",
+            json!({"path": "/home/u/x", "mode": "read", "paths": [{"path": "/home/u/x", "mode": "read"}]}),
+        ),
         ("click", json!({})),
         ("click", json!({"x": 1, "y": 1, "verify": "wat"})),
         ("type", json!({"text": ""})),

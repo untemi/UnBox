@@ -2,7 +2,7 @@
 
 ## Scope
 
-Review of the Rust implementation at version 1.6.0: policy, grants, live
+Review of the Rust implementation at version 1.7.0: policy, grants, live
 mounts, seccomp, session lifecycle, MCP transport, AX bridge, input, file
 tools, clipboard, and the approval dialog.
 
@@ -15,8 +15,9 @@ residual risks are accepted and documented.
 
 An agent with a host shell as the same user can key the approval dialog with a
 host input tool, run a namespace helper, or replace the binary. The modal
-dialog prevents accidental approval and makes the decision visible. It does
-not prove that a human clicked. This is recorded in `SAFETY.md` and repeated
+dialog prevents accidental approval and makes the decision visible. It uses a
+layer-shell overlay so normal windows cannot cover it. This is visibility, not
+isolation, and it does not prove that a human clicked. This is recorded in `SAFETY.md` and repeated
 in the MCP instructions and the `unbox` skill.
 
 Severity: accepted design limitation for the target threat model.

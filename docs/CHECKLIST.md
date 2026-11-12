@@ -119,6 +119,12 @@ verification command. An unchecked item is not verified on this host.
 - [x] Junk client and abrupt disconnect tests.
 - [x] The Python sidecar is removed; no Python runs at runtime.
 - [x] AX parity tests pass.
+- [x] `observe` and `wait` accept numeric or string window ids.
+- [x] `grants` separates active session grants from request history and reports
+  `status_reason` for errors.
+- [x] Batch access requests open one dialog for up to 16 paths.
+- [x] The approval dialog uses layer-shell overlay and stays above fullscreen
+  windows.
 
 ## Phase 6: hardening and release prep
 

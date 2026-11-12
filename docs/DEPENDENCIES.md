@@ -27,7 +27,7 @@ Cargo writes `Cargo.lock`. Treat it as generated state. `cargo update` refreshes
 | `nix` | platform | Safe `setns` and `unshare` wrappers |
 | `libc` | unbox-sys only | Raw syscall and ioctl numbers |
 | `unbox-sys` | platform | `open_tree`, `move_mount`, `NS_GET_USERNS` |
-| `gtk4` | `unbox-approval` | Native approval dialog |
+| `gtk4`, `gtk4-layer-shell` | `unbox-approval` | Native approval dialog on the overlay layer |
 | `base64` | `unbox-mcp` | Image content blocks for screenshots |
 | `wayland-client` | platform | Sandbox pointer input |
 | `wayland-protocols-wlr` | platform | Sandbox virtual pointer protocol |
@@ -100,7 +100,7 @@ The MCP layer starts hand-rolled. `rmcp` is a candidate after the tool schema is
 
 ### `unbox-approval`
 
-- `gtk4` for the approval window
+- `gtk4` and `gtk4-layer-shell` for the approval window
 - `glib` for the main loop and timeout
 
 This is a separate binary. The MCP server, CLI, and platform crates do not link
@@ -149,7 +149,7 @@ FUSE is not part of the plan. The live grant path uses kernel bind mounts.
 | `dbus-run-session` / `dbus-daemon` | Private bus | None |
 | `at-spi2-core` services | Accessibility | None |
 | `libxkbcommon` / `xkbcli` | Named keysym lookup for the Rust virtual keyboard | Embedded US keymap, static fallback |
-| `gtk4` | Approval dialog (`unbox-approval`) | None for the native dialog; zenity is the fallback |
+| `gtk4`, `gtk4-layer-shell` | Approval dialog (`unbox-approval`) and overlay placement | None for the native dialog; zenity is the fallback |
 | `grim` | Screenshots and regions | None in this release |
 | `import` (ImageMagick) | X11 window screenshots | `grim` window region |
 | `xdotool` | X11 keyboard input | Wayland virtual keyboard |

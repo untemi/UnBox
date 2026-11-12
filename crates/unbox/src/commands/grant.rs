@@ -43,33 +43,17 @@ fn print_scope(path: &std::path::Path, mode: GrantMode) {
     eprintln!("{scope}");
 }
 
-fn print_state(base: &std::path::Path, state: &unbox_core::SessionState) -> anyhow::Result<()> {
-    let requests = unbox_platform::requests::list(base)?;
+fn print_state(base: &std::path::Path) -> anyhow::Result<()> {
     println!(
         "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "grants": state.grants,
-            "requests": requests,
-        }))?
+        serde_json::to_string_pretty(&unbox_platform::requests::view(base)?)?
     );
     Ok(())
 }
 
 pub fn run(args: GrantArgs) -> anyhow::Result<()> {
     match args.command {
-        GrantCommand::List => {
-            let state = super::state()?;
-            let grants = state.map(|state| state.grants).unwrap_or_default();
-            let requests = unbox_platform::requests::list(&super::base())?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "grants": grants,
-                    "requests": requests,
-                }))?
-            );
-            Ok(())
-        }
+        GrantCommand::List => print_state(&super::base()),
         GrantCommand::Add {
             path,
             mode,
@@ -91,14 +75,14 @@ pub fn run(args: GrantArgs) -> anyhow::Result<()> {
                     "warning: write guards are disabled for this grant; hooks and editor tasks can be changed"
                 );
             }
-            let state = unbox_platform::grants::add_with_timeout(&base, grant, timeout_seconds)?;
-            print_state(&base, &state)
+            let _state = unbox_platform::grants::add_with_timeout(&base, grant, timeout_seconds)?;
+            print_state(&base)
         }
         GrantCommand::Revoke { path } => {
             let path = super::expand_path(&path)?;
             let base = super::base();
-            let state = unbox_platform::grants::revoke(&base, &path)?;
-            print_state(&base, &state)
+            let _state = unbox_platform::grants::revoke(&base, &path)?;
+            print_state(&base)
         }
     }
 }

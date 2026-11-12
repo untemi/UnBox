@@ -135,23 +135,27 @@ Grants belong to one session. `sandbox_restart` reuses the grants already approv
 
 **Only the user can approve. The agent must never approve.**
 
-1. The agent calls `request_access` with path, mode, and reason.
-2. The MCP records a pending request and spawns the grant helper, which opens a
-   modal Approve/Deny dialog on the user's desktop.
-3. The user clicks Approve or Deny. The MCP has no approval argument.
-4. On Approve, the helper applies the grant to the running session, the MCP
-   marks the request `approved`, and the app sees the path without a restart.
-   On Deny, the request becomes `denied` and nothing is mounted. The deny flow
-   accepts an optional reason, and the reason is shown to the agent.
-5. The `grants` tool lists the result.
+1. The agent calls `request_access` with one path, or a `paths` batch of up to
+   16 entries. Each entry has its own mode, reason, guards, and tmpfs size.
+2. The MCP records the pending requests and spawns one grant helper. The helper
+   opens one Approve/Deny dialog for the whole batch on the user's desktop. The
+   dialog is a Wayland layer-shell surface on the overlay layer, so normal
+   windows cannot cover it.
+3. The user clicks Approve or Deny once. The MCP has no approval argument.
+4. On Approve, the helper applies each grant to the running session, the MCP
+   marks each request `approved` or `error`, and the app sees successful paths
+   without a restart. A partial result lists applied and failed paths. On Deny,
+   the requests become `denied` and nothing is mounted. The deny flow accepts
+   an optional reason, and the reason is shown to the agent.
+5. The `grants` tool lists the active grants and the request history.
 
 `unbox grant add` and the hidden helper use the same dialog. There is no
 non-interactive CLI or helper apply path. A command can open the dialog, but it
 cannot approve the request.
 
 Only one approval dialog can be open at a time. Pending requests are capped at
-five. If no graphical session is available, the MCP falls back to a desktop
-notification and the pending list.
+16. A batch is shown in one scrollable dialog. If no graphical session is
+available, the MCP falls back to a desktop notification and the pending list.
 
 The CLI remains available for a manual grant. It also opens the dialog:
 
@@ -159,9 +163,16 @@ The CLI remains available for a manual grant. It also opens the dialog:
 unbox grant add PATH --mode MODE
 ```
 
-Pending requests are capped at five. The reason is shown as untrusted model text.
-A request moves to `approved` when a matching grant is added and to `revoked`
-when that grant is removed. A request that the user ignores stays `pending`.
+Pending requests are capped at 16. The reason is shown as untrusted model text.
+A request moves to `approved` when a matching grant is added, to `error` with a
+`status_reason` when application fails, and to `revoked` when that grant is
+removed. A request that the user ignores stays `pending`.
+
+`grants` returns active grants for the running session, pending requests, the
+last 20 request records, and a status summary. `sandbox_restart` keeps active
+grants. `sandbox_stop` or a new start clears them. Request history persists
+across sessions and each record includes its `session_id` and any
+`status_reason`, so a stale session is not confused with an active one.
 
 A live grant may be added under an existing grant; the deeper mount wins. Adding
 a parent grant over an existing nested grant is rejected, because it would
@@ -176,8 +187,9 @@ There are no approval tiers, TTLs, or rate-limit machinery in v1.
 
 The GUI dialog must show the canonical path, the mode, the recursive scope, and
 the reason as untrusted text. The buttons are Approve and Deny, with Deny as
-the default. The dialog is the approval. `unbox grant add` shows the same text
-for a manual grant, but the command is explicit and non-interactive.
+the default. The dialog is the approval. It runs as a layer-shell overlay, so
+it stays above normal windows. `unbox grant add` shows the same text for a
+manual grant, but the command opens the same dialog.
 
 For `read`:
 
@@ -280,7 +292,7 @@ bubblewrap 0.13.1. Overlay on other filesystems is still untested.
 ### Live grants
 
 - request while running
-- pending requests are capped at five
+- pending requests are capped at sixteen
 - a pending request changes nothing
 - the user runs `unbox grant add`
 - path appears without a restart

@@ -17,7 +17,7 @@ pub struct Target {
 pub fn target(
     state: &SessionState,
     app: Option<&str>,
-    window: Option<&str>,
+    window: Option<&Value>,
 ) -> Result<Target, String> {
     let socket = state
         .sway_sock
@@ -27,42 +27,93 @@ pub fn target(
         .map_err(|error| error.to_string())?
         .windows()
         .map_err(|error| error.to_string())?;
-    let matches = |candidate: &&unbox_platform::sway::Window| {
-        app.is_none_or(|app| {
-            candidate
-                .app_id
-                .to_lowercase()
-                .contains(&app.to_lowercase())
-                || candidate.title.to_lowercase().contains(&app.to_lowercase())
-        }) && window.is_none_or(|window| {
-            candidate
-                .title
-                .to_lowercase()
-                .contains(&window.to_lowercase())
-        })
+
+    let selected = match window {
+        None => windows
+            .iter()
+            .filter(|candidate| app_matches(candidate, app))
+            .find(|candidate| candidate.focused)
+            .or_else(|| windows.iter().find(|candidate| app_matches(candidate, app)))
+            .cloned(),
+        Some(Value::Number(number)) => {
+            let id = number
+                .as_u64()
+                .ok_or_else(|| "window id must be a non-negative integer".to_string())?;
+            windows
+                .iter()
+                .find(|candidate| candidate.id.0 == id && app_matches(candidate, app))
+                .cloned()
+        }
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Err("window must be a Sway id or a title/app selector".into());
+            }
+            let by_id = text
+                .parse::<u64>()
+                .ok()
+                .and_then(|id| {
+                    windows
+                        .iter()
+                        .find(|candidate| candidate.id.0 == id && app_matches(candidate, app))
+                })
+                .cloned();
+            by_id.or_else(|| {
+                let name = text.to_lowercase();
+                let mut matches = windows
+                    .iter()
+                    .filter(|candidate| {
+                        app_matches(candidate, app) && window_identity_matches(candidate, &name)
+                    })
+                    .collect::<Vec<_>>();
+                if matches.is_empty() {
+                    matches = windows
+                        .iter()
+                        .filter(|candidate| candidate.title.to_lowercase().contains(&name))
+                        .collect();
+                }
+                matches
+                    .iter()
+                    .find(|candidate| candidate.focused)
+                    .map(|candidate| (*candidate).clone())
+                    .or_else(|| matches.first().map(|candidate| (*candidate).clone()))
+            })
+        }
+        Some(_) => return Err("window must be a Sway id or a title/app selector".into()),
     };
-    let selected = windows
-        .iter()
-        .filter(matches)
-        .find(|candidate| candidate.focused)
-        .or_else(|| windows.iter().find(matches))
-        .cloned();
-    Ok(match selected {
-        Some(selected) => Target {
-            app: String::new(),
-            window: window
-                .map(str::to_string)
-                .unwrap_or_else(|| selected.title.clone()),
-            pid: selected.pid,
-            id: selected.id.0,
-        },
-        None => Target {
-            app: app.unwrap_or("").to_string(),
-            window: window.unwrap_or("").to_string(),
-            pid: 0,
-            id: 0,
-        },
+
+    let Some(selected) = selected else {
+        let label = match window {
+            Some(Value::Number(number)) => number.to_string(),
+            Some(Value::String(text)) => text.clone(),
+            _ => "no matching window".into(),
+        };
+        return Err(format!("window_not_found: {label}"));
+    };
+    Ok(Target {
+        app: String::new(),
+        window: selected.title,
+        pid: selected.pid,
+        id: selected.id.0,
     })
+}
+
+fn app_matches(window: &unbox_platform::sway::Window, app: Option<&str>) -> bool {
+    app.is_none_or(|app| {
+        window.app_id.to_lowercase().contains(&app.to_lowercase())
+            || window.title.to_lowercase().contains(&app.to_lowercase())
+    })
+}
+
+fn window_identity_matches(window: &unbox_platform::sway::Window, name: &str) -> bool {
+    [
+        &window.app_id,
+        &window.class,
+        &window.instance,
+        &window.title,
+    ]
+    .iter()
+    .any(|value| value.to_lowercase().contains(name))
 }
 
 pub fn render(response: &Value) -> String {

@@ -12,6 +12,7 @@ Tested on Arch Linux with:
 | bubblewrap | 0.13.1 |
 | D-Bus | 1.16.2 |
 | GTK4 | 4.24.1 |
+| gtk4-layer-shell | 1.3.0 |
 | libxkbcommon | 1.13.2 |
 | AT-SPI | 2.62.1 |
 | xkbcli | 1.13.2 |
@@ -26,7 +27,8 @@ filter generation, the 32-bit loader, and cgroup v2 controllers.
 - `start`, `stop`, `status`, `exec`, `windows`, `shot`, and `doctor`.
 - Headless Sway with `foot`, window listing, and screenshots.
 - Live `read`, `write`, and `tmpfs` grants, nested grants, and revoke.
-- Approval dialog, deny reasons, and no silent command apply.
+- Approval dialog, deny reasons, batch approval, overlay layer placement, and
+  no silent command apply.
 - Default seccomp: 32-bit probe killed with SIGSYS; `ptrace` denied.
 - `--allow-32bit`: 32-bit probe runs; 32-bit `ptrace` returns EPERM; x32 stays
   killed.

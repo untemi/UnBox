@@ -10,8 +10,12 @@
 //! with real button clicks. If neither is available, the caller falls back to
 //! the pending-request list and a notification.
 
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use unbox_core::GrantMode;
 
@@ -35,6 +39,17 @@ pub fn ask_with_timeout(request: &AccessRequest, timeout: u64) -> Decision {
         return run_dialog(&dialog, request, timeout);
     }
     zenity_ask(request, timeout)
+}
+
+pub fn ask_batch_with_timeout(requests: &[AccessRequest], timeout: u64) -> Decision {
+    let timeout = timeout.clamp(5, 3600);
+    if requests.is_empty() {
+        return Decision::Unavailable("no access requests".into());
+    }
+    if let Some(dialog) = dialog_binary() {
+        return run_dialog_batch(&dialog, requests, timeout);
+    }
+    zenity_ask_batch(requests, timeout)
 }
 
 fn dialog_binary() -> Option<PathBuf> {
@@ -89,6 +104,82 @@ fn run_dialog(path: &Path, request: &AccessRequest, timeout: u64) -> Decision {
     }
 }
 
+fn run_dialog_batch(path: &Path, requests: &[AccessRequest], timeout: u64) -> Decision {
+    let file = match write_batch_file(requests) {
+        Ok(file) => file,
+        Err(error) => return Decision::Unavailable(error),
+    };
+    let output = Command::new(path)
+        .env("PATH", "/usr/bin:/bin")
+        .env("NO_AT_BRIDGE", "1")
+        .env("GTK_A11Y", "none")
+        .env("GDK_BACKEND", "wayland")
+        .arg("--requests-file")
+        .arg(&file)
+        .arg("--timeout")
+        .arg(timeout.to_string())
+        .stdin(Stdio::null())
+        .output();
+    let _ = fs::remove_file(&file);
+    decision_from_output(output, "unbox-approval")
+}
+
+fn write_batch_file(requests: &[AccessRequest]) -> Result<PathBuf, String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "unbox-approval-{}-{nanos}.json",
+        std::process::id()
+    ));
+    let bytes = serde_json::to_vec(requests)
+        .map_err(|error| format!("could not encode access requests: {error}"))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| format!("could not create the approval request file: {error}"))?;
+    file.write_all(&bytes)
+        .map_err(|error| format!("could not write the approval request file: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("could not sync the approval request file: {error}"))?;
+    Ok(path)
+}
+
+fn decision_from_output(
+    output: Result<std::process::Output, std::io::Error>,
+    name: &str,
+) -> Decision {
+    match output {
+        Ok(output) if output.status.success() => Decision::Approved,
+        Ok(output) => match output.status.code() {
+            Some(1) => {
+                let reason = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                Decision::Denied {
+                    reason: if reason.is_empty() {
+                        None
+                    } else {
+                        Some(reason)
+                    },
+                }
+            }
+            Some(5) => Decision::TimedOut,
+            other => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let detail = stderr.trim();
+                Decision::Unavailable(if detail.is_empty() {
+                    format!("{name} exited with {other:?}")
+                } else {
+                    detail.to_string()
+                })
+            }
+        },
+        Err(error) => Decision::Unavailable(format!("could not start {name}: {error}")),
+    }
+}
+
 fn zenity_ask(request: &AccessRequest, timeout: u64) -> Decision {
     let text = dialog_text(request);
     let status = Command::new("/usr/bin/zenity")
@@ -121,6 +212,58 @@ fn zenity_ask(request: &AccessRequest, timeout: u64) -> Decision {
         },
         Err(error) => Decision::Unavailable(error.to_string()),
     }
+}
+
+fn zenity_ask_batch(requests: &[AccessRequest], timeout: u64) -> Decision {
+    let text = batch_dialog_text(requests);
+    let status = Command::new("/usr/bin/zenity")
+        .env("PATH", "/usr/bin:/bin")
+        .env("NO_AT_BRIDGE", "1")
+        .env("GTK_A11Y", "none")
+        .env("GDK_BACKEND", "wayland")
+        .arg("--question")
+        .arg("--title=UnBox access requests")
+        .arg("--no-markup")
+        .arg("--modal")
+        .arg("--default-cancel")
+        .arg("--ok-label=Approve all")
+        .arg("--cancel-label=Deny")
+        .arg("--width=620")
+        .arg(format!("--timeout={timeout}"))
+        .arg("--icon=dialog-question")
+        .arg(format!("--text={text}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    match status {
+        Ok(status) if status.success() => Decision::Approved,
+        Ok(status) => match status.code() {
+            Some(1) => Decision::Denied { reason: None },
+            Some(5) => Decision::TimedOut,
+            other => Decision::Unavailable(format!("zenity exited with {other:?}")),
+        },
+        Err(error) => Decision::Unavailable(error.to_string()),
+    }
+}
+
+fn batch_dialog_text(requests: &[AccessRequest]) -> String {
+    let mut text = format!(
+        "The agent is asking for access to {} paths.\n",
+        requests.len()
+    );
+    for (index, request) in requests.iter().enumerate() {
+        text.push_str(&format!(
+            "\n{}. {}: {}\n   Reason: {}\n",
+            index + 1,
+            request.mode.as_str(),
+            request.path.display(),
+            request.reason
+        ));
+    }
+    text.push_str("\nOnly you can approve. Approve all of these?");
+    text
 }
 
 fn approval_timeout() -> u64 {
@@ -192,6 +335,8 @@ mod tests {
             timeout_seconds: 300,
             status: "pending".into(),
             deny_reason: None,
+            status_reason: None,
+            session_id: None,
         }
     }
 

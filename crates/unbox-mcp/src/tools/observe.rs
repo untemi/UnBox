@@ -12,7 +12,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "properties": {
                 "app": {"type": "string", "description": "AT-SPI app name or Sway app id/title filter."},
                 "app_id": {"type": "string", "description": "Alias for app."},
-                "window": {"type": "string", "description": "Window title substring."},
+                "window": {"type": ["integer", "string"], "description": "Sway window id or title/app selector."},
                 "title": {"type": "string", "description": "Alias for window."},
                 "max_nodes": {"type": "integer", "minimum": 1, "maximum": 250, "default": 250},
                 "max_depth": {"type": "integer", "minimum": 1, "maximum": 25, "default": 25},

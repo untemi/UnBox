@@ -201,11 +201,14 @@ plus remount; the descriptor moves live in `unbox-sys`.
 
 The flow is:
 
-1. The model calls `request_access` with path, mode, and reason.
-2. The MCP records a pending request and opens a modal Approve/Deny dialog.
-3. The user clicks Approve or Deny.
-4. On Approve, the MCP validates the path and applies the mount. On Deny, it
-   records the denial and changes nothing.
+1. The model calls `request_access` with one path and mode, or a `paths` batch
+   of up to 16 entries.
+2. The MCP records the pending requests and opens one Approve/Deny dialog on
+   the Wayland overlay layer. Normal and fullscreen windows cannot cover it.
+3. The user clicks Approve or Deny once.
+4. On Approve, the MCP validates each path and applies each mount. On Deny, it
+   records the denial and changes nothing. A partial apply reports each failed
+   path and stores its reason.
 
 Rules:
 
@@ -221,7 +224,7 @@ Rules:
 - If no graphical session is available, the request falls back to a desktop
   notification and the pending list.
 - Only one approval dialog can be open at a time.
-- Cap pending requests at five.
+- Cap pending requests at sixteen.
 - The reason is shown as untrusted text.
 - No approval flag in the MCP tool.
 - No approval token in a model-visible field.
@@ -298,6 +301,8 @@ mount any host path that user can read into the sandbox.
 - GPU mode is on by default when a usable `/dev/dri` node is present. Sandbox
   apps get direct DRM access, not a virtualized GPU. Set `gpu: false` for a
   CPU-only session.
+- Access approval uses one layer-shell overlay dialog for the whole batch.
+  Normal windows cannot cover it. Only the user can approve.
 
 ## Seccomp
 
@@ -383,7 +388,7 @@ Every rule above needs a test:
 - a socket without the session token is rejected
 - an MCP request cannot grant access
 - a pending request changes nothing
-- pending requests are capped at five
+- pending requests are capped at sixteen
 - a revoked grant stops serving
 - a live `read` mount is read-only
 - a live `tmpfs` mount is discarded

@@ -8,7 +8,7 @@ UnBox is the only implementation.
 
 ## Status
 
-Version 1.6.0 is implemented on Arch. The current state is tracked in
+Version 1.7.0 is implemented on Arch. The current state is tracked in
 `CHECKLIST.md`.
 
 - The workspace builds, formats, and tests in the six-crate layout.
@@ -24,8 +24,9 @@ Version 1.6.0 is implemented on Arch. The current state is tracked in
   a real headless Sway session, including a screenshot with a running app.
 - Live `read`, `write`, and `tmpfs` grants work while an app is running.
   Revoke removes the mount.
-- `request_access` opens a modal Approve/Deny dialog, capped at five pending
-  requests, and has no approval path in MCP. The CLI and helper open the same
+- `request_access` opens one layer-shell overlay Approve/Deny dialog for a
+  batch of up to 16 paths, and has no approval path in MCP. Pending requests are
+  capped at sixteen. The CLI and helper open the same
   dialog, so there is no silent command apply.
 - The policy fixes and tests for most-specific-wins and component containment
   are in place.
@@ -130,7 +131,7 @@ This is a write-mode safety default, not a general deny list. It can be overridd
 - The model may request access. It never approves.
 - The request is notification-only. It writes a pending request; it does not change the grant set.
 - The user runs `unbox grant add PATH --mode MODE`.
-- The `grants` MCP tool lists active grants and pending requests. Cap pending requests at five.
+- The `grants` MCP tool lists active grants and pending requests. Cap pending requests at sixteen.
 - The reason is shown as untrusted text.
 - No approval tiers, TTLs, or rate-limit machinery in v1.
 - If the harness gives the model a host shell as the user, no grant system matters. The threat model says so.
@@ -250,7 +251,7 @@ Scope:
 - Implement `read` live grants first.
 - Implement `write` live grants next.
 - Implement `tmpfs` live grants after the overlay path is proven.
-- Add `request_access` with a modal user approval dialog. Cap pending requests at five.
+- Add `request_access` with a modal user approval dialog. Cap pending requests at sixteen.
 - Add the `grants` tool with active grants and pending requests.
 - Add the append-only audit log for grant add and revoke.
 - Use the reviewed `unbox-sys` crate for `NS_GET_USERNS`.
@@ -433,4 +434,4 @@ are green.
 - Keyboard input is a Rust virtual-keyboard client, not `wtype`.
 - GPU passthrough is on by default when a usable DRM node is present.
   `--no-gpu` or `gpu: false` forces the CPU renderer.
-- The version is 1.6.0, with the 1.0.0 release gate plus the grant and diagnostics improvements.
+- The version is 1.7.0, with the 1.0.0 release gate plus the grant and diagnostics improvements.

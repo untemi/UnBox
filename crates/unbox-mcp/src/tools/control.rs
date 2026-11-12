@@ -6,7 +6,7 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(ToolSpec {
         name: "grants",
         title: "List grants",
-        description: "List active home grants and pending access requests.",
+        description: "List active grants for the current session, pending requests, recent request history, and status explanations.",
         input_schema: json!({"type": "object", "properties": {}}),
         annotations: ToolAnnotations {
             title: "List grants",
@@ -19,24 +19,43 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(ToolSpec {
         name: "request_access",
         title: "Request home access",
-        description: "Ask the user for access to a path under their home directory. \
-                      This opens a modal Approve/Deny dialog on the user's desktop. \
-                      Only the user can approve. The agent must never approve through a \
-                      command, input injection, or namespace tool. The request only \
-                      becomes a grant when the user clicks Approve. A denial may include \
-                      an optional reason.",
+        description: "Ask the user for access to one or more paths under their home directory. \
+                      One modal dialog covers the whole batch. Only the user can approve. \
+                      The agent must never approve through a command, input injection, or \
+                      namespace tool. Paths only become grants when the user clicks Approve. \
+                      A denial may include an optional reason.",
         input_schema: json!({
             "type": "object",
-            "required": ["path", "mode"],
+            "anyOf": [
+                {"required": ["path", "mode"]},
+                {"required": ["paths"]}
+            ],
             "properties": {
+                "paths": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "description": "Batch of paths shown in one approval dialog.",
+                    "items": {
+                        "type": "object",
+                        "required": ["path"],
+                        "properties": {
+                            "path": {"type": "string", "description": "Absolute path inside the user's home directory."},
+                            "mode": {"type": "string", "enum": ["read", "write", "tmpfs"], "description": "Mode for this path. Falls back to the top-level mode."},
+                            "reason": {"type": "string", "description": "Optional per-path reason."},
+                            "write_guards": {"type": "boolean", "description": "Optional per-path write guard setting."},
+                            "tmpfs_size_mb": {"type": "integer", "minimum": 64, "maximum": 65536, "description": "Optional per-path tmpfs size."}
+                        }
+                    }
+                },
                 "path": {
                     "type": "string",
-                    "description": "Absolute path inside the user's home directory."
+                    "description": "Absolute path inside the user's home directory. Legacy single-path form."
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["read", "write", "tmpfs"],
-                    "description": "read grants read-only access, write persists changes, tmpfs is ephemeral."
+                    "description": "Default mode for paths entries that omit mode, or the mode for path. read grants read-only access, write persists changes, tmpfs is ephemeral."
                 },
                 "reason": {
                     "type": "string",

@@ -150,7 +150,7 @@ the CLI's short-lived grant helper.
 - `unbox-sys` depends only on `libc`.
 - `unbox-platform` depends on `unbox-core` and `unbox-sys`.
 - `unbox-mcp` depends on `unbox-core` and `unbox-platform`.
-- `unbox-approval` depends on GTK4 only.
+- `unbox-approval` depends on GTK4 and gtk4-layer-shell.
 - `unbox` depends on the libraries.
 - No library depends on a binary. The grant helper execs the sibling dialog.
 

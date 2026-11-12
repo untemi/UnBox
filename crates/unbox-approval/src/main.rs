@@ -185,6 +185,21 @@ struct Args {
 }
 
 fn main() {
+    if let Some((path, timeout)) = batch_args() {
+        let requests = match read_batch(&path) {
+            Ok(requests) => requests,
+            Err(error) => {
+                eprintln!("unbox-approval: {error}");
+                process::exit(2);
+            }
+        };
+        if requests.is_empty() {
+            eprintln!("unbox-approval: no access requests");
+            process::exit(2);
+        }
+        run_batch(requests, timeout);
+        return;
+    }
     let args = match parse_args() {
         Ok(args) => args,
         Err(error) => {
@@ -230,6 +245,7 @@ fn main() {
     let deny_reason = Rc::new(RefCell::new(None::<String>));
 
     let main_content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    main_content.set_vexpand(true);
     main_content.set_margin_top(16);
     main_content.set_margin_bottom(16);
     main_content.set_margin_start(20);
@@ -466,6 +482,7 @@ fn main() {
         window.add_controller(controller);
     }
 
+    configure_overlay(&window);
     window.present();
     {
         let deny = deny.clone();
@@ -480,6 +497,367 @@ fn main() {
         println!("{reason}");
     }
     process::exit(decision.get());
+}
+
+#[derive(serde::Deserialize)]
+struct BatchRequest {
+    path: String,
+    mode: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    tmpfs_size_mb: Option<u64>,
+}
+
+fn batch_args() -> Option<(String, u32)> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut file = None;
+    let mut timeout = 300u32;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--requests-file" => {
+                file = args.get(index + 1).cloned();
+                index += 2;
+            }
+            "--timeout" => {
+                timeout = args
+                    .get(index + 1)
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(300);
+                index += 2;
+            }
+            _ => index += 1,
+        }
+    }
+    file.map(|file| (file, timeout.clamp(5, 3600)))
+}
+
+fn read_batch(path: &str) -> Result<Vec<BatchRequest>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("could not read {path}: {error}"))?;
+    let requests: Vec<BatchRequest> =
+        serde_json::from_str(&text).map_err(|error| format!("invalid request file: {error}"))?;
+    for request in &requests {
+        if Mode::parse(&request.mode).is_none() {
+            return Err(format!("invalid mode in request file: {}", request.mode));
+        }
+    }
+    Ok(requests)
+}
+
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Read => "read",
+        Mode::Write => "write",
+        Mode::Tmpfs => "tmpfs",
+    }
+}
+
+fn run_batch(requests: Vec<BatchRequest>, timeout: u32) {
+    if gtk::init().is_err() {
+        eprintln!("unbox-approval: could not initialize GTK");
+        process::exit(2);
+    }
+    let Some(display) = gtk::gdk::Display::default() else {
+        eprintln!("unbox-approval: no display");
+        process::exit(2);
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data(CSS);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+
+    let aggregate = if requests.iter().any(|request| request.mode == "write") {
+        Mode::Write
+    } else if requests.iter().any(|request| request.mode == "tmpfs") {
+        Mode::Tmpfs
+    } else {
+        Mode::Read
+    };
+    let count = requests.len();
+
+    let window = gtk::Window::builder()
+        .title("UnBox Access Requests")
+        .default_width(580)
+        .default_height(600)
+        .resizable(false)
+        .build();
+    window.set_modal(true);
+
+    let decision = Rc::new(Cell::new(1));
+    let main_loop = glib::MainLoop::new(None, false);
+    let deny_reason = Rc::new(RefCell::new(None::<String>));
+
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let accent = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    accent.set_height_request(3);
+    accent.add_css_class("accent");
+    accent.add_css_class(aggregate.accent());
+    root.append(&accent);
+
+    let main_content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    main_content.set_vexpand(true);
+    main_content.set_margin_top(16);
+    main_content.set_margin_bottom(16);
+    main_content.set_margin_start(20);
+    main_content.set_margin_end(20);
+
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let icon = gtk::Image::from_icon_name(aggregate.icon());
+    icon.set_pixel_size(34);
+    icon.add_css_class(aggregate.icon_class());
+    icon.set_valign(gtk::Align::Start);
+    header.append(&icon);
+    let titles = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    titles.set_hexpand(true);
+    titles.append(&label(&format!("{count} access requests"), "title"));
+    titles.append(&label(
+        &format!("The agent wants access to {count} folders. Only you can approve."),
+        "subtitle",
+    ));
+    header.append(&titles);
+    main_content.append(&header);
+
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    for request in &requests {
+        let mode = Mode::parse(&request.mode).unwrap_or(aggregate);
+        let card = card();
+        let badge = label(
+            &format!("{} ACCESS", mode_name(mode).to_uppercase()),
+            "eyebrow",
+        );
+        card.append(&badge);
+        card.append(&label(&request.path, "path"));
+        if !request.reason.trim().is_empty() {
+            card.append(&label(&request.reason, "reason"));
+        }
+        if let Some(size) = request.tmpfs_size_mb {
+            card.append(&label(
+                &format!("Temporary space: up to {size} MiB."),
+                "scope",
+            ));
+        }
+        list.append(&card);
+    }
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .min_content_height(380)
+        .max_content_height(440)
+        .child(&list)
+        .build();
+    scroll.set_vexpand(true);
+    main_content.append(&scroll);
+
+    if let Some(warning) = requests
+        .iter()
+        .find_map(|request| sensitive_warning(&request.path))
+    {
+        main_content.append(&label(warning, "danger"));
+    }
+
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let deny = gtk::Button::with_label("Deny");
+    deny.set_size_request(84, 34);
+    let allow = gtk::Button::with_label(&format!("Allow all {count}"));
+    allow.set_size_request(168, 34);
+    allow.add_css_class(match aggregate {
+        Mode::Write => "destructive-action",
+        Mode::Read | Mode::Tmpfs => "suggested-action",
+    });
+    buttons.append(&deny);
+    buttons.append(&allow);
+    main_content.append(&buttons);
+
+    let deny_page = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    deny_page.set_margin_top(16);
+    deny_page.set_margin_bottom(16);
+    deny_page.set_margin_start(20);
+    deny_page.set_margin_end(20);
+    let deny_header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let deny_icon = gtk::Image::from_icon_name("process-stop-symbolic");
+    deny_icon.set_pixel_size(34);
+    deny_icon.add_css_class("icon-write");
+    deny_icon.set_valign(gtk::Align::Start);
+    deny_header.append(&deny_icon);
+    let deny_titles = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    deny_titles.set_hexpand(true);
+    deny_titles.append(&label("Deny these requests", "title"));
+    deny_titles.append(&label(
+        "The agent will see your reason if you add one.",
+        "subtitle",
+    ));
+    deny_header.append(&deny_titles);
+    deny_page.append(&deny_header);
+    let deny_card = card();
+    deny_card.append(&label("REASON", "eyebrow"));
+    let entry = gtk::Entry::new();
+    entry.set_placeholder_text(Some("Optional reason"));
+    entry.set_max_length(240);
+    entry.set_hexpand(true);
+    deny_card.append(&entry);
+    let no_reason = gtk::CheckButton::with_label("Don't share a reason");
+    deny_card.append(&no_reason);
+    deny_page.append(&deny_card);
+    let deny_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    deny_buttons.set_halign(gtk::Align::End);
+    let back = gtk::Button::with_label("Back");
+    back.set_size_request(84, 34);
+    let deny_final = gtk::Button::with_label("Deny all");
+    deny_final.set_size_request(140, 34);
+    deny_final.add_css_class("destructive-action");
+    deny_buttons.append(&back);
+    deny_buttons.append(&deny_final);
+    deny_page.append(&deny_buttons);
+
+    let stack = gtk::Stack::new();
+    stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+    stack.set_transition_duration(120);
+    stack.set_vhomogeneous(false);
+    stack.add_named(&main_content, Some("main"));
+    stack.add_named(&deny_page, Some("deny"));
+    root.append(&stack);
+    window.set_child(Some(&root));
+
+    {
+        let stack = stack.clone();
+        let entry = entry.clone();
+        let no_reason = no_reason.clone();
+        deny.connect_clicked(move |_| {
+            stack.set_visible_child_name("deny");
+            if !no_reason.is_active() {
+                entry.grab_focus();
+            }
+        });
+    }
+    {
+        let decision = decision.clone();
+        let main_loop = main_loop.clone();
+        allow.connect_clicked(move |_| {
+            decision.set(0);
+            main_loop.quit();
+        });
+    }
+    {
+        let stack = stack.clone();
+        let deny = deny.clone();
+        back.connect_clicked(move |_| {
+            stack.set_visible_child_name("main");
+            deny.grab_focus();
+        });
+    }
+    {
+        let reason = deny_reason.clone();
+        let decision = decision.clone();
+        let main_loop = main_loop.clone();
+        let entry = entry.clone();
+        let no_reason = no_reason.clone();
+        deny_final.connect_clicked(move |_| {
+            let text = entry.text().trim().to_string();
+            *reason.borrow_mut() = if no_reason.is_active() || text.is_empty() {
+                None
+            } else {
+                Some(text)
+            };
+            decision.set(1);
+            main_loop.quit();
+        });
+    }
+    {
+        let deny_final = deny_final.clone();
+        entry.connect_activate(move |_| deny_final.emit_clicked());
+    }
+    {
+        let entry = entry.clone();
+        let deny_final = deny_final.clone();
+        no_reason.connect_toggled(move |checkbox| {
+            entry.set_sensitive(!checkbox.is_active());
+            if checkbox.is_active() {
+                deny_final.grab_focus();
+            } else {
+                entry.grab_focus();
+            }
+        });
+    }
+    {
+        let decision = decision.clone();
+        let main_loop = main_loop.clone();
+        window.connect_close_request(move |_| {
+            decision.set(1);
+            main_loop.quit();
+            glib::Propagation::Stop
+        });
+    }
+    {
+        let decision = decision.clone();
+        let main_loop = main_loop.clone();
+        glib::timeout_add_seconds_local(timeout, move || {
+            decision.set(5);
+            main_loop.quit();
+            glib::ControlFlow::Break
+        });
+    }
+    {
+        let stack = stack.clone();
+        let entry = entry.clone();
+        let deny_final = deny_final.clone();
+        let decision = decision.clone();
+        let main_loop = main_loop.clone();
+        let controller = gtk::EventControllerKey::new();
+        controller.connect_key_pressed(move |_, keyval, _, _| match keyval {
+            gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
+                if stack.visible_child_name().as_deref() == Some("deny") {
+                    deny_final.emit_clicked();
+                } else {
+                    stack.set_visible_child_name("deny");
+                    entry.grab_focus();
+                }
+                glib::Propagation::Stop
+            }
+            gtk::gdk::Key::Escape => {
+                if stack.visible_child_name().as_deref() == Some("deny") {
+                    stack.set_visible_child_name("main");
+                } else {
+                    decision.set(1);
+                    main_loop.quit();
+                }
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        });
+        window.add_controller(controller);
+    }
+
+    scroll.vadjustment().set_value(0.0);
+    configure_overlay(&window);
+    window.present();
+    {
+        let deny = deny.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+            deny.grab_focus();
+        });
+    }
+    main_loop.run();
+    if decision.get() == 1
+        && let Some(reason) = deny_reason.borrow().as_deref()
+    {
+        println!("{reason}");
+    }
+    process::exit(decision.get());
+}
+
+fn configure_overlay(window: &gtk::Window) {
+    use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
+    window.init_layer_shell();
+    window.set_namespace(Some("unbox-approval"));
+    window.set_layer(Layer::Overlay);
+    window.set_keyboard_mode(KeyboardMode::OnDemand);
+    window.set_exclusive_zone(0);
 }
 
 fn sensitive_warning(path: &str) -> Option<&'static str> {
@@ -567,7 +945,7 @@ fn label(text: &str, class: &str) -> gtk::Label {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, parse_args_from};
+    use super::{Mode, parse_args_from, read_batch};
 
     fn args(values: &[&str]) -> Result<super::Args, String> {
         parse_args_from(values.iter().map(|value| value.to_string()))
@@ -590,6 +968,28 @@ mod tests {
         assert!(args(&["--mode", "read"]).is_err());
         assert!(args(&["--path", "/home/u/p"]).is_err());
         assert!(args(&["--path", "/home/u/p", "--mode", "root"]).is_err());
+    }
+
+    #[test]
+    fn reads_a_batch_file() {
+        let path = std::env::temp_dir().join(format!(
+            "unbox-approval-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            r#"[{"path":"/home/u/a","mode":"read","reason":"a"},{"path":"/home/u/b","mode":"tmpfs","reason":"b","tmpfs_size_mb":128}]"#,
+        )
+        .unwrap();
+        let requests = read_batch(path.to_str().unwrap()).unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].mode, "tmpfs");
+        assert_eq!(requests[1].tmpfs_size_mb, Some(128));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

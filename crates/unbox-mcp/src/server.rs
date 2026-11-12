@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -1330,13 +1330,274 @@ impl Server {
     }
 
     fn grants(&self) -> Result<Value, String> {
-        let state = session::load(&self.base).map_err(|error| error.to_string())?;
-        let grants = state.map(|state| state.grants).unwrap_or_default();
-        let pending = requests::list(&self.base).map_err(|error| error.to_string())?;
+        requests::view(&self.base).map_err(|error| error.to_string())
+    }
+
+    fn request_access_batch(&self, arguments: &Value) -> Result<Value, String> {
+        if arguments.get("path").is_some() {
+            return Err("use path or paths, not both".into());
+        }
+        let items = arguments
+            .get("paths")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "paths must be an array".to_string())?;
+        if items.is_empty() {
+            return Err("paths must contain at least one request".into());
+        }
+        if items.len() > requests::MAX_BATCH {
+            return Err(format!(
+                "paths is limited to {} entries",
+                requests::MAX_BATCH
+            ));
+        }
+        let default_reason = arguments
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("no reason given");
+        let default_guards = arguments
+            .get("write_guards")
+            .map(|value| value.as_bool().ok_or("write_guards must be a boolean"))
+            .transpose()?
+            .unwrap_or(true);
+        let default_tmpfs = arguments
+            .get("tmpfs_size_mb")
+            .map(|_| uint_arg(arguments, "tmpfs_size_mb", 4096, 64, 65_536))
+            .transpose()?;
+        let timeout_seconds = uint_arg(arguments, "timeout_seconds", 300, 5, 3600)?;
+        let default_mode = arguments.get("mode").and_then(Value::as_str);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+
+        let mut grants = Vec::with_capacity(items.len());
+        let mut new_requests = Vec::with_capacity(items.len());
+        let mut warnings = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for (index, item) in items.iter().enumerate() {
+            let object = item
+                .as_object()
+                .ok_or_else(|| format!("paths[{index}] must be an object"))?;
+            let raw_path = object
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("paths[{index}].path is required"))?;
+            let mode = object
+                .get("mode")
+                .and_then(Value::as_str)
+                .or(default_mode)
+                .ok_or_else(|| format!("paths[{index}].mode is required"))?;
+            let mode: GrantMode = mode
+                .parse()
+                .map_err(|error| format!("paths[{index}]: {error}"))?;
+            let reason = object
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or(default_reason);
+            let write_guards = object
+                .get("write_guards")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or_else(|| format!("paths[{index}].write_guards must be a boolean"))
+                })
+                .transpose()?
+                .unwrap_or(default_guards);
+            let tmpfs_size_mb = if mode == GrantMode::Tmpfs {
+                Some(match object.get("tmpfs_size_mb") {
+                    Some(_) => object
+                        .get("tmpfs_size_mb")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| format!("paths[{index}].tmpfs_size_mb must be an integer"))?
+                        .clamp(64, 65_536),
+                    None => default_tmpfs.unwrap_or(4096),
+                })
+            } else {
+                if object.get("tmpfs_size_mb").is_some() {
+                    return Err(format!(
+                        "paths[{index}].tmpfs_size_mb only applies to mode=tmpfs"
+                    ));
+                }
+                None
+            };
+            let path = PathBuf::from(raw_path);
+            if !path.is_absolute() {
+                return Err(format!("paths[{index}].path must be absolute"));
+            }
+            Grant::new(path.clone(), mode).map_err(|error| error.to_string())?;
+            let canonical = std::fs::canonicalize(&path)
+                .map_err(|error| format!("paths[{index}]: path does not exist: {error}"))?;
+            let grant = Grant::new(canonical, mode)
+                .map_err(|error| error.to_string())?
+                .with_guards(write_guards)
+                .with_tmpfs_size_mb(tmpfs_size_mb);
+            match &home {
+                Some(home) if !grant.path.starts_with(home) || grant.path == *home => {
+                    return Err(format!(
+                        "paths[{index}] must be inside the user's home directory: {}",
+                        grant.path.display()
+                    ));
+                }
+                None => return Err("HOME is not set".into()),
+                _ => {}
+            }
+            if !seen.insert(grant.path.clone()) {
+                return Err(format!(
+                    "paths[{index}] duplicates an earlier path and mode: {}",
+                    grant.path.display()
+                ));
+            }
+            if let Some(warning) = grant_warning(&grant.path, mode, write_guards) {
+                warnings.push(warning);
+            }
+            new_requests.push(requests::NewRequest {
+                path: grant.path.clone(),
+                mode,
+                reason: reason.to_string(),
+                tmpfs_size_mb,
+            });
+            grants.push(grant);
+        }
+
+        let created = requests::add_batch_with_options(&self.base, &new_requests, timeout_seconds)
+            .map_err(|error| error.to_string())?;
+        for (request, grant) in created.iter().zip(&grants) {
+            audit::record(
+                &self.base,
+                "request",
+                &grant.path,
+                Some(grant.mode),
+                "agent",
+                Some(&request.reason),
+            )
+            .map_err(|error| error.to_string())?;
+        }
+
+        if !self.interactive {
+            return Ok(json!({
+                "status": "pending",
+                "decision": "pending",
+                "applied": false,
+                "allApplied": false,
+                "requests": created,
+                "warnings": warnings,
+                "note": "Headless mode: no approval dialog was opened.",
+            }));
+        }
+
+        let running = session::load(&self.base)
+            .map_err(|error| error.to_string())?
+            .is_some_and(|state| session::is_alive(&state));
+        if !running {
+            if let Ok(Some(_lock)) = requests::try_approval_lock(&self.base) {
+                approval::no_session();
+            }
+            return Ok(json!({
+                "status": "pending",
+                "decision": "no_session",
+                "applied": false,
+                "allApplied": false,
+                "requests": created,
+                "warnings": warnings,
+                "note": "No sandbox session is running. Start one with unbox start and request again.",
+            }));
+        }
+
+        let outcome = match live_grants::add_batch_requested(
+            &self.base,
+            grants,
+            default_reason,
+            &created,
+            timeout_seconds,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let detail = error.to_string();
+                for request in &created {
+                    let _ = requests::set_status_with_reason(
+                        &self.base,
+                        &request.path,
+                        Some(request.mode),
+                        "error",
+                        Some(&detail),
+                    );
+                }
+                return Err(detail);
+            }
+        };
+        let updated = requests::list(&self.base).unwrap_or_else(|_| created.clone());
+        let rows: Vec<Value> = created
+            .iter()
+            .map(|request| {
+                let current = updated
+                    .iter()
+                    .find(|item| item.id == request.id)
+                    .unwrap_or(request);
+                json!({
+                    "id": current.id,
+                    "path": current.path,
+                    "mode": current.mode,
+                    "status": current.status,
+                    "statusReason": current.status_reason,
+                    "denyReason": current.deny_reason,
+                    "applied": outcome.applied.iter().any(|path| path == &current.path),
+                })
+            })
+            .collect();
+        let failed: Vec<Value> = outcome
+            .failed
+            .iter()
+            .map(|failure| json!({"path": failure.path, "error": failure.error}))
+            .collect();
+        let applied_count = outcome.applied.len();
+        let failed_count = failed.len();
+        let (status, decision, note) = match outcome.decision {
+            live_grants::BatchDecision::Approved if failed_count == 0 => (
+                "approved",
+                "approved",
+                "The user clicked Approve for the batch.".to_string(),
+            ),
+            live_grants::BatchDecision::Approved => (
+                "partial",
+                "approved",
+                format!("The user approved the batch, but {failed_count} grant(s) failed."),
+            ),
+            live_grants::BatchDecision::Denied { reason } => (
+                "denied",
+                "denied",
+                match reason {
+                    Some(reason) => format!("The user denied the batch: {reason}"),
+                    None => "The user denied the batch without a reason.".to_string(),
+                },
+            ),
+            live_grants::BatchDecision::TimedOut => (
+                "expired",
+                "timed_out",
+                "The approval dialog timed out.".to_string(),
+            ),
+            live_grants::BatchDecision::Busy => (
+                "busy",
+                "busy",
+                "Another approval dialog is already open.".to_string(),
+            ),
+            live_grants::BatchDecision::Unavailable(error) => (
+                "pending",
+                "unavailable",
+                format!("Could not open the approval dialog: {error}"),
+            ),
+        };
+        let all_applied = applied_count == created.len() && failed_count == 0;
         Ok(json!({
-            "grants": grants,
-            "requests": pending,
-            "note": "The agent cannot approve a request. The user must click Approve in the desktop dialog.",
+            "status": status,
+            "decision": decision,
+            "applied": applied_count > 0,
+            "allApplied": all_applied,
+            "appliedCount": applied_count,
+            "failedCount": failed_count,
+            "requests": rows,
+            "request": rows.first().cloned(),
+            "failed": failed,
+            "warnings": warnings,
+            "warning": warnings.first(),
+            "timeoutSeconds": timeout_seconds,
+            "note": note,
         }))
     }
 
@@ -2381,7 +2642,7 @@ impl Server {
             return Err("role is required for wait kind=element".into());
         }
         let app = arguments.get("app").and_then(Value::as_str);
-        let window = arguments.get("window").and_then(Value::as_str);
+        let window = arguments.get("window");
         let state = self.live_state()?;
         let target = if app.is_some() || window.is_some() {
             let target = ax::target(&state, app, window)?;
@@ -2690,10 +2951,7 @@ impl Server {
             .get("app")
             .and_then(Value::as_str)
             .or_else(|| arguments.get("app_id").and_then(Value::as_str));
-        let window = arguments
-            .get("window")
-            .and_then(Value::as_str)
-            .or_else(|| arguments.get("title").and_then(Value::as_str));
+        let window = arguments.get("window").or_else(|| arguments.get("title"));
         let state = self.live_state()?;
         let target = ax::target(&state, app, window)?;
 
@@ -2895,6 +3153,9 @@ impl Server {
     }
 
     fn request_access(&self, arguments: &Value) -> Result<Value, String> {
+        if arguments.get("paths").is_some() {
+            return self.request_access_batch(arguments);
+        }
         let path = arguments
             .get("path")
             .and_then(Value::as_str)
@@ -3047,9 +3308,16 @@ impl Server {
                 }))
             }
             Err(Error::ApprovalTimedOut) => {
-                requests::set_status(&self.base, &grant.path, Some(mode), "expired")
-                    .map_err(|error| error.to_string())?;
+                requests::set_status_with_reason(
+                    &self.base,
+                    &grant.path,
+                    Some(mode),
+                    "expired",
+                    Some("approval dialog timed out"),
+                )
+                .map_err(|error| error.to_string())?;
                 request.status = "expired".into();
+                request.status_reason = Some("approval dialog timed out".into());
                 report_audit(&self.base, "expire", &grant.path, mode, None);
                 Ok(json!({
                     "status": "expired",
@@ -3059,14 +3327,26 @@ impl Server {
                     "note": "The approval dialog timed out.",
                 }))
             }
-            Err(Error::ApprovalBusy) => Ok(json!({
-                "status": "busy",
-                "decision": "busy",
-                "applied": false,
-                "request": request,
-                "note": "Another approval dialog is already open.",
-            })),
+            Err(Error::ApprovalBusy) => {
+                let reason = "another approval dialog was already open";
+                let _ = requests::set_reason(&self.base, &grant.path, Some(mode), Some(reason));
+                request.status_reason = Some(reason.into());
+                Ok(json!({
+                    "status": "busy",
+                    "decision": "busy",
+                    "applied": false,
+                    "request": request,
+                    "note": "Another approval dialog is already open.",
+                }))
+            }
             Err(Error::ApprovalUnavailable(error)) => {
+                let _ = requests::set_reason(
+                    &self.base,
+                    &grant.path,
+                    Some(mode),
+                    Some(&format!("approval dialog unavailable: {error}")),
+                );
+                request.status_reason = Some(format!("approval dialog unavailable: {error}"));
                 let notified = match notify::access_request(&request) {
                     Ok(()) => true,
                     Err(notify_error) => {
@@ -3086,9 +3366,25 @@ impl Server {
                 }))
             }
             Err(error) => {
-                let _ = requests::set_status(&self.base, &grant.path, Some(mode), "error");
+                let detail = error.to_string();
+                let _ = requests::set_status_with_reason(
+                    &self.base,
+                    &grant.path,
+                    Some(mode),
+                    "error",
+                    Some(&detail),
+                );
+                audit::record(
+                    &self.base,
+                    "error",
+                    &grant.path,
+                    Some(mode),
+                    "system",
+                    Some(&detail),
+                )
+                .ok();
                 Err(format!(
-                    "the user approved the request, but the grant failed: {error}"
+                    "the user approved the request, but the grant failed: {detail}"
                 ))
             }
         }
@@ -3893,6 +4189,45 @@ mod tests {
         assert!(text.contains("\"grants\": []"));
         assert!(text.contains("\"status\": \"pending\""));
         std::fs::remove_dir_all(path.as_str()).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn request_access_batch_creates_pending_requests() {
+        let base = temp_base();
+        let home = std::env::var("HOME").unwrap();
+        let stamp = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path_a = std::path::PathBuf::from(&home).join(format!(".unbox-mcp-batch-a-{stamp}"));
+        let path_b = std::path::PathBuf::from(&home).join(format!(".unbox-mcp-batch-b-{stamp}"));
+        std::fs::create_dir_all(&path_a).unwrap();
+        std::fs::create_dir_all(&path_b).unwrap();
+        let mut server = Server::test_server(base.clone());
+        let result = call(
+            &mut server,
+            "request_access",
+            json!({
+                "paths": [
+                    {"path": path_a.display().to_string(), "mode": "read", "reason": "a"},
+                    {"path": path_b.display().to_string(), "mode": "read", "reason": "b"}
+                ],
+                "reason": "batch"
+            }),
+        );
+        assert_eq!(result["isError"], json!(false), "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("\"requests\""), "{text}");
+        let grants = call(&mut server, "grants", json!({}));
+        let text = grants["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("\"pending\": 2"), "{text}");
+        std::fs::remove_dir_all(path_a).unwrap();
+        std::fs::remove_dir_all(path_b).unwrap();
         std::fs::remove_dir_all(base).unwrap();
     }
 

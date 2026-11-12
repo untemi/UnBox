@@ -3,7 +3,7 @@
 `unbox mcp` is the only MCP server. It is a stdio JSON-RPC 2.0 server for one
 headless Sway sandbox.
 
-**Contract version:** 1.6.0
+**Contract version:** 1.7.0
 **Tool count:** 32
 **Schema owner:** `crates/unbox-mcp/src/tools/`
 **Name lock:** the exact 32 names are asserted by the CLI test
@@ -82,14 +82,15 @@ and limits each stream to 1 MiB. `pass_env` is CLI-only and is not an MCP input.
 |---|---|---|
 | `windows` | none | `{"windows": [...]}` |
 | `wait_window` | `app_id`, `title`, `timeout_ms` 5000, `gone` false | matching window or `{"ok": true, "gone": true}` |
-| `wait` | `kind`: text, element, window, window_gone, stable, time; `text`, `role`, `name`, `app`, `window`, `app_id`, `title`; `timeout_ms` 5000; `quiet_ms` 300; `ms` | wait result |
+| `wait` | `kind`: text, element, window, window_gone, stable, time; `text`, `role`, `name`, `app`, `window` (id or title), `app_id`, `title`; `timeout_ms` 5000; `quiet_ms` 300; `ms` | wait result |
 | `observe` | `app`, `window`, `app_id`, `title`; `max_nodes` 250; `max_depth` 25; `query`, `since`, `bounds`, `values`; `image` auto; `format` jpeg; `scale` 1; `quality` 80; `region` | AX tree text, optional image |
 | `screenshot` | `window`; `format` jpeg; `scale` 1; `quality` 80; `region`; `include_popups` false; `grid` 0; `mark`; `path`; `force` false | image block and metadata |
 
 `wait` timeouts are errors. `kind=time` uses `ms` when present and
 `timeout_ms` otherwise.
 
-`observe` window arguments are title/accessibility selectors. Refs look like
+`observe` and `wait` accept a Sway window id as a number or a numeric string,
+or a title/app selector, the same as `screenshot`. Refs look like
 `a1b2c3:s4:5`. `query` narrows rows and includes `bounds` for matching rows.
 `bounds: true` includes bounds without a query; `bounds: false` omits them.
 `values: true` includes numeric Value readings for sliders, spin buttons, and
@@ -202,17 +203,33 @@ the last screenshot image is attached to the batch response.
 
 | Tool | Arguments and defaults | Result |
 |---|---|---|
-| `grants` | none | grants and pending requests |
-| `request_access` | `path`, `mode`; `reason`; `write_guards` true; `tmpfs_size_mb` 4096; `timeout_seconds` 300 | decision, applied grant, warning |
+| `grants` | none | session state, active grants, pending requests, recent history, summary |
+| `request_access` | `path` and `mode`, or `paths` array (up to 16); `reason`; `write_guards` true; `tmpfs_size_mb` 4096; `timeout_seconds` 300 | decision, applied paths, per-request status, warnings |
 
-`mode` is `read`, `write`, or `tmpfs`. The path must exist and be inside the
+`paths` is a batch. Each item has `path` and `mode`, plus optional `reason`,
+`write_guards`, and `tmpfs_size_mb`. One dialog covers the whole batch. Top-level
+`mode`, `reason`, `write_guards`, and `tmpfs_size_mb` are defaults for items
+that omit them. Use `path`/`mode` for a single request.
+
+`mode` is `read`, `write`, or `tmpfs`. Paths must exist and be inside the
 user's home. `tmpfs_size_mb` is valid only for tmpfs and is 64 to 65536.
 `timeout_seconds` is 5 to 3600.
 
-`request_access` blocks until the user acts. Decisions: `approved`, `denied`,
-`timed_out`, `busy`, `no_session`, `unavailable`. Only `approved` with
-`applied: true` means access exists. Write grants keep hooks, editor tasks, and
-direnv read-only unless `write_guards: false`. Sensitive paths add a warning.
+The approval dialog is a Wayland layer-shell surface on the overlay layer, so
+normal windows cannot cover it. `request_access` blocks until the user acts.
+Decisions: `approved`, `denied`,
+`timed_out`, `busy`, `no_session`, `unavailable`. A batch can return
+`partial` when some grants apply and some fail; `applied` is true when at least
+one path exists, and `failed` lists the rest. Only the user can approve. Write
+grants keep hooks, editor tasks, and direnv read-only unless
+`write_guards: false`. Sensitive paths add a warning.
+
+`grants` separates active session grants from request history. `grants` is the
+active set for the running session. `sandbox_restart` keeps it. `sandbox_stop`
+or a new start clears it. `requests` is only pending work. `recent` is the last
+20 request records with `session_id`, `status`, `status_reason`, and
+`deny_reason`. `summary` counts every status. A request with `status: "error"`
+always has a `status_reason`.
 
 ## Window model
 
