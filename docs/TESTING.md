@@ -113,8 +113,11 @@ The GUI control and fuzz parity suites are the primary protocol tests. They run 
 Input is fully Rust: a virtual pointer and a virtual keyboard with an embedded US keymap. AX uses the Rust `atspi`/`zbus` bridge behind a Rust JSON-line client.
 
 Batch access requests open one overlay dialog for up to 16 paths. The dialog is
-a layer-shell surface, so a fullscreen window cannot cover it. Approval and
-denial apply to the whole batch, and partial application is reported per path.
+a layer-shell surface, so a fullscreen window cannot cover it. Each row has an
+Approve checkbox and a severity-colored left border (green read, yellow tmpfs,
+red write). Only checked paths are applied; unchecked paths are recorded as
+denied. A denial applies to the whole batch. Partial application is reported
+per path.
 
 GPU passthrough is on by default when a usable `/dev/dri` node is present. The
 suite starts CPU-only when no node is usable and GPU-enabled when one is. Set

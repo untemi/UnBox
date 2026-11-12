@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -122,7 +123,9 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
                 session_id: None,
             };
             match approval::ask_with_timeout(&request, timeout_seconds) {
-                approval::Decision::Approved => grants::apply_job(&job)?,
+                approval::Decision::Approved | approval::Decision::ApprovedSelected(_) => {
+                    grants::apply_job(&job)?
+                }
                 approval::Decision::Denied { reason } => {
                     if let Some(reason) = reason {
                         let _ = std::fs::write(&deny_reason, reason);
@@ -165,37 +168,46 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
                 Some(lock) => lock,
                 None => std::process::exit(EXIT_BUSY),
             };
-            match approval::ask_batch_with_timeout(&file.requests, file.timeout_seconds) {
-                approval::Decision::Approved => {
-                    let mut outcome = BatchGrantResult::default();
-                    for job in &file.jobs {
-                        match grants::apply_job(job) {
-                            Ok(()) => outcome.applied.push(job.target.clone()),
-                            Err(error) => outcome.failed.push(BatchGrantFailure {
-                                path: job.target.clone(),
-                                error: error.to_string(),
-                            }),
-                        }
+            let selected =
+                match approval::ask_batch_with_timeout(&file.requests, file.timeout_seconds) {
+                    approval::Decision::Approved => None,
+                    approval::Decision::ApprovedSelected(ids) => {
+                        Some(ids.into_iter().collect::<HashSet<String>>())
                     }
-                    if let Err(error) = write_json(&result, &outcome) {
-                        eprintln!("unbox internal-grant: {error}");
+                    approval::Decision::Denied { reason } => {
+                        if let Some(reason) = reason {
+                            let _ = fs::write(&deny_reason, reason);
+                        }
+                        std::process::exit(EXIT_DENIED);
+                    }
+                    approval::Decision::TimedOut => std::process::exit(EXIT_TIMED_OUT),
+                    approval::Decision::Unavailable(error) => {
+                        eprintln!("{error}");
                         std::process::exit(EXIT_UNAVAILABLE);
                     }
-                    if !outcome.failed.is_empty() {
-                        std::process::exit(EXIT_APPLY_FAILED);
-                    }
+                };
+            let mut outcome = BatchGrantResult::default();
+            for job in &file.jobs {
+                if let Some(selected) = &selected
+                    && !selected.contains(&job.request_id)
+                {
+                    outcome.skipped.push(job.target.clone());
+                    continue;
                 }
-                approval::Decision::Denied { reason } => {
-                    if let Some(reason) = reason {
-                        let _ = fs::write(&deny_reason, reason);
-                    }
-                    std::process::exit(EXIT_DENIED);
+                match grants::apply_job(job) {
+                    Ok(()) => outcome.applied.push(job.target.clone()),
+                    Err(error) => outcome.failed.push(BatchGrantFailure {
+                        path: job.target.clone(),
+                        error: error.to_string(),
+                    }),
                 }
-                approval::Decision::TimedOut => std::process::exit(EXIT_TIMED_OUT),
-                approval::Decision::Unavailable(error) => {
-                    eprintln!("{error}");
-                    std::process::exit(EXIT_UNAVAILABLE);
-                }
+            }
+            if let Err(error) = write_json(&result, &outcome) {
+                eprintln!("unbox internal-grant: {error}");
+                std::process::exit(EXIT_UNAVAILABLE);
+            }
+            if !outcome.failed.is_empty() {
+                std::process::exit(EXIT_APPLY_FAILED);
             }
         }
     }

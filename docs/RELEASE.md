@@ -16,7 +16,9 @@ same directory.
 
 - `request_access` accepts a `paths` batch of up to 16 paths. One approval
   dialog covers the whole batch. Each path keeps its own mode, reason, guards,
-  and tmpfs size. Partial application is reported per path.
+  and tmpfs size. Each row has an Approve checkbox, and unchecked paths are
+  recorded as denied. Severity-colored left borders use green for read, yellow
+  for tmpfs, and red for write. Partial application is reported per path.
 - The approval dialog is a Wayland layer-shell surface on the overlay layer.
   Normal and fullscreen windows cannot cover it.
 - `grants` now separates active session grants from request history. It returns

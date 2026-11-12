@@ -10,6 +10,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::env;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::process;
 use std::rc::Rc;
 
@@ -24,10 +26,10 @@ window {
 .accent {
   min-height: 3px;
 }
-.accent-read { background-color: @theme_selected_bg_color; }
+.accent-read { background-color: #2ecc71; }
 .accent-write { background-color: #e5484d; }
 .accent-tmpfs { background-color: #f5a623; }
-.icon-read { color: @theme_selected_bg_color; }
+.icon-read { color: #2ecc71; }
 .icon-write { color: #e5484d; }
 .icon-tmpfs { color: #f5a623; }
 .eyebrow {
@@ -49,6 +51,21 @@ window {
   border: 1px solid alpha(@theme_fg_color, 0.10);
   border-radius: 8px;
   padding: 10px;
+}
+.card.severity-read {
+  border-left-width: 4px;
+  border-left-style: solid;
+  border-left-color: #2ecc71;
+}
+.card.severity-tmpfs {
+  border-left-width: 4px;
+  border-left-style: solid;
+  border-left-color: #f5a623;
+}
+.card.severity-write {
+  border-left-width: 4px;
+  border-left-style: solid;
+  border-left-color: #e5484d;
 }
 .path {
   font-family: monospace;
@@ -143,6 +160,14 @@ impl Mode {
         }
     }
 
+    fn severity(self) -> &'static str {
+        match self {
+            Self::Read => "severity-read",
+            Self::Write => "severity-write",
+            Self::Tmpfs => "severity-tmpfs",
+        }
+    }
+
     fn accent(self) -> &'static str {
         match self {
             Self::Read => "accent-read",
@@ -185,7 +210,7 @@ struct Args {
 }
 
 fn main() {
-    if let Some((path, timeout)) = batch_args() {
+    if let Some((path, timeout, selection_file)) = batch_args() {
         let requests = match read_batch(&path) {
             Ok(requests) => requests,
             Err(error) => {
@@ -197,7 +222,7 @@ fn main() {
             eprintln!("unbox-approval: no access requests");
             process::exit(2);
         }
-        run_batch(requests, timeout);
+        run_batch(requests, timeout, selection_file);
         return;
     }
     let args = match parse_args() {
@@ -270,6 +295,7 @@ fn main() {
 
     // Path card
     let path_card = card();
+    path_card.add_css_class(args.mode.severity());
     path_card.append(&label("FOLDER", "eyebrow"));
     let path = label(&args.path, "path");
     path.set_selectable(false);
@@ -499,8 +525,10 @@ fn main() {
     process::exit(decision.get());
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct BatchRequest {
+    #[serde(default)]
+    id: String,
     path: String,
     mode: String,
     #[serde(default)]
@@ -509,15 +537,20 @@ struct BatchRequest {
     tmpfs_size_mb: Option<u64>,
 }
 
-fn batch_args() -> Option<(String, u32)> {
+fn batch_args() -> Option<(String, u32, Option<String>)> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut file = None;
     let mut timeout = 300u32;
+    let mut selection_file = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--requests-file" => {
                 file = args.get(index + 1).cloned();
+                index += 2;
+            }
+            "--selection-file" => {
+                selection_file = args.get(index + 1).cloned();
                 index += 2;
             }
             "--timeout" => {
@@ -530,7 +563,7 @@ fn batch_args() -> Option<(String, u32)> {
             _ => index += 1,
         }
     }
-    file.map(|file| (file, timeout.clamp(5, 3600)))
+    file.map(|file| (file, timeout.clamp(5, 3600), selection_file))
 }
 
 fn read_batch(path: &str) -> Result<Vec<BatchRequest>, String> {
@@ -554,7 +587,7 @@ fn mode_name(mode: Mode) -> &'static str {
     }
 }
 
-fn run_batch(requests: Vec<BatchRequest>, timeout: u32) {
+fn run_batch(requests: Vec<BatchRequest>, timeout: u32, selection_file: Option<String>) {
     if gtk::init().is_err() {
         eprintln!("unbox-approval: could not initialize GTK");
         process::exit(2);
@@ -583,7 +616,7 @@ fn run_batch(requests: Vec<BatchRequest>, timeout: u32) {
     let window = gtk::Window::builder()
         .title("UnBox Access Requests")
         .default_width(580)
-        .default_height(600)
+        .default_height(640)
         .resizable(false)
         .build();
     window.set_modal(true);
@@ -623,14 +656,24 @@ fn run_batch(requests: Vec<BatchRequest>, timeout: u32) {
     main_content.append(&header);
 
     let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let mut checks = Vec::with_capacity(requests.len());
     for request in &requests {
         let mode = Mode::parse(&request.mode).unwrap_or(aggregate);
         let card = card();
+        card.add_css_class(mode.severity());
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let badge = label(
             &format!("{} ACCESS", mode_name(mode).to_uppercase()),
             "eyebrow",
         );
-        card.append(&badge);
+        badge.set_hexpand(true);
+        top.append(&badge);
+        let check = gtk::CheckButton::with_label("Approve");
+        check.set_active(true);
+        check.set_tooltip_text(Some("Include this path in the approval"));
+        top.append(&check);
+        checks.push(check);
+        card.append(&top);
         card.append(&label(&request.path, "path"));
         if !request.reason.trim().is_empty() {
             card.append(&label(&request.reason, "reason"));
@@ -646,8 +689,8 @@ fn run_batch(requests: Vec<BatchRequest>, timeout: u32) {
     let scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
-        .min_content_height(380)
-        .max_content_height(440)
+        .min_content_height(460)
+        .max_content_height(480)
         .child(&list)
         .build();
     scroll.set_vexpand(true);
@@ -673,6 +716,30 @@ fn run_batch(requests: Vec<BatchRequest>, timeout: u32) {
     buttons.append(&deny);
     buttons.append(&allow);
     main_content.append(&buttons);
+
+    let checks = Rc::new(checks);
+    let update_allow: Rc<dyn Fn()> = {
+        let allow = allow.clone();
+        let checks = checks.clone();
+        Rc::new(move || {
+            let selected = checks.iter().filter(|check| check.is_active()).count();
+            if selected == 0 {
+                allow.set_sensitive(false);
+                allow.set_label("Select a path");
+            } else if selected == checks.len() {
+                allow.set_sensitive(true);
+                allow.set_label(&format!("Allow all {}", checks.len()));
+            } else {
+                allow.set_sensitive(true);
+                allow.set_label(&format!("Allow selected ({selected})"));
+            }
+        })
+    };
+    for check in checks.iter() {
+        let update_allow = update_allow.clone();
+        check.connect_toggled(move |_| update_allow());
+    }
+    update_allow();
 
     let deny_page = gtk::Box::new(gtk::Orientation::Vertical, 10);
     deny_page.set_margin_top(16);
@@ -722,6 +789,7 @@ fn run_batch(requests: Vec<BatchRequest>, timeout: u32) {
     stack.add_named(&main_content, Some("main"));
     stack.add_named(&deny_page, Some("deny"));
     root.append(&stack);
+    let selection = Rc::new(RefCell::new(Vec::<String>::new()));
     window.set_child(Some(&root));
 
     {
@@ -738,7 +806,21 @@ fn run_batch(requests: Vec<BatchRequest>, timeout: u32) {
     {
         let decision = decision.clone();
         let main_loop = main_loop.clone();
+        let checks = checks.clone();
+        let requests = requests.clone();
+        let selected_store = selection.clone();
         allow.connect_clicked(move |_| {
+            let ids: Vec<String> = checks
+                .iter()
+                .zip(requests.iter())
+                .filter(|(check, _)| check.is_active())
+                .map(|(_, request)| request.id.clone())
+                .filter(|id| !id.is_empty())
+                .collect();
+            if ids.is_empty() {
+                return;
+            }
+            *selected_store.borrow_mut() = ids;
             decision.set(0);
             main_loop.quit();
         });
@@ -847,6 +929,22 @@ fn run_batch(requests: Vec<BatchRequest>, timeout: u32) {
         && let Some(reason) = deny_reason.borrow().as_deref()
     {
         println!("{reason}");
+    }
+    if decision.get() == 0
+        && let Some(path) = selection_file
+    {
+        let ids = selection.borrow().clone();
+        let bytes = serde_json::to_vec(&ids).unwrap_or_default();
+        let result = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut file| file.write_all(&bytes));
+        if let Err(error) = result {
+            eprintln!("unbox-approval: could not write selection: {error}");
+            process::exit(2);
+        }
     }
     process::exit(decision.get());
 }

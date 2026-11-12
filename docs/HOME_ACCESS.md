@@ -141,12 +141,14 @@ Grants belong to one session. `sandbox_restart` reuses the grants already approv
    opens one Approve/Deny dialog for the whole batch on the user's desktop. The
    dialog is a Wayland layer-shell surface on the overlay layer, so normal
    windows cannot cover it.
-3. The user clicks Approve or Deny once. The MCP has no approval argument.
-4. On Approve, the helper applies each grant to the running session, the MCP
-   marks each request `approved` or `error`, and the app sees successful paths
-   without a restart. A partial result lists applied and failed paths. On Deny,
-   the requests become `denied` and nothing is mounted. The deny flow accepts
-   an optional reason, and the reason is shown to the agent.
+3. The dialog lists every path with a checkbox. The user unchecks paths they do
+   not want, then clicks Allow selected, or clicks Deny for the whole batch.
+4. On approval, the helper applies only the checked grants to the running
+   session. The MCP marks checked requests `approved` or `error`, and unchecked
+   requests `denied` with `status_reason: "not selected by user"`. The app sees
+   successful paths without a restart. A partial result lists applied and
+   failed paths. On Deny, nothing is mounted. The deny flow accepts an optional
+   reason, and the reason is shown to the agent.
 5. The `grants` tool lists the active grants and the request history.
 
 `unbox grant add` and the hidden helper use the same dialog. There is no
@@ -186,8 +188,10 @@ There are no approval tiers, TTLs, or rate-limit machinery in v1.
 ## Approval text
 
 The GUI dialog must show the canonical path, the mode, the recursive scope, and
-the reason as untrusted text. The buttons are Approve and Deny, with Deny as
-the default. The dialog is the approval. It runs as a layer-shell overlay, so
+the reason as untrusted text. Each batch row has an Approve checkbox, checked by
+default. The primary button approves the selected set; Deny remains available
+and is the default focus. The left border of each row is colored by severity:
+green for read, yellow for tmpfs, red for write. The dialog is the approval. It runs as a layer-shell overlay, so
 it stays above normal windows. `unbox grant add` shows the same text for a
 manual grant, but the command opens the same dialog.
 

@@ -207,7 +207,9 @@ the last screenshot image is attached to the batch response.
 | `request_access` | `path` and `mode`, or `paths` array (up to 16); `reason`; `write_guards` true; `tmpfs_size_mb` 4096; `timeout_seconds` 300 | decision, applied paths, per-request status, warnings |
 
 `paths` is a batch. Each item has `path` and `mode`, plus optional `reason`,
-`write_guards`, and `tmpfs_size_mb`. One dialog covers the whole batch. Top-level
+`write_guards`, and `tmpfs_size_mb`. One dialog covers the whole batch. The user
+can uncheck individual paths and approve only the selected set. Unchecked paths
+are recorded as denied with `status_reason: "not selected by user"`. Top-level
 `mode`, `reason`, `write_guards`, and `tmpfs_size_mb` are defaults for items
 that omit them. Use `path`/`mode` for a single request.
 
@@ -220,7 +222,8 @@ normal windows cannot cover it. `request_access` blocks until the user acts.
 Decisions: `approved`, `denied`,
 `timed_out`, `busy`, `no_session`, `unavailable`. A batch can return
 `partial` when some grants apply and some fail; `applied` is true when at least
-one path exists, and `failed` lists the rest. Only the user can approve. Write
+one path exists. `failed` lists failed paths and `skipped` lists paths the user
+left unchecked. Only the user can approve. Write
 grants keep hooks, editor tasks, and direnv read-only unless
 `write_guards: false`. Sensitive paths add a warning.
 

@@ -72,6 +72,8 @@ pub struct BatchGrantFailure {
 pub struct BatchGrantResult {
     pub applied: Vec<PathBuf>,
     pub failed: Vec<BatchGrantFailure>,
+    #[serde(default)]
+    pub skipped: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +91,7 @@ pub struct BatchOutcome {
     pub decision: BatchDecision,
     pub applied: Vec<PathBuf>,
     pub failed: Vec<BatchGrantFailure>,
+    pub skipped: Vec<PathBuf>,
 }
 
 pub struct DetachJob {
@@ -348,6 +351,7 @@ pub fn add_batch_requested(
                 .iter()
                 .map(|failure| (failure.path.clone(), failure.error.clone()))
                 .collect();
+            let skipped: HashSet<PathBuf> = result.skipped.iter().cloned().collect();
             let applied_grants: Vec<Grant> = selected
                 .iter()
                 .filter(|grant| applied.contains(&grant.path))
@@ -393,6 +397,13 @@ pub fn add_batch_requested(
                         "system",
                         Some(error),
                     );
+                } else if skipped.contains(&request.path) {
+                    requests::deny_unlocked(
+                        base,
+                        &request.path,
+                        Some(request.mode),
+                        Some("not selected by user"),
+                    )?;
                 } else {
                     requests::mark_status_unlocked_with_reason(
                         base,
@@ -408,6 +419,7 @@ pub fn add_batch_requested(
                 decision: BatchDecision::Approved,
                 applied: result.applied,
                 failed: result.failed,
+                skipped: result.skipped,
             })
         }
         Err(Error::ApprovalDenied { reason }) => {
@@ -424,6 +436,7 @@ pub fn add_batch_requested(
                 decision: BatchDecision::Denied { reason },
                 applied: Vec::new(),
                 failed: Vec::new(),
+                skipped: Vec::new(),
             })
         }
         Err(Error::ApprovalTimedOut) => {
@@ -441,6 +454,7 @@ pub fn add_batch_requested(
                 decision: BatchDecision::TimedOut,
                 applied: Vec::new(),
                 failed: Vec::new(),
+                skipped: Vec::new(),
             })
         }
         Err(Error::ApprovalBusy) => {
@@ -457,6 +471,7 @@ pub fn add_batch_requested(
                 decision: BatchDecision::Busy,
                 applied: Vec::new(),
                 failed: Vec::new(),
+                skipped: Vec::new(),
             })
         }
         Err(Error::ApprovalUnavailable(error)) => {
@@ -473,6 +488,7 @@ pub fn add_batch_requested(
                 decision: BatchDecision::Unavailable(error),
                 applied: Vec::new(),
                 failed: Vec::new(),
+                skipped: Vec::new(),
             })
         }
         Err(error) => {

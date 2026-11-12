@@ -24,6 +24,7 @@ use crate::requests::AccessRequest;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Approved,
+    ApprovedSelected(Vec<String>),
     Denied { reason: Option<String> },
     TimedOut,
     Unavailable(String),
@@ -76,32 +77,7 @@ fn run_dialog(path: &Path, request: &AccessRequest, timeout: u64) -> Decision {
         .arg(timeout.to_string())
         .stdin(Stdio::null())
         .output();
-    match output {
-        Ok(output) if output.status.success() => Decision::Approved,
-        Ok(output) => match output.status.code() {
-            Some(1) => {
-                let reason = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                Decision::Denied {
-                    reason: if reason.is_empty() {
-                        None
-                    } else {
-                        Some(reason)
-                    },
-                }
-            }
-            Some(5) => Decision::TimedOut,
-            other => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let detail = stderr.trim();
-                Decision::Unavailable(if detail.is_empty() {
-                    format!("unbox-approval exited with {other:?}")
-                } else {
-                    detail.to_string()
-                })
-            }
-        },
-        Err(error) => Decision::Unavailable(format!("could not start unbox-approval: {error}")),
-    }
+    decision_from_output(output, "unbox-approval")
 }
 
 fn run_dialog_batch(path: &Path, requests: &[AccessRequest], timeout: u64) -> Decision {
@@ -109,6 +85,7 @@ fn run_dialog_batch(path: &Path, requests: &[AccessRequest], timeout: u64) -> De
         Ok(file) => file,
         Err(error) => return Decision::Unavailable(error),
     };
+    let selection = file.with_extension("selection.json");
     let output = Command::new(path)
         .env("PATH", "/usr/bin:/bin")
         .env("NO_AT_BRIDGE", "1")
@@ -116,12 +93,24 @@ fn run_dialog_batch(path: &Path, requests: &[AccessRequest], timeout: u64) -> De
         .env("GDK_BACKEND", "wayland")
         .arg("--requests-file")
         .arg(&file)
+        .arg("--selection-file")
+        .arg(&selection)
         .arg("--timeout")
         .arg(timeout.to_string())
         .stdin(Stdio::null())
         .output();
+    let selected = fs::read(&selection)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok());
     let _ = fs::remove_file(&file);
-    decision_from_output(output, "unbox-approval")
+    let _ = fs::remove_file(&selection);
+    match output {
+        Ok(output) if output.status.success() => {
+            Decision::ApprovedSelected(selected.unwrap_or_default())
+        }
+        Ok(output) => failure_from_output(&output, "unbox-approval"),
+        Err(error) => Decision::Unavailable(format!("could not start unbox-approval: {error}")),
+    }
 }
 
 fn write_batch_file(requests: &[AccessRequest]) -> Result<PathBuf, String> {
@@ -154,29 +143,33 @@ fn decision_from_output(
 ) -> Decision {
     match output {
         Ok(output) if output.status.success() => Decision::Approved,
-        Ok(output) => match output.status.code() {
-            Some(1) => {
-                let reason = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                Decision::Denied {
-                    reason: if reason.is_empty() {
-                        None
-                    } else {
-                        Some(reason)
-                    },
-                }
-            }
-            Some(5) => Decision::TimedOut,
-            other => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let detail = stderr.trim();
-                Decision::Unavailable(if detail.is_empty() {
-                    format!("{name} exited with {other:?}")
-                } else {
-                    detail.to_string()
-                })
-            }
-        },
+        Ok(output) => failure_from_output(&output, name),
         Err(error) => Decision::Unavailable(format!("could not start {name}: {error}")),
+    }
+}
+
+fn failure_from_output(output: &std::process::Output, name: &str) -> Decision {
+    match output.status.code() {
+        Some(1) => {
+            let reason = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Decision::Denied {
+                reason: if reason.is_empty() {
+                    None
+                } else {
+                    Some(reason)
+                },
+            }
+        }
+        Some(5) => Decision::TimedOut,
+        other => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            Decision::Unavailable(if detail.is_empty() {
+                format!("{name} exited with {other:?}")
+            } else {
+                detail.to_string()
+            })
+        }
     }
 }
 

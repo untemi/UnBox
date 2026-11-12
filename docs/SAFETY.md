@@ -205,10 +205,11 @@ The flow is:
    of up to 16 entries.
 2. The MCP records the pending requests and opens one Approve/Deny dialog on
    the Wayland overlay layer. Normal and fullscreen windows cannot cover it.
-3. The user clicks Approve or Deny once.
-4. On Approve, the MCP validates each path and applies each mount. On Deny, it
-   records the denial and changes nothing. A partial apply reports each failed
-   path and stores its reason.
+3. The user checks or unchecks individual paths, then clicks Allow selected or
+   Deny.
+4. On approval, the MCP validates and applies only the checked paths. Unchecked
+   paths are recorded as denied with `status_reason: "not selected by user"`.
+   A partial apply reports each failed path and stores its reason.
 
 Rules:
 

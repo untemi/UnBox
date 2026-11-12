@@ -1546,13 +1546,27 @@ impl Server {
             .iter()
             .map(|failure| json!({"path": failure.path, "error": failure.error}))
             .collect();
+        let skipped: Vec<Value> = outcome
+            .skipped
+            .iter()
+            .map(|path| json!({"path": path, "reason": "not selected by user"}))
+            .collect();
         let applied_count = outcome.applied.len();
         let failed_count = failed.len();
+        let skipped_count = skipped.len();
         let (status, decision, note) = match outcome.decision {
+            live_grants::BatchDecision::Approved if failed_count == 0 && skipped_count == 0 => (
+                "approved",
+                "approved",
+                "The user approved every path in the batch.".to_string(),
+            ),
             live_grants::BatchDecision::Approved if failed_count == 0 => (
                 "approved",
                 "approved",
-                "The user clicked Approve for the batch.".to_string(),
+                format!(
+                    "The user approved {applied_count} of {} paths; {skipped_count} were not selected.",
+                    created.len()
+                ),
             ),
             live_grants::BatchDecision::Approved => (
                 "partial",
@@ -1591,9 +1605,11 @@ impl Server {
             "allApplied": all_applied,
             "appliedCount": applied_count,
             "failedCount": failed_count,
+            "skippedCount": skipped_count,
             "requests": rows,
             "request": rows.first().cloned(),
             "failed": failed,
+            "skipped": skipped,
             "warnings": warnings,
             "warning": warnings.first(),
             "timeoutSeconds": timeout_seconds,

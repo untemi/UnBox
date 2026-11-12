@@ -123,6 +123,8 @@ verification command. An unchecked item is not verified on this host.
 - [x] `grants` separates active session grants from request history and reports
   `status_reason` for errors.
 - [x] Batch access requests open one dialog for up to 16 paths.
+- [x] Batch rows have per-path Approve checkboxes and severity-colored left
+  borders.
 - [x] The approval dialog uses layer-shell overlay and stays above fullscreen
   windows.
 

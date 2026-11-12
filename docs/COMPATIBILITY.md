@@ -27,8 +27,8 @@ filter generation, the 32-bit loader, and cgroup v2 controllers.
 - `start`, `stop`, `status`, `exec`, `windows`, `shot`, and `doctor`.
 - Headless Sway with `foot`, window listing, and screenshots.
 - Live `read`, `write`, and `tmpfs` grants, nested grants, and revoke.
-- Approval dialog, deny reasons, batch approval, overlay layer placement, and
-  no silent command apply.
+- Approval dialog, deny reasons, per-path selection, batch approval, overlay
+  layer placement, and no silent command apply.
 - Default seccomp: 32-bit probe killed with SIGSYS; `ptrace` denied.
 - `--allow-32bit`: 32-bit probe runs; 32-bit `ptrace` returns EPERM; x32 stays
   killed.
