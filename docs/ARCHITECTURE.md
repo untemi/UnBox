@@ -126,10 +126,13 @@ and a unit test for the ioctl. Nothing else in the workspace may use `unsafe`.
 
 The GTK4 approval dialog. It is a separate binary so the MCP server and the CLI
 do not link a GUI toolkit. The grant helper finds it next to `unbox` and spawns
-it with the request path, mode, reason, and timeout. Exit codes are the
-decision: `0` approve, `1` deny, `5` timeout, `2` error.
+it with a single request or a batch file. Batch rows have Approve checkboxes,
+and checked request IDs are written to a selection file. Exit codes are the
+decision: `0` approve, `1` deny, `5` timeout, `2` error. The window is a
+Wayland layer-shell surface on the overlay layer.
 
-If the sibling binary is missing, the helper falls back to `zenity`.
+If the sibling binary is missing, the helper falls back to `zenity`. The zenity
+fallback has no per-row checkboxes and approves or denies the whole batch.
 
 ### `unbox`
 
@@ -142,7 +145,8 @@ The binary:
 
 Command implementations call `unbox-core` and `unbox-platform`. The binary does
 not own policy logic. It also has one hidden command, `internal-grant`, used by
-the CLI's short-lived grant helper.
+the CLI's short-lived grant helper. `internal-grant batch-add` applies the
+selected jobs after one dialog and writes a per-path result file.
 
 ## Dependency direction
 

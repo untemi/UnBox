@@ -68,6 +68,10 @@ sudo apt install build-essential pkg-config libgtk-4-dev libxkbcommon-dev \
 Run `cargo build --release --workspace --locked` and install both binaries to
 `/usr/bin`.
 
+The approval dialog needs `libgtk4-layer-shell0` at runtime on Debian and
+Ubuntu. The build dependency above pulls it in. On Arch, `gtk4-layer-shell` is
+both the build and runtime package.
+
 ## AppImage, Flatpak, and containers
 
 The sandbox needs user namespaces, `bwrap`, and a Wayland compositor. Running

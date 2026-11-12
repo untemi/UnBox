@@ -117,7 +117,9 @@ a layer-shell surface, so a fullscreen window cannot cover it. Each row has an
 Approve checkbox and a severity-colored left border (green read, yellow tmpfs,
 red write). Only checked paths are applied; unchecked paths are recorded as
 denied. A denial applies to the whole batch. Partial application is reported
-per path.
+per path. The approval click itself is user-only and is not synthesized by the
+test suite; the dialog and timeout path are tested, and the apply path is
+exercised only by a real user click.
 
 GPU passthrough is on by default when a usable `/dev/dri` node is present. The
 suite starts CPU-only when no node is usable and GPU-enabled when one is. Set

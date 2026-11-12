@@ -25,9 +25,10 @@ Version 1.7.0 is implemented on Arch. The current state is tracked in
 - Live `read`, `write`, and `tmpfs` grants work while an app is running.
   Revoke removes the mount.
 - `request_access` opens one layer-shell overlay Approve/Deny dialog for a
-  batch of up to 16 paths, and has no approval path in MCP. Pending requests are
-  capped at sixteen. The CLI and helper open the same
-  dialog, so there is no silent command apply.
+  batch of up to 16 paths, and has no approval path in MCP. Each row has an
+  Approve checkbox and a green/yellow/red severity border. Pending requests are
+  capped at sixteen. The CLI and helper open the same dialog, so there is no
+  silent command apply.
 - The policy fixes and tests for most-specific-wins and component containment
   are in place.
 - Pointer and keyboard input are Rust clients. AX uses the Rust `atspi`/`zbus`

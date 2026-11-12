@@ -4,7 +4,9 @@ UnBox is the Rust rewrite of `agent-sandbox`. It runs a headless Sway
 session inside bubblewrap, controls windows and applications, reads the
 accessibility tree, sends pointer and keyboard input, shares files and the
 clipboard, and applies user-approved host grants without restarting the
-sandbox.
+sandbox. GPU passthrough is on by default when the host exposes a usable
+`/dev/dri` node. Access requests can batch up to 16 paths in one layer-shell
+overlay dialog with per-path approval.
 
 ## Documentation
 

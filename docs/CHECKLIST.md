@@ -155,6 +155,9 @@ verification command. An unchecked item is not verified on this host.
 
 ## Not verified on this host
 
+- A user-approved batch apply after selecting a subset. The dialog, per-path
+  checkboxes, timeout path, and request history are tested. The final approval
+  click is user-only and is not automated.
 - A complete canvas app workflow.
 - Native-Wayland virtual-keyboard shortcuts in canvas apps; use
   `display: "x11"`.

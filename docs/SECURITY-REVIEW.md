@@ -22,6 +22,17 @@ in the MCP instructions and the `unbox` skill.
 
 Severity: accepted design limitation for the target threat model.
 
+### Batch approval covers multiple paths
+
+One approval dialog can cover up to 16 paths. The dialog lists every path,
+shows the mode and reason, and gives each row an Approve checkbox. The user can
+uncheck paths and approve only the selected set. Still, one click can approve
+several paths, so a user who does not review the list may grant more than they
+intended. The per-row checkboxes, mode labels, and severity colors are the
+mitigation. The request log records every path separately.
+
+Severity: low.
+
 ### The AX bridge trusts its sandbox peers
 
 The bridge socket is `0600` and the Rust client verifies the peer uid and pid
