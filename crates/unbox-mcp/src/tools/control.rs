@@ -19,23 +19,22 @@ pub fn register(registry: &mut ToolRegistry) {
     registry.register(ToolSpec {
         name: "request_access",
         title: "Request home access",
-        description: "Ask the user for access to one or more paths under their home directory. \
-                      One modal dialog covers the whole batch. Only the user can approve. \
+        description: "Ask the user for access to paths under their home directory. \
+                      For one path use path plus mode. For several paths use paths: \
+                      [{path, mode, reason?}] so one modal dialog covers the whole batch. \
+                      Do not send path and paths together. Only the user can approve. \
                       The agent must never approve through a command, input injection, or \
                       namespace tool. Paths only become grants when the user clicks Approve. \
                       A denial may include an optional reason.",
         input_schema: json!({
             "type": "object",
-            "anyOf": [
-                {"required": ["path", "mode"]},
-                {"required": ["paths"]}
-            ],
+            "description": "Use {path, mode} for one request, or {paths: [{path, mode, reason?}, ...]} for a batch of up to 16. Per-path mode overrides the top-level mode.",
             "properties": {
                 "paths": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 16,
-                    "description": "Batch of paths shown in one approval dialog.",
+                    "description": "Batch form. Each entry is one path in the same approval dialog. Example: paths: [{path: \"/home/u/project\", mode: \"tmpfs\", tmpfs_size_mb: 4096}].",
                     "items": {
                         "type": "object",
                         "required": ["path"],

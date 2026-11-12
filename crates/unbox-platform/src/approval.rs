@@ -99,15 +99,31 @@ fn run_dialog_batch(path: &Path, requests: &[AccessRequest], timeout: u64) -> De
         .arg(timeout.to_string())
         .stdin(Stdio::null())
         .output();
-    let selected = fs::read(&selection)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok());
+    let selected = match fs::read(&selection) {
+        Ok(bytes) => match serde_json::from_slice::<Vec<String>>(&bytes) {
+            Ok(ids) => Some(ids),
+            Err(error) => {
+                let _ = fs::remove_file(&file);
+                let _ = fs::remove_file(&selection);
+                return Decision::Unavailable(format!("invalid selection file: {error}"));
+            }
+        },
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            let _ = fs::remove_file(&file);
+            let _ = fs::remove_file(&selection);
+            return Decision::Unavailable(format!("could not read the selection file: {error}"));
+        }
+    };
     let _ = fs::remove_file(&file);
     let _ = fs::remove_file(&selection);
     match output {
-        Ok(output) if output.status.success() => {
-            Decision::ApprovedSelected(selected.unwrap_or_default())
-        }
+        // Exit 0 is approval. A selection file narrows it to the checked rows;
+        // without one the dialog approved the whole batch.
+        Ok(output) if output.status.success() => match selected {
+            Some(ids) => Decision::ApprovedSelected(ids),
+            None => Decision::Approved,
+        },
         Ok(output) => failure_from_output(&output, "unbox-approval"),
         Err(error) => Decision::Unavailable(format!("could not start unbox-approval: {error}")),
     }

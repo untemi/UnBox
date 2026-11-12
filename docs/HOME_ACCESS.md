@@ -144,20 +144,27 @@ Grants belong to one session. `sandbox_restart` reuses the grants already approv
 3. The dialog lists every path with a checkbox. The user unchecks paths they do
    not want, then clicks Allow selected, or clicks Deny for the whole batch.
 4. On approval, the helper applies only the checked grants to the running
-   session. The MCP marks checked requests `approved` or `error`, and unchecked
+   session. Each path is applied by a fresh child process. Applying a grant
+   joins the sandbox mount namespace, which has its own `/tmp`, so one process
+   cannot safely apply several paths or write the result file afterwards. The
+   parent stays on the host and reports the outcome.
+5. The MCP marks checked requests `approved` or `error`, and unchecked
    requests `denied` with `status_reason: "not selected by user"`. The app sees
-   successful paths without a restart. A partial result lists applied and
-   failed paths. On Deny, nothing is mounted. The deny flow accepts an optional
-   reason, and the reason is shown to the agent.
-5. The `grants` tool lists the active grants and the request history.
+   successful paths without a restart. `appliedCount`, `skippedCount`,
+   `failedCount`, and `allApplied` describe a partial result. On Deny, nothing
+   is mounted. The deny flow accepts an optional reason, and the reason is
+   shown to the agent.
+6. The `grants` tool lists the active grants and the request history.
 
 `unbox grant add` and the hidden helper use the same dialog. There is no
 non-interactive CLI or helper apply path. A command can open the dialog, but it
 cannot approve the request.
 
 Only one approval dialog can be open at a time. Pending requests are capped at
-16. A batch is shown in one scrollable dialog. If no graphical session is
-available, the MCP falls back to a desktop notification and the pending list.
+16. A batch is shown in one scrollable dialog. If the dialog cannot start, the
+requests are recorded as `error` with the failure in `status_reason`, not left
+pending, and the MCP sends a desktop notification. Report the error and stop;
+do not retry the same dialog in a loop.
 
 The CLI remains available for a manual grant. It also opens the dialog:
 
@@ -167,8 +174,11 @@ unbox grant add PATH --mode MODE
 
 Pending requests are capped at 16. The reason is shown as untrusted model text.
 A request moves to `approved` when a matching grant is added, to `error` with a
-`status_reason` when application fails, and to `revoked` when that grant is
-removed. A request that the user ignores stays `pending`.
+`status_reason` when the dialog or application fails, and to `revoked` when that
+grant is removed. A request that the user ignores stays `pending` until the
+dialog times out (`expired`) or the sandbox stops or a new session starts
+(`expired`). A successful approval clears a stale `status_reason` instead of
+leaving the old failure attached to the new decision.
 
 `grants` returns active grants for the running session, pending requests, the
 last 20 request records, and a status summary. `sandbox_restart` keeps active

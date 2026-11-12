@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -10,7 +11,7 @@ use unbox_core::GrantMode;
 use unbox_platform::approval;
 use unbox_platform::grants::{
     self, BatchGrantFailure, BatchGrantFile, BatchGrantResult, DetachJob, EXIT_APPLY_FAILED,
-    EXIT_BUSY, EXIT_DENIED, EXIT_TIMED_OUT, EXIT_UNAVAILABLE, GrantJob,
+    EXIT_BUSY, EXIT_DENIED, EXIT_INTERNAL, EXIT_TIMED_OUT, EXIT_UNAVAILABLE, GrantJob,
 };
 use unbox_platform::requests::{self, AccessRequest};
 
@@ -65,6 +66,18 @@ pub enum InternalGrantAction {
         result: PathBuf,
         #[arg(long)]
         deny_reason: PathBuf,
+    },
+    /// Apply one job from a batch in a fresh process.
+    ///
+    /// Applying a job joins the sandbox mount namespace, which has its own
+    /// `/tmp`. Doing more than one job, or writing the batch result afterwards,
+    /// from the same process would resolve host paths inside that namespace and
+    /// fail. One child per job keeps the parent on the host so it can report.
+    ApplyOne {
+        #[arg(long)]
+        batch: PathBuf,
+        #[arg(long)]
+        index: usize,
     },
 }
 
@@ -155,10 +168,7 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
             result,
             deny_reason,
         } => {
-            let bytes = fs::read(&batch)
-                .with_context(|| format!("could not read batch file {}", batch.display()))?;
-            let file: BatchGrantFile = serde_json::from_slice(&bytes)
-                .with_context(|| format!("invalid batch file {}", batch.display()))?;
+            let file = read_batch(&batch)?;
             let base = file
                 .jobs
                 .first()
@@ -186,32 +196,79 @@ pub fn run(args: InternalGrantArgs) -> anyhow::Result<()> {
                         std::process::exit(EXIT_UNAVAILABLE);
                     }
                 };
+            let exe = std::env::current_exe()
+                .context("could not locate the unbox binary for the batch helper")?;
             let mut outcome = BatchGrantResult::default();
-            for job in &file.jobs {
+            for (index, job) in file.jobs.iter().enumerate() {
                 if let Some(selected) = &selected
                     && !selected.contains(&job.request_id)
                 {
                     outcome.skipped.push(job.target.clone());
                     continue;
                 }
-                match grants::apply_job(job) {
-                    Ok(()) => outcome.applied.push(job.target.clone()),
+                let output = Command::new(&exe)
+                    .arg("internal-grant")
+                    .arg("apply-one")
+                    .arg("--batch")
+                    .arg(&batch)
+                    .arg("--index")
+                    .arg(index.to_string())
+                    .stdin(Stdio::null())
+                    .output();
+                match output {
+                    Ok(output) if output.status.success() => {
+                        outcome.applied.push(job.target.clone());
+                    }
+                    Ok(output) => outcome.failed.push(BatchGrantFailure {
+                        path: job.target.clone(),
+                        error: helper_failure(&output),
+                    }),
                     Err(error) => outcome.failed.push(BatchGrantFailure {
                         path: job.target.clone(),
-                        error: error.to_string(),
+                        error: format!("could not start the apply helper: {error}"),
                     }),
                 }
             }
             if let Err(error) = write_json(&result, &outcome) {
-                eprintln!("unbox internal-grant: {error}");
-                std::process::exit(EXIT_UNAVAILABLE);
+                eprintln!(
+                    "unbox internal-grant: could not write batch result {}: {error}",
+                    result.display()
+                );
+                std::process::exit(EXIT_INTERNAL);
             }
             if !outcome.failed.is_empty() {
                 std::process::exit(EXIT_APPLY_FAILED);
             }
         }
+        InternalGrantAction::ApplyOne { batch, index } => {
+            let file = read_batch(&batch)?;
+            let job = file
+                .jobs
+                .get(index)
+                .ok_or_else(|| anyhow::anyhow!("batch index {index} is out of range"))?;
+            if let Err(error) = grants::apply_job(job) {
+                eprintln!("{error}");
+                std::process::exit(EXIT_APPLY_FAILED);
+            }
+        }
     }
     Ok(())
+}
+
+fn read_batch(path: &Path) -> anyhow::Result<BatchGrantFile> {
+    let bytes =
+        fs::read(path).with_context(|| format!("could not read batch file {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("invalid batch file {}", path.display()))
+}
+
+fn helper_failure(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        format!("apply helper exited with {}", output.status)
+    } else {
+        detail.to_string()
+    }
 }
 
 fn write_json(path: &Path, value: &BatchGrantResult) -> anyhow::Result<()> {

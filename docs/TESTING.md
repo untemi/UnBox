@@ -117,9 +117,15 @@ a layer-shell surface, so a fullscreen window cannot cover it. Each row has an
 Approve checkbox and a severity-colored left border (green read, yellow tmpfs,
 red write). Only checked paths are applied; unchecked paths are recorded as
 denied. A denial applies to the whole batch. Partial application is reported
-per path. The approval click itself is user-only and is not synthesized by the
-test suite; the dialog and timeout path are tested, and the apply path is
-exercised only by a real user click.
+per path. Each selected path is applied by a separate child process, because
+applying a grant joins the sandbox mount namespace and its private `/tmp`.
+Live tests use a scripted dialog to apply a full batch and a selected subset,
+then check that only the selected paths appear in `grants`. A missing selection
+file approves the whole batch; an invalid one fails closed. The GTK checkbox
+click itself is user-only and is not synthesized; the test dialog writes the
+same selection file the real dialog writes. Pending requests are expired by
+stop and by a new session, and a dialog that cannot start records `error`
+instead of `pending`.
 
 GPU passthrough is on by default when a usable `/dev/dri` node is present. The
 suite starts CPU-only when no node is usable and GPU-enabled when one is. Set
@@ -153,6 +159,9 @@ These are negative tests. They must fail closed.
 - a model request cannot approve itself.
 - a pending request changes nothing.
 - pending requests are capped at sixteen.
+- a failed approval dialog records `error`, not `pending`.
+- a successful approval clears a stale `status_reason`.
+- stop and a new session expire pending requests.
 - a revoked grant stops serving.
 - a live `read` mount is read-only.
 - a live `tmpfs` mount is discarded.

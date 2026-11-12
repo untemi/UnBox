@@ -20,6 +20,7 @@ use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_p
 use unbox_core::{Error, Grant, Resolution, Result, SessionPaths, SessionState};
 
 use crate::bwrap::{self, SandboxSpec};
+use crate::requests;
 use crate::seccomp;
 use crate::sway::SwayClient;
 
@@ -92,6 +93,11 @@ pub fn start(options: &StartOptions) -> Result<SessionState> {
             ));
         }
         cleanup(&options.base, &previous);
+    }
+    if let Err(error) =
+        requests::expire_pending_unlocked(&options.base, "a new sandbox session started")
+    {
+        eprintln!("warning: could not expire pending access requests: {error}");
     }
 
     let out_root = options.base.join("out");
@@ -304,10 +310,13 @@ pub fn load(base: &Path) -> Result<Option<SessionState>> {
 }
 
 pub fn stop(base: &Path) -> Result<bool> {
-    if !state_path(base).exists() {
+    if !base.exists() {
         return Ok(false);
     }
     let _lock = lock(base)?;
+    if let Err(error) = requests::expire_pending_unlocked(base, "sandbox stopped before approval") {
+        eprintln!("warning: could not expire pending access requests: {error}");
+    }
     let Some(state) = load(base)? else {
         return Ok(false);
     };

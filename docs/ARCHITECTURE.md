@@ -145,8 +145,14 @@ The binary:
 
 Command implementations call `unbox-core` and `unbox-platform`. The binary does
 not own policy logic. It also has one hidden command, `internal-grant`, used by
-the CLI's short-lived grant helper. `internal-grant batch-add` applies the
-selected jobs after one dialog and writes a per-path result file.
+the CLI's short-lived grant helper. `internal-grant batch-add` runs the dialog,
+then spawns `internal-grant apply-one` once per selected job and writes a
+per-path result file.
+
+Each `apply-one` child applies exactly one grant. `apply_job` ends by joining
+the sandbox mount namespace, where `/tmp` is a private tmpfs. A process that
+did that could no longer see the host batch directory, so the parent must stay
+on the host and each child must exit after its single mount.
 
 ## Dependency direction
 

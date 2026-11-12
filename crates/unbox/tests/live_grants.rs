@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -406,4 +407,257 @@ open(out, "a").write("event\n" if r else "timeout\n")
     assert!(stopped.status.success());
     let _ = fs::remove_dir_all(&base);
     let _ = fs::remove_dir_all(&source);
+}
+
+#[test]
+fn live_batch_request_applies_every_path() {
+    if !available("bwrap", &["--version"]) || !available("sway", &["--version"]) {
+        eprintln!("skipping: bwrap or sway is unavailable");
+        return;
+    }
+    let base = base();
+    let stamp = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+    let path_a = home.join(format!(".unbox-live-batch-a-{stamp}"));
+    let path_b = home.join(format!(".unbox-live-batch-b-{stamp}"));
+    fs::create_dir_all(&path_a).unwrap();
+    fs::create_dir_all(&path_b).unwrap();
+    fs::write(path_a.join("a.txt"), "batch-a\n").unwrap();
+    fs::write(path_b.join("b.txt"), "batch-b\n").unwrap();
+
+    let bin = approval_bin(&base);
+    let start = run(&bin, &["start", "--res", "640x480"], &base);
+    assert!(
+        start.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    let mut child = Command::new(&bin)
+        .arg("mcp")
+        .env("AGENT_SANDBOX_BASE", &base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut id = 0u64;
+    let mut call = |method: &str, params: Value| -> Value {
+        id += 1;
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("response");
+        serde_json::from_str(&line).expect("json response")
+    };
+    call("initialize", serde_json::json!({}));
+
+    let response = call(
+        "tools/call",
+        serde_json::json!({
+            "name": "request_access",
+            "arguments": {
+                "paths": [
+                    {"path": path_a.display().to_string(), "mode": "read", "reason": "batch a"},
+                    {"path": path_b.display().to_string(), "mode": "read", "reason": "batch b"}
+                ]
+            }
+        }),
+    );
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .expect("request_access text");
+    let value: Value = serde_json::from_str(text).expect("request_access json");
+    assert_eq!(value["decision"], "approved", "{value}");
+    assert_eq!(value["appliedCount"], 2, "{value}");
+    assert_eq!(value["allApplied"], true, "{value}");
+    assert_eq!(value["skippedCount"], 0, "{value}");
+    assert_eq!(value["failedCount"], 0, "{value}");
+
+    let response = call(
+        "tools/call",
+        serde_json::json!({"name": "grants", "arguments": {}}),
+    );
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .expect("grants text");
+    let value: Value = serde_json::from_str(text).expect("grants json");
+    let paths: Vec<&str> = value["grants"]
+        .as_array()
+        .expect("grants array")
+        .iter()
+        .filter_map(|grant| grant["path"].as_str())
+        .collect();
+    assert!(paths.contains(&path_a.to_str().unwrap()), "{value}");
+    assert!(paths.contains(&path_b.to_str().unwrap()), "{value}");
+
+    drop(call);
+    drop(stdin);
+    let _ = child.wait();
+    let stopped = run(&bin, &["stop"], &base);
+    assert!(
+        stopped.status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let _ = fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&path_a);
+    let _ = fs::remove_dir_all(&path_b);
+}
+
+#[test]
+fn live_batch_request_applies_only_selected_paths() {
+    if !available("bwrap", &["--version"])
+        || !available("sway", &["--version"])
+        || !available("python3", &["--version"])
+    {
+        eprintln!("skipping: bwrap, sway, or python3 is unavailable");
+        return;
+    }
+    let base = base();
+    let stamp = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+    let path_a = home.join(format!(".unbox-live-select-a-{stamp}"));
+    let path_b = home.join(format!(".unbox-live-select-b-{stamp}"));
+    fs::create_dir_all(&path_a).unwrap();
+    fs::create_dir_all(&path_b).unwrap();
+
+    let bin = approval_bin(&base);
+    let dialog = base.join("bin/unbox-approval");
+    fs::write(
+        &dialog,
+        "#!/bin/sh\n\
+         python3 - \"$@\" <<'PY'\n\
+         import json, sys\n\
+         args = sys.argv[1:]\n\
+         req = json.load(open(args[args.index('--requests-file') + 1]))\n\
+         sel = args[args.index('--selection-file') + 1]\n\
+         json.dump([req[0]['id']], open(sel, 'w'))\n\
+         PY\n\
+         exit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&dialog, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let start = run(&bin, &["start", "--res", "640x480"], &base);
+    assert!(
+        start.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    let mut child = Command::new(&bin)
+        .arg("mcp")
+        .env("AGENT_SANDBOX_BASE", &base)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut id = 0u64;
+    let mut call = |method: &str, params: Value| -> Value {
+        id += 1;
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("response");
+        serde_json::from_str(&line).expect("json response")
+    };
+    call("initialize", serde_json::json!({}));
+
+    let response = call(
+        "tools/call",
+        serde_json::json!({
+            "name": "request_access",
+            "arguments": {
+                "paths": [
+                    {"path": path_a.display().to_string(), "mode": "read", "reason": "first"},
+                    {"path": path_b.display().to_string(), "mode": "read", "reason": "second"}
+                ]
+            }
+        }),
+    );
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .expect("request_access text");
+    let value: Value = serde_json::from_str(text).expect("request_access json");
+    assert_eq!(value["decision"], "approved", "{value}");
+    assert_eq!(value["appliedCount"], 1, "{value}");
+    assert_eq!(value["skippedCount"], 1, "{value}");
+    assert_eq!(value["allApplied"], false, "{value}");
+    assert_eq!(
+        value["requests"][0]["path"].as_str().unwrap(),
+        path_a.to_str().unwrap()
+    );
+    assert_eq!(value["requests"][0]["applied"], true, "{value}");
+    assert_eq!(value["requests"][1]["applied"], false, "{value}");
+    assert_eq!(value["requests"][1]["status"], "denied", "{value}");
+
+    let response = call(
+        "tools/call",
+        serde_json::json!({"name": "grants", "arguments": {}}),
+    );
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .expect("grants text");
+    let value: Value = serde_json::from_str(text).expect("grants json");
+    let paths: Vec<&str> = value["grants"]
+        .as_array()
+        .expect("grants array")
+        .iter()
+        .filter_map(|grant| grant["path"].as_str())
+        .collect();
+    assert!(paths.contains(&path_a.to_str().unwrap()), "{value}");
+    assert!(!paths.contains(&path_b.to_str().unwrap()), "{value}");
+
+    drop(call);
+    drop(stdin);
+    let _ = child.wait();
+    let stopped = run(&bin, &["stop"], &base);
+    assert!(
+        stopped.status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let _ = fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&path_a);
+    let _ = fs::remove_dir_all(&path_b);
 }

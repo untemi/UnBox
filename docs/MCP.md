@@ -3,7 +3,7 @@
 `unbox mcp` is the only MCP server. It is a stdio JSON-RPC 2.0 server for one
 headless Sway sandbox.
 
-**Contract version:** 1.7.0
+**Contract version:** 1.7.1
 **Tool count:** 32
 **Schema owner:** `crates/unbox-mcp/src/tools/`
 **Name lock:** the exact 32 names are asserted by the CLI test
@@ -206,12 +206,21 @@ the last screenshot image is attached to the batch response.
 | `grants` | none | session state, active grants, pending requests, recent history, summary |
 | `request_access` | `path` and `mode`, or `paths` array (up to 16); `reason`; `write_guards` true; `tmpfs_size_mb` 4096; `timeout_seconds` 300 | decision, applied paths, per-request status, warnings |
 
-`paths` is a batch. Each item has `path` and `mode`, plus optional `reason`,
-`write_guards`, and `tmpfs_size_mb`. One dialog covers the whole batch. The user
-can uncheck individual paths and approve only the selected set. Unchecked paths
-are recorded as denied with `status_reason: "not selected by user"`. Top-level
-`mode`, `reason`, `write_guards`, and `tmpfs_size_mb` are defaults for items
-that omit them. Use `path`/`mode` for a single request.
+`paths` is the batch key. Each item has `path` and `mode`, plus optional
+`reason`, `write_guards`, and `tmpfs_size_mb`. One dialog covers the whole
+batch. The user can uncheck individual paths and approve only the selected set.
+Unchecked paths are recorded as denied with
+`status_reason: "not selected by user"`. Top-level `mode`, `reason`,
+`write_guards`, and `tmpfs_size_mb` are defaults for items that omit them. Use
+`path`/`mode` for a single request and `paths` for several; do not send both.
+The input schema names both properties directly, so the generated tool
+signature is readable instead of `unknown`.
+
+A batch is applied one path per child process. Applying a grant joins the
+sandbox mount namespace, which has a private `/tmp`, so a single process cannot
+apply several paths and then write its result file. The parent helper stays on
+the host, waits for each child, and writes the result. A helper failure after
+approval is reported as an error, not as "could not open the approval dialog".
 
 `mode` is `read`, `write`, or `tmpfs`. Paths must exist and be inside the
 user's home. `tmpfs_size_mb` is valid only for tmpfs and is 64 to 65536.
@@ -222,17 +231,25 @@ normal windows cannot cover it. `request_access` blocks until the user acts.
 Decisions: `approved`, `denied`,
 `timed_out`, `busy`, `no_session`, `unavailable`. A batch can return
 `partial` when some grants apply and some fail; `applied` is true when at least
-one path exists. `failed` lists failed paths and `skipped` lists paths the user
-left unchecked. Only the user can approve. Write
+one path exists. `appliedCount`, `skippedCount`, `failedCount`, and
+`allApplied` summarize the batch. `failed` lists failed paths and `skipped`
+lists paths the user left unchecked. Only the user can approve. Write
 grants keep hooks, editor tasks, and direnv read-only unless
 `write_guards: false`. Sensitive paths add a warning.
+
+`unavailable` means the dialog itself could not start. The requests are
+recorded as `error` with the failure in `status_reason`; they do not sit in the
+pending list. Fix the dialog and request again instead of retrying in a loop.
 
 `grants` separates active session grants from request history. `grants` is the
 active set for the running session. `sandbox_restart` keeps it. `sandbox_stop`
 or a new start clears it. `requests` is only pending work. `recent` is the last
 20 request records with `session_id`, `status`, `status_reason`, and
 `deny_reason`. `summary` counts every status. A request with `status: "error"`
-always has a `status_reason`.
+always has a `status_reason`. Approving or denying clears a stale
+`status_reason` from an earlier failed attempt. Pending requests expire when
+their dialog times out, when the sandbox stops, or when a new session starts,
+so the pending count does not accumulate stale entries.
 
 ## Window model
 

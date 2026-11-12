@@ -3175,11 +3175,13 @@ impl Server {
         let path = arguments
             .get("path")
             .and_then(Value::as_str)
-            .ok_or_else(|| "path is required".to_string())?;
+            .ok_or_else(|| {
+                "path or paths is required; use paths: [{path, mode}] for a batch".to_string()
+            })?;
         let mode = arguments
             .get("mode")
             .and_then(Value::as_str)
-            .ok_or_else(|| "mode is required".to_string())?
+            .ok_or_else(|| "mode is required with path".to_string())?
             .parse::<GrantMode>()
             .map_err(|error| error.to_string())?;
         let reason = arguments
@@ -3356,13 +3358,16 @@ impl Server {
                 }))
             }
             Err(Error::ApprovalUnavailable(error)) => {
-                let _ = requests::set_reason(
+                let status_reason = format!("approval dialog unavailable: {error}");
+                let _ = requests::set_status_with_reason(
                     &self.base,
                     &grant.path,
                     Some(mode),
-                    Some(&format!("approval dialog unavailable: {error}")),
+                    "error",
+                    Some(&status_reason),
                 );
-                request.status_reason = Some(format!("approval dialog unavailable: {error}"));
+                request.status = "error".into();
+                request.status_reason = Some(status_reason);
                 let notified = match notify::access_request(&request) {
                     Ok(()) => true,
                     Err(notify_error) => {
@@ -3371,13 +3376,13 @@ impl Server {
                     }
                 };
                 Ok(json!({
-                    "status": "pending",
+                    "status": "error",
                     "decision": "unavailable",
                     "applied": false,
                     "request": request,
                     "notified": notified,
                     "note": format!(
-                        "Could not open the approval dialog: {error}. The request is pending."
+                        "Could not open the approval dialog: {error}. The request is recorded as an error, not a grant. Fix the dialog and request again."
                     ),
                 }))
             }
@@ -4124,6 +4129,19 @@ mod tests {
     fn registry_contains_request_access() {
         let server = Server::new();
         assert!(server.tools().get("request_access").is_some());
+    }
+
+    #[test]
+    fn request_access_schema_shows_path_and_paths() {
+        let server = Server::new();
+        let tool = server.tools().get("request_access").unwrap();
+        assert!(
+            tool.input_schema.get("anyOf").is_none(),
+            "a root anyOf makes the generated tool signature unreadable"
+        );
+        assert!(tool.input_schema["properties"]["path"].is_object());
+        assert!(tool.input_schema["properties"]["paths"].is_object());
+        assert!(tool.description.contains("paths:"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ UnBox is the only implementation.
 
 ## Status
 
-Version 1.7.0 is implemented on Arch. The current state is tracked in
+Version 1.7.1 is implemented on Arch. The current state is tracked in
 `CHECKLIST.md`.
 
 - The workspace builds, formats, and tests in the six-crate layout.
@@ -26,9 +26,11 @@ Version 1.7.0 is implemented on Arch. The current state is tracked in
   Revoke removes the mount.
 - `request_access` opens one layer-shell overlay Approve/Deny dialog for a
   batch of up to 16 paths, and has no approval path in MCP. Each row has an
-  Approve checkbox and a green/yellow/red severity border. Pending requests are
-  capped at sixteen. The CLI and helper open the same dialog, so there is no
-  silent command apply.
+  Approve checkbox and a green/yellow/red severity border. Each selected path
+  is applied by its own child process, because applying a grant joins the
+  sandbox mount namespace and its private `/tmp`. Pending requests are capped
+  at sixteen and expire on stop or a new session. The CLI and helper open the
+  same dialog, so there is no silent command apply.
 - The policy fixes and tests for most-specific-wins and component containment
   are in place.
 - Pointer and keyboard input are Rust clients. AX uses the Rust `atspi`/`zbus`
@@ -435,4 +437,4 @@ are green.
 - Keyboard input is a Rust virtual-keyboard client, not `wtype`.
 - GPU passthrough is on by default when a usable DRM node is present.
   `--no-gpu` or `gpu: false` forces the CPU renderer.
-- The version is 1.7.0, with the 1.0.0 release gate plus the grant and diagnostics improvements.
+- The version is 1.7.1, with the 1.0.0 release gate plus the grant and diagnostics improvements.

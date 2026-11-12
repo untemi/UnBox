@@ -54,6 +54,7 @@ pub const EXIT_TIMED_OUT: i32 = 11;
 pub const EXIT_BUSY: i32 = 12;
 pub const EXIT_UNAVAILABLE: i32 = 13;
 pub const EXIT_APPLY_FAILED: i32 = 14;
+pub const EXIT_INTERNAL: i32 = 15;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchGrantFile {
@@ -476,10 +477,11 @@ pub fn add_batch_requested(
         }
         Err(Error::ApprovalUnavailable(error)) => {
             for request in requests {
-                requests::set_reason_unlocked(
+                requests::mark_status_unlocked_with_reason(
                     base,
                     &request.path,
                     Some(request.mode),
+                    "error",
                     Some(&format!("approval dialog unavailable: {error}")),
                 )?;
             }
@@ -667,6 +669,15 @@ fn run_batch_helper(batch: &Path, result: &Path, deny_reason: &Path) -> Result<B
             let detail = stderr.trim();
             Err(Error::ApprovalUnavailable(if detail.is_empty() {
                 "approval dialog is not available".into()
+            } else {
+                detail.into()
+            }))
+        }
+        Some(EXIT_INTERNAL) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            Err(Error::Protocol(if detail.is_empty() {
+                "batch grant helper failed after approval".into()
             } else {
                 detail.into()
             }))

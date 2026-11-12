@@ -207,9 +207,12 @@ The flow is:
    the Wayland overlay layer. Normal and fullscreen windows cannot cover it.
 3. The user checks or unchecks individual paths, then clicks Allow selected or
    Deny.
-4. On approval, the MCP validates and applies only the checked paths. Unchecked
-   paths are recorded as denied with `status_reason: "not selected by user"`.
-   A partial apply reports each failed path and stores its reason.
+4. On approval, the MCP validates and applies only the checked paths. Each
+   checked path is applied by a separate child process, because applying a
+   grant joins the sandbox mount namespace and its private `/tmp`. The parent
+   stays on the host and writes the result. Unchecked paths are recorded as
+   denied with `status_reason: "not selected by user"`. A partial apply reports
+   each failed path and stores its reason.
 
 Rules:
 
@@ -223,9 +226,14 @@ Rules:
   a user-owned binary, or signal the dialog. Removing the shell or moving
   approval to a separate security domain is required for a real boundary.
 - If no graphical session is available, the request falls back to a desktop
-  notification and the pending list.
+  notification and is recorded as `error` with the failure in `status_reason`.
+  It is not left pending and the agent must not retry it in a loop.
+- A failure after the user approves is reported as a helper error, never as a
+  failure to open the dialog. The error is stored per path.
 - Only one approval dialog can be open at a time.
 - Cap pending requests at sixteen.
+- Stop and a new session expire pending requests, so no request from a dead
+  session can be counted as live work.
 - The reason is shown as untrusted text.
 - No approval flag in the MCP tool.
 - No approval token in a model-visible field.

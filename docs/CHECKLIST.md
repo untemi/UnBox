@@ -127,6 +127,17 @@ verification command. An unchecked item is not verified on this host.
   borders.
 - [x] The approval dialog uses layer-shell overlay and stays above fullscreen
   windows.
+- [x] A batch applies one child process per selected path, so the sandbox
+  mount namespace cannot hide later paths or the result file.
+- [x] A helper failure after approval reports the real cause instead of
+  "could not open the approval dialog".
+- [x] `request_access` shows `path` and `paths` in the generated signature,
+  with no root `anyOf`.
+- [x] Dialog-unavailable requests are recorded as `error`, not `pending`.
+- [x] Pending requests expire on stop and on a new session.
+- [x] A successful approval clears a stale `status_reason`.
+- [x] Live tests cover applying every batched path and applying only the
+  selected subset.
 
 ## Phase 6: hardening and release prep
 
@@ -155,9 +166,9 @@ verification command. An unchecked item is not verified on this host.
 
 ## Not verified on this host
 
-- A user-approved batch apply after selecting a subset. The dialog, per-path
-  checkboxes, timeout path, and request history are tested. The final approval
-  click is user-only and is not automated.
+- The GTK checkbox click itself. The selection-file path, including applying
+  only the selected subset, is covered by live tests. The human click that
+  writes that file is user-only and is not synthesized.
 - A complete canvas app workflow.
 - Native-Wayland virtual-keyboard shortcuts in canvas apps; use
   `display: "x11"`.

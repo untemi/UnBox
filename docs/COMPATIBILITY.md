@@ -54,12 +54,21 @@ filter generation, the 32-bit loader, and cgroup v2 controllers.
 - GPU mode on Intel Iris Xe: `/dev/dri` bind, `WLR_RENDERER=gles2`, Vulkan and
   EGL use the Intel Mesa driver, and a 320x240 EEVEE render completed.
 - CPU fallback when `/dev/dri` is absent: `WLR_RENDERER=pixman` and llvmpipe.
+- Batch `request_access` applies every checked path and applies only a selected
+  subset. Each path is applied by its own child process. A missing selection
+  file approves the whole batch; an invalid file fails closed.
+- Pending requests expire on stop and on a new session, and a dialog that
+  cannot start records `error` instead of `pending`.
+- `request_access` has a flat input schema, so generated signatures show
+  `path` and `paths` instead of `unknown`.
 
 ## Not verified
 
 - Firefox, Electron, and Flatpak apps not exercised by the suite.
 - Native-Wayland virtual-keyboard shortcuts in canvas apps. Use
   `display: "x11"`.
+- The GTK checkbox click itself. The selection-file apply path is covered by
+  live tests, but the human click is not synthesized.
 - A complete canvas app workflow.
 - Overlay on btrfs, xfs, encrypted, and network filesystems.
 - A live grant whose host file is replaced or renamed outside the sandbox.

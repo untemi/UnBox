@@ -1,3 +1,29 @@
+# Release 1.7.1
+
+1.7.1 fixes the batch approval path and the tool metadata that made the batch
+form hard to discover.
+
+## Changes since 1.7.0
+
+- Batch grants apply one path per child process. The old helper joined the
+  sandbox mount namespace on the first path. That namespace has a private
+  `/tmp`, so later paths and the result file disappeared, and the whole batch
+  failed with `unbox internal-grant: No such file or directory`.
+- A failure after approval is no longer reported as "could not open the
+  approval dialog". The real cause is returned and stored in `status_reason`.
+- `request_access` no longer uses a root `anyOf` in its input schema. The
+  generated tool signature now shows `path` and `paths` instead of `unknown`,
+  and the description names the batch key. Argument errors name both keys too.
+- If the approval dialog cannot start, requests are recorded as `error`
+  instead of staying pending forever.
+- Approving, denying, or revoking clears a stale `status_reason` from an
+  earlier failed attempt.
+- Pending requests expire when the sandbox stops or a new session starts.
+- A dialog that exits 0 without writing a selection file approves the whole
+  batch; an invalid selection file fails closed.
+- Added live tests for applying every batched path and for applying only the
+  selected subset.
+
 # Release 1.7.0
 
 UnBox 1.7.0 is the 1.0.0 release gate plus the runtime, input, grant, and

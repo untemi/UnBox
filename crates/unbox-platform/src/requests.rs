@@ -154,6 +154,28 @@ pub fn deny_unlocked(
     Ok(())
 }
 
+/// Expire every pending request.
+///
+/// A pending request can only be answered while a dialog is open. When the
+/// sandbox stops or a new session starts, no dialog can apply it anymore, so
+/// leaving it pending forever would inflate the pending count and hide the
+/// stale entry. The caller must already hold the session lock.
+pub fn expire_pending_unlocked(base: &Path, status_reason: &str) -> Result<()> {
+    let mut requests = list(base)?;
+    let mut changed = false;
+    for request in &mut requests {
+        if request.status == "pending" {
+            request.status = "expired".into();
+            request.status_reason = Some(sanitize_status(status_reason));
+            changed = true;
+        }
+    }
+    if changed {
+        write(base, &requests)?;
+    }
+    Ok(())
+}
+
 pub fn list(base: &Path) -> Result<Vec<AccessRequest>> {
     let path = requests_path(base);
     let bytes = match fs::read(&path) {
@@ -263,9 +285,10 @@ pub fn add_batch_with_options(
     let mut out = Vec::with_capacity(specs.len());
     for spec in specs {
         let grant = Grant::new(spec.path.clone(), spec.mode)?;
-        if let Some(existing) = requests.iter().find(|request| {
+        if let Some(existing) = requests.iter_mut().find(|request| {
             request.path == grant.path && request.mode == spec.mode && request.status == "pending"
         }) {
+            existing.status_reason = None;
             out.push(existing.clone());
             continue;
         }
@@ -315,6 +338,7 @@ pub fn mark_status_unlocked_with_reason(
         if request.path == path && mode.is_none_or(|mode| request.mode == mode) {
             if request.status != status {
                 request.status = status.to_string();
+                request.status_reason = None;
                 changed = true;
             }
             if let Some(reason) = reason {
@@ -602,6 +626,44 @@ mod tests {
         assert_eq!(requests[0].status, "approved");
         super::mark_status_unlocked(&base, path, None, "revoked").unwrap();
         assert_eq!(list(&base).unwrap()[0].status, "revoked");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn approval_clears_a_stale_status_reason() {
+        let base = base();
+        let path = std::path::Path::new("/home/u/project");
+        add(&base, path, GrantMode::Read, "inspect").unwrap();
+        set_status_with_reason(
+            &base,
+            path,
+            Some(GrantMode::Read),
+            "error",
+            Some("approval dialog unavailable: helper failed"),
+        )
+        .unwrap();
+        super::mark_status_unlocked(&base, path, Some(GrantMode::Read), "approved").unwrap();
+        let requests = list(&base).unwrap();
+        assert_eq!(requests[0].status, "approved");
+        assert_eq!(requests[0].status_reason, None);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn expired_pending_requests_leave_the_pending_count() {
+        let base = base();
+        let path = std::path::Path::new("/home/u/project");
+        add(&base, path, GrantMode::Read, "inspect").unwrap();
+        super::expire_pending_unlocked(&base, "sandbox stopped before approval").unwrap();
+        let requests = list(&base).unwrap();
+        assert_eq!(requests[0].status, "expired");
+        assert_eq!(
+            requests[0].status_reason.as_deref(),
+            Some("sandbox stopped before approval")
+        );
+        let value = view(&base).unwrap();
+        assert_eq!(value["summary"]["pending"], 0);
+        assert_eq!(value["summary"]["expired"], 1);
         std::fs::remove_dir_all(base).unwrap();
     }
 
