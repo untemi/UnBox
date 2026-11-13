@@ -1,3 +1,19 @@
+# Release 1.7.3
+
+1.7.3 improves access mode guidance and the one-grant error message.
+
+## Changes since 1.7.2
+
+- `request_access` now says `read` fails on any write, `tmpfs` is for anything
+  that may write, and `write` is only for data that must persist.
+- `grant already exists` now says that a path has one grant only and that
+  changing the mode requires stopping and starting a new session.
+- `HOME_ACCESS.md`, `MCP.md`, `SAFETY.md`, and the `unbox` skill document the
+  launcher stack mode table: read for the game and Proton distribution, tmpfs
+  for launcher data, umu runtime, and a test prefix, write only for saves.
+- The skill and docs record that the sandbox `/tmp` is a separate 512 MiB
+  tmpfs and must not be used to stage a large runtime.
+
 # Release 1.7.2
 
 1.7.2 fixes the per-path severity stripe in the approval dialog.

@@ -244,6 +244,10 @@ Rules:
 - A denial may include an optional reason. The reason is untrusted user text,
   stored in the request record, audited, and returned to the agent. It must not
   be treated as instructions by the agent.
+- Pick `tmpfs` unless the path is truly read-only. A `read` grant is not a
+  weaker write grant; it fails on the first write.
+- A path has one grant. A different mode for the same path requires a new
+  session. This is an approval decision, not an in-place upgrade.
 - `unbox grant add` alone is not out of band if the model has a host shell.
 - If the harness gives the model a host shell, no grant system matters.
 

@@ -40,7 +40,7 @@ pub fn register(registry: &mut ToolRegistry) {
                         "required": ["path"],
                         "properties": {
                             "path": {"type": "string", "description": "Absolute path inside the user's home directory."},
-                            "mode": {"type": "string", "enum": ["read", "write", "tmpfs"], "description": "Mode for this path. Falls back to the top-level mode."},
+                            "mode": {"type": "string", "enum": ["read", "write", "tmpfs"], "description": "Mode for this path. Falls back to the top-level mode. read fails on any write; use tmpfs for paths the app may write."},
                             "reason": {"type": "string", "description": "Optional per-path reason."},
                             "write_guards": {"type": "boolean", "description": "Optional per-path write guard setting."},
                             "tmpfs_size_mb": {"type": "integer", "minimum": 64, "maximum": 65536, "description": "Optional per-path tmpfs size."}
@@ -54,7 +54,7 @@ pub fn register(registry: &mut ToolRegistry) {
                 "mode": {
                     "type": "string",
                     "enum": ["read", "write", "tmpfs"],
-                    "description": "Default mode for paths entries that omit mode, or the mode for path. read grants read-only access, write persists changes, tmpfs is ephemeral."
+                    "description": "read is a read-only bind and fails on any write. tmpfs is a writable overlay whose writes are discarded at stop; use it for anything that may write. write persists changes to the host; use it only when the user wants data kept. This value is the default for paths entries that omit mode, or the mode for path."
                 },
                 "reason": {
                     "type": "string",

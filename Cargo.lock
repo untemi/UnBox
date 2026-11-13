@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "unbox"
-version = "1.7.2"
+version = "1.7.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-approval"
-version = "1.7.2"
+version = "1.7.3"
 dependencies = [
  "glib",
  "gtk4",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-core"
-version = "1.7.2"
+version = "1.7.3"
 dependencies = [
  "serde",
  "thiserror",
@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-mcp"
-version = "1.7.2"
+version = "1.7.3"
 dependencies = [
  "base64",
  "serde",
@@ -1545,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-platform"
-version = "1.7.2"
+version = "1.7.3"
 dependencies = [
  "atspi",
  "command-fds",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-sys"
-version = "1.7.2"
+version = "1.7.3"
 dependencies = [
  "libc",
 ]

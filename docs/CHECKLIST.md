@@ -139,6 +139,9 @@ verification command. An unchecked item is not verified on this host.
 - [x] A successful approval clears a stale `status_reason`.
 - [x] Live tests cover applying every batched path and applying only the
   selected subset.
+- [x] Mode guidance covers launcher stacks, read-versus-tmpfs, one grant per
+  path, and the 512 MiB sandbox `/tmp`.
+- [x] `grant already exists` names the stop-and-start remedy.
 
 ## Phase 6: hardening and release prep
 

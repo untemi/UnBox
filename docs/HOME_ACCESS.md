@@ -35,6 +35,42 @@ A path that is not listed is absent. There is no fourth mode and no hidden defau
 
 `tmpfs` is the user-facing name. The mount is an overlay with a RAM upper layer. Editing the host lower layer while the overlay is mounted has undefined behavior.
 
+## Choosing a mode
+
+Pick the mode for what the app will do, not for what the directory is called.
+
+- `read` only for data the app never writes: installed game files, shared
+  runners, and Proton or Wine distributions.
+- `tmpfs` for anything that may write: launcher databases, caches, logs,
+  runtimes that touch a marker, and a Wine or Proton prefix for a test run.
+  Existing files stay visible and writes are ephemeral.
+- `write` only when the user wants changes to persist: saves, profiles, mods,
+  or a prefix they want to keep.
+
+If it is unclear whether a path is written, choose `tmpfs`, not `read`. A
+`read` grant fails on the first write with `EROFS`. A writable overlay is
+cheaper than a failed launch and a second approval round.
+
+A launcher stack usually needs this split:
+
+| Part | Typical mode |
+|---|---|
+| Game or install directory | `read`, or `tmpfs` if the game writes beside the exe |
+| Launcher library and database | `tmpfs` |
+| Launcher cache and logs | `tmpfs` |
+| Proton or Wine distribution | `read` |
+| umu and Steam runtime | `tmpfs`; umu rewrites `.installed.ok` on every launch |
+| Wine or Proton prefix | `tmpfs` for a test, `write` only to keep saves |
+| Saves or profile directory | `write` |
+
+A path can have only one grant. A second request for the same path with a
+different mode returns `grant already exists`. There is no in-place mode
+upgrade. To change a mode, stop the sandbox, start a new session, and request
+the corrected set. Plan the modes before the first request.
+
+The sandbox `/tmp` is a separate 512 MiB tmpfs, not part of a grant. Do not copy
+a large runner or runtime there. Request the runtime path as `tmpfs` instead.
+
 ## Start request
 
 The start request is a CLI command or a TOML file.

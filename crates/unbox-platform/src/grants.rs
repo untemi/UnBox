@@ -139,7 +139,7 @@ pub fn add_requested(
         .any(|existing| existing.path == grant.path)
     {
         return Err(Error::InvalidArgument(format!(
-            "grant already exists: {}",
+            "grant already exists: {} (one grant per path; stop and start a new session to change the mode)",
             grant.path.display()
         )));
     }
@@ -266,7 +266,7 @@ pub fn add_batch_requested(
             .any(|existing| existing.path == grant.path)
         {
             return Err(Error::InvalidArgument(format!(
-                "grant already exists: {}",
+                "grant already exists: {} (one grant per path; stop and start a new session to change the mode)",
                 grant.path.display()
             )));
         }

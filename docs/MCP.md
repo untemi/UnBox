@@ -3,7 +3,7 @@
 `unbox mcp` is the only MCP server. It is a stdio JSON-RPC 2.0 server for one
 headless Sway sandbox.
 
-**Contract version:** 1.7.2
+**Contract version:** 1.7.3
 **Tool count:** 32
 **Schema owner:** `crates/unbox-mcp/src/tools/`
 **Name lock:** the exact 32 names are asserted by the CLI test
@@ -225,6 +225,23 @@ approval is reported as an error, not as "could not open the approval dialog".
 `mode` is `read`, `write`, or `tmpfs`. Paths must exist and be inside the
 user's home. `tmpfs_size_mb` is valid only for tmpfs and is 64 to 65536.
 `timeout_seconds` is 5 to 3600.
+
+`read` is a read-only bind and fails on any write. `tmpfs` is a writable
+overlay whose writes are discarded at stop; use it for anything that may write.
+`write` persists changes to the host; use it only when the user wants data
+kept. If it is unclear whether a path is written, choose `tmpfs`, not `read`.
+
+A path can have only one grant. A second request for the same path with a
+different mode returns `grant already exists`. There is no in-place mode
+upgrade. Stop the sandbox, start a new session, and request the corrected set.
+
+Launcher stacks usually use `read` for the game and Proton distribution,
+`tmpfs` for the launcher database, cache, umu runtime, and test prefix, and
+`write` only for saves or a prefix that must persist. umu rewrites
+`.installed.ok` on every launch, so its runtime path must not be `read`.
+
+The sandbox `/tmp` is a separate 512 MiB tmpfs, not a grant. Do not copy a large
+runner or runtime there. Request the runtime path as `tmpfs` instead.
 
 The approval dialog is a Wayland layer-shell surface on the overlay layer, so
 normal windows cannot cover it. `request_access` blocks until the user acts.
