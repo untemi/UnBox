@@ -3,7 +3,7 @@
 `unbox mcp` is the only MCP server. It is a stdio JSON-RPC 2.0 server for one
 headless Sway sandbox.
 
-**Contract version:** 1.7.1
+**Contract version:** 1.7.2
 **Tool count:** 32
 **Schema owner:** `crates/unbox-mcp/src/tools/`
 **Name lock:** the exact 32 names are asserted by the CLI test

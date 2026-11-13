@@ -52,20 +52,16 @@ window {
   border-radius: 8px;
   padding: 10px;
 }
+/* GTK4 does not paint per-side border colors on these cards, so the
+   severity stripe is a background gradient with a hard stop at 4px. */
 .card.severity-read {
-  border-left-width: 4px;
-  border-left-style: solid;
-  border-left-color: #2ecc71;
+  background-image: linear-gradient(to right, #2ecc71 0, #2ecc71 4px, @theme_base_color 4px);
 }
 .card.severity-tmpfs {
-  border-left-width: 4px;
-  border-left-style: solid;
-  border-left-color: #f5a623;
+  background-image: linear-gradient(to right, #f5a623 0, #f5a623 4px, @theme_base_color 4px);
 }
 .card.severity-write {
-  border-left-width: 4px;
-  border-left-style: solid;
-  border-left-color: #e5484d;
+  background-image: linear-gradient(to right, #e5484d 0, #e5484d 4px, @theme_base_color 4px);
 }
 .path {
   font-family: monospace;

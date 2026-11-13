@@ -8,7 +8,7 @@ UnBox is the only implementation.
 
 ## Status
 
-Version 1.7.1 is implemented on Arch. The current state is tracked in
+Version 1.7.2 is implemented on Arch. The current state is tracked in
 `CHECKLIST.md`.
 
 - The workspace builds, formats, and tests in the six-crate layout.
@@ -437,4 +437,4 @@ are green.
 - Keyboard input is a Rust virtual-keyboard client, not `wtype`.
 - GPU passthrough is on by default when a usable DRM node is present.
   `--no-gpu` or `gpu: false` forces the CPU renderer.
-- The version is 1.7.1, with the 1.0.0 release gate plus the grant and diagnostics improvements.
+- The version is 1.7.2, with the 1.0.0 release gate plus the grant and diagnostics improvements.

@@ -124,7 +124,8 @@ verification command. An unchecked item is not verified on this host.
   `status_reason` for errors.
 - [x] Batch access requests open one dialog for up to 16 paths.
 - [x] Batch rows have per-path Approve checkboxes and severity-colored left
-  borders.
+  stripes. The stripe is a background gradient because GTK4 does not paint
+  per-side border colors reliably.
 - [x] The approval dialog uses layer-shell overlay and stays above fullscreen
   windows.
 - [x] A batch applies one child process per selected path, so the sandbox

@@ -1,3 +1,15 @@
+# Release 1.7.2
+
+1.7.2 fixes the per-path severity stripe in the approval dialog.
+
+## Changes since 1.7.1
+
+- GTK4 ignored the per-side `border-left-color` and `border-left-width` rules
+  on the approval cards, so every card looked plain. The green, yellow, and red
+  stripe is now painted as a hard-stop background gradient. The visual result
+  is the same: green read, yellow tmpfs, red write, clipped by the card corner.
+- Added a regression check to the dialog notes and release checklist.
+
 # Release 1.7.1
 
 1.7.1 fixes the batch approval path and the tool metadata that made the batch
