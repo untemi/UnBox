@@ -3489,12 +3489,6 @@ fn add_state_compat(
     object.insert("shots".into(), json!(state.paths.shots));
     object.insert("sandbox_in".into(), json!("/tmp/in"));
     object.insert("sandbox_out".into(), json!("/tmp/out"));
-    if let Some(home) = std::env::var_os("HOME") {
-        object.insert(
-            "app_in".into(),
-            json!(PathBuf::from(home).join(".agent-sandbox/in")),
-        );
-    }
     if let Some(pid) = state.sandbox_pid
         && let Ok(namespace) = std::fs::read_link(format!("/proc/{pid}/ns/pid"))
     {

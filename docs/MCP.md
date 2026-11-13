@@ -235,10 +235,10 @@ A path can have only one grant. A second request for the same path with a
 different mode returns `grant already exists`. There is no in-place mode
 upgrade. Stop the sandbox, start a new session, and request the corrected set.
 
-Launcher stacks usually use `read` for the game and Proton distribution,
-`tmpfs` for the launcher database, cache, umu runtime, and test prefix, and
-`write` only for saves or a prefix that must persist. umu rewrites
-`.installed.ok` on every launch, so its runtime path must not be `read`.
+Typical roles: `read` for installed app files and runtime distributions,
+`tmpfs` for app-managed databases, caches, runtimes that rewrite a marker or
+cache, and a writable prefix for a test, and `write` only for saves or a prefix
+that must persist. A Wine or Proton game stack is one example of this split.
 
 The sandbox `/tmp` is a separate 512 MiB tmpfs, not a grant. Do not copy a large
 runner or runtime there. Request the runtime path as `tmpfs` instead.

@@ -9,8 +9,9 @@
 - `grant already exists` now says that a path has one grant only and that
   changing the mode requires stopping and starting a new session.
 - `HOME_ACCESS.md`, `MCP.md`, `SAFETY.md`, and the `unbox` skill document the
-  launcher stack mode table: read for the game and Proton distribution, tmpfs
-  for launcher data, umu runtime, and a test prefix, write only for saves.
+  access mode table: read for installed files and runtime distributions, tmpfs
+  for app-managed data, marker-writing runtimes, and a test prefix, write only
+  for data that must persist.
 - The skill and docs record that the sandbox `/tmp` is a separate 512 MiB
   tmpfs and must not be used to stage a large runtime.
 

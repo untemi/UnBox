@@ -39,10 +39,10 @@ A path that is not listed is absent. There is no fourth mode and no hidden defau
 
 Pick the mode for what the app will do, not for what the directory is called.
 
-- `read` only for data the app never writes: installed game files, shared
-  runners, and Proton or Wine distributions.
-- `tmpfs` for anything that may write: launcher databases, caches, logs,
-  runtimes that touch a marker, and a Wine or Proton prefix for a test run.
+- `read` only for data the app never writes: installed app files, shared
+  runtimes, and runtime distributions.
+- `tmpfs` for anything that may write: app-managed databases, caches, logs,
+  runtimes that rewrite a marker or cache, and a writable prefix for a test.
   Existing files stay visible and writes are ephemeral.
 - `write` only when the user wants changes to persist: saves, profiles, mods,
   or a prefix they want to keep.
@@ -51,17 +51,20 @@ If it is unclear whether a path is written, choose `tmpfs`, not `read`. A
 `read` grant fails on the first write with `EROFS`. A writable overlay is
 cheaper than a failed launch and a second approval round.
 
-A launcher stack usually needs this split:
+Typical modes by role:
 
 | Part | Typical mode |
 |---|---|
-| Game or install directory | `read`, or `tmpfs` if the game writes beside the exe |
-| Launcher library and database | `tmpfs` |
-| Launcher cache and logs | `tmpfs` |
-| Proton or Wine distribution | `read` |
-| umu and Steam runtime | `tmpfs`; umu rewrites `.installed.ok` on every launch |
-| Wine or Proton prefix | `tmpfs` for a test, `write` only to keep saves |
-| Saves or profile directory | `write` |
+| App or install directory | `read`, or `tmpfs` if it writes beside the executable |
+| App-managed database | `tmpfs` |
+| Cache and logs | `tmpfs` |
+| Runtime distribution | `read` |
+| Runtime that rewrites a marker or cache | `tmpfs` |
+| Writable prefix or state directory | `tmpfs` for a test, `write` to keep it |
+| Saves or user data | `write` |
+
+A Wine or Proton game stack is one example: game files and the runtime are
+`read`, launcher data and a test prefix are `tmpfs`, and saves are `write`.
 
 A path can have only one grant. A second request for the same path with a
 different mode returns `grant already exists`. There is no in-place mode

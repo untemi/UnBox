@@ -46,8 +46,16 @@ fn sandbox_denies_host_escapes_and_root_writes() {
         return;
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
-    let marker = home.join(format!(".unbox-escape-marker-{}", std::process::id()));
+    let marker_name = format!(".unbox-escape-marker-{}", std::process::id());
+    let marker = home.join(&marker_name);
     fs::write(&marker, "host-only\n").unwrap();
+    let socket_name = format!("unbox-escape-socket-{}", std::process::id());
+    let socket_marker = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .map(|dir| dir.join(&socket_name));
+    if let Some(path) = &socket_marker {
+        let _ = fs::write(path, "host-runtime\n");
+    }
     let base = base();
     let start = run(&["start", "--res", "640x480", "--hide-system-paths"], &base);
     assert!(
@@ -59,14 +67,15 @@ fn sandbox_denies_host_escapes_and_root_writes() {
         serde_json::from_slice(&fs::read(base.join("session.json")).unwrap()).unwrap();
     let out = Path::new(state["paths"]["out"].as_str().unwrap()).to_path_buf();
 
-    let script = r#"
+    let script = format!(
+        r#"
 set +e
 touch /tmp/out/escape_started
 for path in /mnt /srv /root /var/log; do
   if [ -e "$path" ] && [ -n "$(ls -A "$path" 2>/dev/null)" ]; then echo "LEAK $path" >> /tmp/out/escape; fi
 done
 if [ -e /run/media ] && [ -n "$(ls -A /run/media 2>/dev/null)" ]; then echo "LEAK /run/media" >> /tmp/out/escape; fi
-if [ -e "$HOME/.unbox-escape-marker" ]; then echo "LEAK host-home" >> /tmp/out/escape; fi
+if [ -e "$HOME/{marker_name}" ]; then echo "LEAK host-home" >> /tmp/out/escape; fi
 if mount -t tmpfs tmpfs /mnt 2>/dev/null; then echo "LEAK mount" >> /tmp/out/escape; fi
 if dd if=/dev/mem of=/tmp/out/mem bs=1 count=1 2>/dev/null; then echo "LEAK dev-mem" >> /tmp/out/escape; fi
 if [ -e /dev/input ] || [ -e /dev/uinput ]; then echo "LEAK input-dev" >> /tmp/out/escape; fi
@@ -75,10 +84,10 @@ if touch /etc/unbox-escape 2>/dev/null; then echo "LEAK etc-write" >> /tmp/out/e
 if mknod /tmp/unbox-node c 1 3 2>/dev/null; then echo "LEAK mknod" >> /tmp/out/escape; fi
 if echo x > /proc/sysrq-trigger 2>/dev/null; then echo "LEAK sysrq" >> /tmp/out/escape; fi
 if [ "$(readlink /proc/1/ns/pid)" != "$(readlink /proc/self/ns/pid)" ]; then echo "LEAK pid-ns" >> /tmp/out/escape; fi
-if ls /run/user/1000 2>/dev/null | grep -q -E 'noctalia|foot-wayland'; then echo "LEAK host-sockets" >> /tmp/out/escape; fi
-if ls /proc | grep -q -E '^(1|2)$'; then :; fi
+if [ -e "$XDG_RUNTIME_DIR/{socket_name}" ]; then echo "LEAK host-runtime" >> /tmp/out/escape; fi
 echo done >> /tmp/out/escape
-"#;
+"#
+    );
     fs::create_dir_all(base.join("in")).unwrap();
     fs::write(base.join("in/escape.sh"), script).unwrap();
     let exec = run(&["exec", "sh", "/tmp/in/escape.sh"], &base);
@@ -101,4 +110,7 @@ echo done >> /tmp/out/escape
     let _ = run(&["stop"], &base);
     let _ = fs::remove_dir_all(base);
     let _ = fs::remove_file(&marker);
+    if let Some(path) = &socket_marker {
+        let _ = fs::remove_file(path);
+    }
 }

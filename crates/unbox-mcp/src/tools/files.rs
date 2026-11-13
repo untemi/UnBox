@@ -32,7 +32,7 @@ pub fn register(registry: &mut ToolRegistry) {
             "type": "object",
             "required": ["path"],
             "properties": {
-                "path": {"type": "string", "description": "Absolute path in the app's view, for example /tmp/duck.blend."},
+                "path": {"type": "string", "description": "Absolute path in the app's view, for example /tmp/report.pdf."},
                 "dest": {"type": "string", "description": "Plain file name in the session out dir. Defaults to the source basename."},
                 "app_id": {"type": "string", "description": "Select an app by app_id, matched against its command line or .flatpak-info."},
                 "pid": {"type": "integer", "description": "Select an app by host pid or namespace pid."},
