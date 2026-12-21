@@ -2,28 +2,37 @@
 resolver = "3"
 members = [
     "crates/unbox-core",
-    "crates/unbox-platform",
     "crates/unbox-sys",
-    "crates/unbox-approval",
+    "crates/unbox-sandbox",
+    "crates/unbox-compositor",
     "crates/unbox-mcp",
     "crates/unbox",
 ]
 
 [workspace.package]
-version = "1.7.3"
+version = "2.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+landlock = "0.4"
+libc = "0.2"
+nix = { version = "0.31", features = ["sched"] }
+rustix = { version = "1", features = ["event", "fs", "mount", "process", "system", "thread"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop", "renderer_pixman", "renderer_gl", "backend_egl"] }
 thiserror = "2"
-unbox-core = { version = "1.7.3", path = "crates/unbox-core" }
-unbox-platform = { version = "1.7.3", path = "crates/unbox-platform" }
-unbox-sys = { version = "1.7.3", path = "crates/unbox-sys" }
-unbox-mcp = { version = "1.7.3", path = "crates/unbox-mcp" }
+unbox-core = { path = "crates/unbox-core" }
+unbox-sys = { path = "crates/unbox-sys" }
+unbox-sandbox = { path = "crates/unbox-sandbox" }
+unbox-compositor = { path = "crates/unbox-compositor" }
+unbox-mcp = { path = "crates/unbox-mcp" }
 
 [profile.release]
 lto = "thin"

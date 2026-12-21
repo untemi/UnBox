@@ -4,5 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+gles = ["dep:smithay"]
+
 [dependencies]
-libc = "0.2.191"
+libc.workspace = true
+smithay = { workspace = true, optional = true }

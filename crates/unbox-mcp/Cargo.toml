@@ -4,14 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[lib]
-name = "unbox_mcp"
-path = "src/lib.rs"
-
 [dependencies]
-base64 = "0.23.1"
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+unbox-compositor.workspace = true
 unbox-core.workspace = true
-unbox-platform.workspace = true
+unbox-sandbox.workspace = true

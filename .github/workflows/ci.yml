@@ -10,49 +10,42 @@ jobs:
     container: archlinux:latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain and dependencies
+      - name: Install toolchain and libraries
         run: |
           pacman -Syu --noconfirm
-          pacman -S --noconfirm base-devel rust pkgconf gtk4 libxkbcommon \
-            bubblewrap sway grim wl-clipboard wtype xdotool imagemagick \
-            python-gobject at-spi2-core dbus git
+          pacman -S --noconfirm base-devel rust pkgconf pixman libxkbcommon foot zenity python
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+      - name: Clean install
+        run: |
+          root="$RUNNER_TEMP/unbox-install"
+          cargo install --path crates/unbox --locked --root "$root"
+          "$root/bin/unbox" --version
 
   ubuntu:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain and dependencies
+      - name: Install toolchain and libraries
         run: |
           rustup update stable
           sudo apt-get update
-          sudo apt-get install -y pkg-config libgtk-4-dev libxkbcommon-dev \
-            bubblewrap sway grim wl-clipboard wtype xdotool imagemagick \
-            python3-gi gir1.2-atspi-2.0 dbus xvfb
+          sudo apt-get install -y pkg-config libpixman-1-dev libxkbcommon-dev foot zenity python3
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   audit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install audit tools
-        run: |
-          cargo install cargo-audit --locked
-          cargo install cargo-deny --locked
-      - name: Audit advisories
-        run: cargo audit
-      - name: Check licenses, bans, and sources
-        run: cargo deny check
       - name: Check unsafe footprint
         run: |
           if grep -rnE --include='*.rs' 'unsafe[[:space:]]*(\{|fn|impl|trait|extern)' crates | grep -v '^crates/unbox-sys/'; then

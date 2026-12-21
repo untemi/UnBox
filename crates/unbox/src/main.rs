@@ -1,51 +1,366 @@
 #![forbid(unsafe_code)]
 
-mod commands;
+//! UnBox single-binary CLI and MCP server.
 
-use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
-#[derive(Debug, Parser)]
-#[command(name = "unbox", version, about = "Headless sandbox control")]
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use unbox_compositor::daemon::{self, DaemonConfig};
+use unbox_compositor::session;
+use unbox_core::{
+    DaemonRequest, DaemonResponse, ImageFormat, MountMode, MountSpec, Resolution, SandboxPolicy,
+    WindowOp,
+};
+use unbox_mcp::Server;
+use unbox_sandbox::{ENV_SPEC, LaunchSpec, landlock_policy, ns, seccomp};
+
+#[derive(Parser)]
+#[command(
+    name = "unbox",
+    version,
+    about = "Self-contained headless Wayland compositor & kernel sandbox for AI agents (zero external binaries)."
+)]
 struct Cli {
+    /// Session base directory (defaults to /tmp/unbox-<uid> or $UNBOX_BASE).
+    #[arg(long, global = true)]
+    base: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
 
-#[derive(Debug, Subcommand)]
-enum Command {
-    Start(commands::start::StartArgs),
-    Restart(commands::restart::RestartArgs),
-    Stop,
-    Status,
-    Exec(commands::exec::ExecArgs),
-    Windows,
-    Shot(commands::shot::ShotArgs),
-    Grant(commands::grant::GrantArgs),
-    #[command(name = "internal-grant", hide = true)]
-    InternalGrant(commands::internal_grant::InternalGrantArgs),
-    #[command(name = "internal-axbridge", hide = true)]
-    InternalAxbridge(commands::internal_axbridge::InternalAxbridgeArgs),
-    Doctor,
-    Mcp,
+#[derive(Args, Clone)]
+struct PolicyArgs {
+    /// Virtual display resolution (WIDTHxHEIGHT).
+    #[arg(long, default_value = "1280x720")]
+    res: Resolution,
+
+    /// Mount host path read-only inside the sandbox (repeatable).
+    #[arg(long = "ro", value_name = "PATH")]
+    ro: Vec<String>,
+
+    /// Mount host directory copy-on-write via kernel overlayfs (repeatable; host untouched).
+    #[arg(long = "cow", value_name = "PATH")]
+    cow: Vec<String>,
+
+    /// Mount host path read-write inside the sandbox (repeatable; guarded by default).
+    #[arg(long = "rw", value_name = "PATH")]
+    rw: Vec<String>,
+
+    /// Disable read-only write guards (.git/hooks, .git/config, .envrc, .vscode, .idea) on --rw mounts.
+    #[arg(long)]
+    no_write_guards: bool,
+
+    /// Allow outbound network access inside the sandbox (disabled by default).
+    #[arg(long)]
+    net: bool,
+
+    /// Enable GPU passthrough (/dev/dri + hardware GLES/dmabuf; enabled automatically when available).
+    #[arg(long, conflicts_with = "no_gpu")]
+    gpu: bool,
+
+    /// Disable GPU passthrough and force Pixman CPU software rendering.
+    #[arg(long, conflicts_with = "gpu")]
+    no_gpu: bool,
+
+    /// Allow 32-bit i386 syscalls inside the seccomp filter.
+    #[arg(long)]
+    allow_32bit: bool,
+
+    /// Maximum processes allowed inside each sandbox launch (RLIMIT_NPROC).
+    #[arg(long, default_value_t = 512)]
+    max_procs: u64,
+
+    /// Disable kernel sandboxing (runs apps directly against the isolated compositor).
+    #[arg(long)]
+    no_sandbox: bool,
 }
 
-fn main() -> anyhow::Result<()> {
+impl PolicyArgs {
+    fn to_policy(&self) -> Result<SandboxPolicy> {
+        let mut mounts = Vec::new();
+        for p in &self.ro {
+            mounts.push(MountSpec::parse_cli(p, MountMode::Ro)?);
+        }
+        for p in &self.cow {
+            mounts.push(MountSpec::parse_cli(p, MountMode::Cow)?);
+        }
+        for p in &self.rw {
+            mounts.push(MountSpec::parse_cli(p, MountMode::Rw)?.with_guards(!self.no_write_guards));
+        }
+        let gpu = if self.no_gpu {
+            false
+        } else if self.gpu {
+            true
+        } else {
+            unbox_compositor::gpu_available()
+        };
+        Ok(SandboxPolicy {
+            mounts,
+            net: self.net,
+            gpu,
+            allow_32bit: self.allow_32bit,
+            max_procs: self.max_procs,
+            tmp_size_mb: 2048,
+            enabled: !self.no_sandbox,
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start a headless UnBox session.
+    Start(PolicyArgs),
+
+    /// Stop the running session and wipe ephemeral state.
+    Stop,
+
+    /// Show session status.
+    Status,
+
+    /// Run a command inside the sandbox.
+    Exec {
+        /// Launch in background (for GUI apps).
+        #[arg(long)]
+        bg: bool,
+
+        /// Timeout in milliseconds for foreground commands.
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+
+        /// Wait up to N ms for a new window when using --bg.
+        #[arg(long, default_value_t = 3_000)]
+        wait_window_ms: u64,
+
+        /// Shell command to execute inside the sandbox.
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+
+    /// List open windows in the embedded compositor.
+    Windows,
+
+    /// Take a screenshot from the embedded compositor framebuffer.
+    Shot {
+        /// Optional output file path (defaults to <base>/shots/shot.png).
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+
+        /// Optional window id or title/app_id query.
+        #[arg(long)]
+        window: Option<String>,
+
+        /// Optional coordinate grid spacing in pixels.
+        #[arg(long, default_value_t = 0)]
+        grid: u32,
+    },
+
+    /// Run kernel and renderer readiness checks (zero external binaries required).
+    Doctor,
+
+    /// Start the stdio MCP JSON-RPC 2.0 server with the given fixed security policy.
+    Mcp(PolicyArgs),
+
+    #[command(hide = true, name = "internal-daemon")]
+    InternalDaemon,
+
+    #[command(hide = true, name = "internal-sandbox")]
+    InternalSandbox,
+
+    #[command(hide = true, name = "internal-probe-userns")]
+    InternalProbeUserns,
+}
+
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    let base = cli.base.unwrap_or_else(session::default_base);
+
     match cli.command {
-        Command::Start(args) => commands::start::run(args),
-        Command::Restart(args) => commands::restart::run(args),
-        Command::Stop => commands::stop::run(),
-        Command::Status => commands::status::run(),
-        Command::Exec(args) => commands::exec::run(args),
-        Command::Windows => commands::windows::run(),
-        Command::Shot(args) => commands::shot::run(args),
-        Command::Grant(args) => commands::grant::run(args),
-        Command::InternalGrant(args) => commands::internal_grant::run(args),
-        Command::InternalAxbridge(args) => commands::internal_axbridge::run(args),
-        Command::Doctor => commands::doctor::run(),
-        Command::Mcp => {
-            unbox_mcp::run_stdio()?;
-            Ok(())
+        Command::Start(args) => {
+            let policy = args.to_policy()?;
+            let state = session::start(&base, args.res, policy)?;
+            println!("{}", serde_json::to_string_pretty(&state)?);
+        }
+        Command::Stop => {
+            let stopped = session::stop(&base)?;
+            println!("{}", serde_json::json!({"stopped": stopped}));
+        }
+        Command::Status => match session::load(&base)? {
+            Some(state) if session::is_alive(&state) => {
+                let resp = session::send(&base, &DaemonRequest::Status)?;
+                print_response(resp)?;
+            }
+            _ => println!("{}", serde_json::json!({"running": false})),
+        },
+        Command::Exec {
+            bg,
+            timeout_ms,
+            wait_window_ms,
+            command,
+        } => {
+            let cmd_str = command.join(" ");
+            let resp = session::send(
+                &base,
+                &DaemonRequest::Exec {
+                    command: cmd_str,
+                    background: bg,
+                    timeout_ms,
+                    cwd: None,
+                    wait_window_ms: if bg { wait_window_ms } else { 0 },
+                },
+            )?;
+            print_response(resp)?;
+        }
+        Command::Windows => {
+            let resp = session::send(
+                &base,
+                &DaemonRequest::WindowAction {
+                    action: WindowOp::List,
+                    window_id: None,
+                    query: None,
+                    x: None,
+                    y: None,
+                    width: None,
+                    height: None,
+                },
+            )?;
+            print_response(resp)?;
+        }
+        Command::Shot { out, window, grid } => {
+            let (window_id, window_query) = match window {
+                Some(w) => match w.trim().parse::<u64>() {
+                    Ok(id) => (Some(id), None),
+                    Err(_) => (None, Some(w)),
+                },
+                None => (None, None),
+            };
+            let save_path = out
+                .map(|p| p.display().to_string())
+                .or_else(|| Some("shot.png".into()));
+            let resp = session::send(
+                &base,
+                &DaemonRequest::Screenshot {
+                    window_id,
+                    window_query,
+                    region: None,
+                    format: ImageFormat::Png,
+                    quality: 90,
+                    scale: 1.0,
+                    grid,
+                    mark: None,
+                    save_path,
+                    sample: Vec::new(),
+                    no_image: false,
+                    if_changed: false,
+                },
+            )?;
+            match resp {
+                DaemonResponse::Image { meta, .. } => {
+                    println!("{}", serde_json::to_string_pretty(&meta)?);
+                }
+                other => print_response(other)?,
+            }
+        }
+        Command::Doctor => run_doctor()?,
+        Command::Mcp(args) => {
+            let policy = args.to_policy()?;
+            let mut server = Server::new(base, args.res, policy);
+            server.run_stdio()?;
+        }
+        Command::InternalDaemon => {
+            let raw =
+                std::env::var(session::ENV_DAEMON_CONFIG).context("missing UNBOX_DAEMON_CONFIG")?;
+            let config: DaemonConfig = serde_json::from_str(&raw)?;
+            daemon::run(config)?;
+        }
+        Command::InternalSandbox => {
+            let raw = std::env::var(ENV_SPEC).context("missing UNBOX_SANDBOX_SPEC")?;
+            let spec: LaunchSpec = serde_json::from_str(&raw)?;
+            let code = ns::run_internal(spec)?;
+            std::process::exit(code);
+        }
+        Command::InternalProbeUserns => {
+            if ns::run_userns_probe() {
+                std::process::exit(0);
+            } else {
+                std::process::exit(1);
+            }
         }
     }
+    Ok(())
+}
+
+fn print_response(resp: DaemonResponse) -> Result<()> {
+    match resp {
+        DaemonResponse::Ok { data } | DaemonResponse::Batch { data, .. } => {
+            println!("{}", serde_json::to_string_pretty(&data)?);
+            Ok(())
+        }
+        DaemonResponse::Image { meta, .. } => {
+            println!("{}", serde_json::to_string_pretty(&meta)?);
+            Ok(())
+        }
+        DaemonResponse::Err { code, message } => bail!("{code}: {message}"),
+    }
+}
+
+fn run_doctor() -> Result<()> {
+    let mut failures = 0;
+
+    println!(
+        "UnBox {} doctor (zero external runtime binaries required)",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    if ns::probe_userns() {
+        println!("ok   user namespaces: unprivileged user+mount namespaces work");
+    } else {
+        println!("FAIL user namespaces: unshare(CLONE_NEWUSER) failed");
+        failures += 1;
+    }
+
+    let ll = landlock_policy::probe_support();
+    println!("ok   landlock LSM: {ll}");
+
+    match seccomp::filter_bytes(false) {
+        Ok(b) => println!("ok   seccomp (x86_64): {} bytes", b.len()),
+        Err(e) => {
+            println!("FAIL seccomp (x86_64): {e}");
+            failures += 1;
+        }
+    }
+    match seccomp::filter_bytes(true) {
+        Ok(b) => println!("ok   seccomp (x86_64+i386): {} bytes", b.len()),
+        Err(e) => {
+            println!("FAIL seccomp (i386): {e}");
+            failures += 1;
+        }
+    }
+
+    match unbox_compositor::probe_renderer() {
+        Ok(()) => println!("ok   embedded compositor (CPU): Smithay PixmanRenderer ready"),
+        Err(e) => {
+            println!("FAIL embedded compositor (CPU): {e}");
+            failures += 1;
+        }
+    }
+
+    if unbox_compositor::gpu_available() {
+        match unbox_compositor::probe_gles_renderer() {
+            Ok(node) => println!(
+                "ok   embedded compositor (GPU): Smithay GlesRenderer + dmabuf ready ({})",
+                node.map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "/dev/dri".into())
+            ),
+            Err(e) => println!("info embedded compositor (GPU): {e} (will fall back to Pixman)"),
+        }
+    } else {
+        println!("info gpu: no usable /dev/dri node (will use Pixman CPU fallback)");
+    }
+
+    if failures > 0 {
+        bail!("{failures} doctor check(s) failed");
+    }
+    Ok(())
 }

@@ -1,31 +1,51 @@
 use std::path::PathBuf;
 
-#[derive(Debug, thiserror::Error)]
+use thiserror::Error;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Error)]
 pub enum Error {
-    #[error("invalid argument: {0}")]
+    #[error("invalid_args: {0}")]
     InvalidArgument(String),
-    #[error("no session: {0}")]
+
+    #[error("no_session: {0}")]
     NoSession(String),
-    #[error("session already running: {0}")]
-    AlreadyRunning(String),
-    #[error("not implemented: {0}")]
-    NotImplemented(&'static str),
+
+    #[error("window_not_found: {0}")]
+    WindowNotFound(String),
+
+    #[error("timed_out: {0}")]
+    Timeout(String),
+
+    #[error("no_change: {0}")]
+    NoChange(String),
+
+    #[error("sandbox_error: {0}")]
+    Sandbox(String),
+
+    #[error("protocol_error: {0}")]
+    Protocol(String),
+
     #[error("io error at {path}: {source}")]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("protocol error: {0}")]
-    Protocol(String),
-    #[error("the user denied the access request")]
-    ApprovalDenied { reason: Option<String> },
-    #[error("the access request timed out")]
-    ApprovalTimedOut,
-    #[error("another approval dialog is already open")]
-    ApprovalBusy,
-    #[error("the approval dialog is unavailable: {0}")]
-    ApprovalUnavailable(String),
 }
 
-pub type Result<T> = std::result::Result<T, Error>;
+impl Error {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidArgument(_) => "invalid_args",
+            Self::NoSession(_) => "no_session",
+            Self::WindowNotFound(_) => "window_not_found",
+            Self::Timeout(_) => "timed_out",
+            Self::NoChange(_) => "no_change",
+            Self::Sandbox(_) => "sandbox_error",
+            Self::Protocol(_) => "protocol_error",
+            Self::Io { .. } => "io_error",
+        }
+    }
+}
