@@ -1,0 +1,17 @@
+[package]
+name = "unbox-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+image.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smithay.workspace = true
+unbox-core.workspace = true
+unbox-sandbox.workspace = true
+unbox-sys = { workspace = true, features = ["gles"] }
