@@ -60,9 +60,10 @@ pub fn run_internal(spec: LaunchSpec) -> Result<i32> {
     let gid = getgid().as_raw();
 
     // Prepare CoW upper/work dirs and per-launch newroot mountpoint BEFORE
-    // entering the mount namespace so cleanup can remove the empty dir later.
+    // entering the mount namespace so cleanup can remove temporary dirs later.
     let pid = std::process::id();
     let newroot = spec.paths.work.join(format!("newroot-{pid}"));
+    let launch_cow_base = spec.paths.cow.join(format!("launch-{pid}"));
     fs::create_dir_all(&newroot).map_err(|source| Error::Io {
         path: newroot.clone(),
         source,
@@ -111,17 +112,19 @@ pub fn run_internal(spec: LaunchSpec) -> Result<i32> {
 
     match unbox_sys::fork_single_threaded().map_err(|err| {
         let _ = fs::remove_dir(&newroot);
+        let _ = fs::remove_dir_all(&launch_cow_base);
         Error::Sandbox(format!("fork into PID namespace failed: {err}"))
     })? {
         ForkResult::Parent(child_pid) => {
             let status = unbox_sys::waitpid(child_pid)
                 .map_err(|err| Error::Sandbox(format!("waitpid failed: {err}")))?;
             let _ = fs::remove_dir(&newroot);
+            let _ = fs::remove_dir_all(&launch_cow_base);
             Ok(unbox_sys::decode_wait_status(status))
         }
         ForkResult::Child => {
             let _ = unbox_sys::set_pdeathsig(Signal::KILL.as_raw());
-            match run_pid1_child(&spec, &newroot, &cow_dirs, uid, gid) {
+            match run_pid1_child(&spec, &newroot, &cow_dirs, &launch_cow_base, uid, gid) {
                 Ok(never) => match never {},
                 Err(err) => {
                     eprintln!("unbox sandbox setup error: {err}");
@@ -154,6 +157,7 @@ fn run_pid1_child(
     spec: &LaunchSpec,
     newroot: &Path,
     cow_dirs: &[(PathBuf, PathBuf)],
+    launch_cow_base: &Path,
     uid: u32,
     gid: u32,
 ) -> Result<Never> {
@@ -362,7 +366,7 @@ fn run_pid1_child(
     let mut indexed: Vec<(usize, &MountSpec)> = spec.policy.mounts.iter().enumerate().collect();
     indexed.sort_by_key(|(_, m)| m.target.components().count());
     for (idx, m) in indexed {
-        apply_user_mount(newroot, m, &cow_dirs[idx])?;
+        apply_user_mount(newroot, m, idx, &cow_dirs[idx], launch_cow_base)?;
     }
 
     // 11. Pivot into the new root and detach the old host root completely!
@@ -518,7 +522,13 @@ fn setup_dev(newroot: &Path, gpu: bool) -> Result<()> {
     Ok(())
 }
 
-fn apply_user_mount(newroot: &Path, spec: &MountSpec, cow_pair: &(PathBuf, PathBuf)) -> Result<()> {
+fn apply_user_mount(
+    newroot: &Path,
+    spec: &MountSpec,
+    mount_idx: usize,
+    cow_pair: &(PathBuf, PathBuf),
+    launch_cow_base: &Path,
+) -> Result<()> {
     let source = fs::canonicalize(&spec.source).map_err(|source| Error::Io {
         path: spec.source.clone(),
         source,
@@ -562,28 +572,12 @@ fn apply_user_mount(newroot: &Path, spec: &MountSpec, cow_pair: &(PathBuf, PathB
                     source.display()
                 )));
             }
-            let (upper, work) = cow_pair;
-            let opts = format!(
-                "lowerdir={},upperdir={},workdir={},userxattr",
-                source.display(),
-                upper.display(),
-                work.display()
-            );
-            let opts_c = CString::new(opts.as_bytes())
-                .map_err(|_| Error::InvalidArgument("mount path contains NUL".into()))?;
-            mount(
-                "overlay",
+            mount_cow_overlay(
+                &source,
                 &dst,
-                "overlay",
-                MountFlags::NOSUID | MountFlags::NODEV,
-                Some(opts_c.as_c_str()),
-            )
-            .map_err(|err| {
-                Error::Sandbox(format!(
-                    "cow overlay mount {} failed: {err}",
-                    source.display()
-                ))
-            })?;
+                cow_pair,
+                &launch_cow_base.join(format!("m{mount_idx}")),
+            )?;
         }
         MountMode::Rw => {
             mount_bind(&source, &dst).map_err(|err| {
@@ -607,6 +601,109 @@ fn apply_user_mount(newroot: &Path, spec: &MountSpec, cow_pair: &(PathBuf, PathB
         }
     }
     Ok(())
+}
+
+/// Mount a `--cow` overlayfs directory.
+///
+/// Tries the session's shared `upper`/`work` directories first so sequential
+/// `exec` calls share copy-on-write state. If another concurrent process in the
+/// same session currently holds an overlayfs mount on those directories
+/// (`EBUSY` from Linux's `ovl_inuse_trylock`), transparently falls back to a
+/// per-launch `upper`/`work` pair under `fallback_base`, stacking the session's
+/// shared upper layer read-only over `source` (or directly over `source` if the
+/// kernel rejects an in-use lower layer). Host files are never written.
+fn mount_cow_overlay(
+    source: &Path,
+    dst: &Path,
+    shared_pair: &(PathBuf, PathBuf),
+    fallback_base: &Path,
+) -> Result<()> {
+    let (shared_upper, shared_work) = shared_pair;
+    let src_opt = escape_overlay_opt(source);
+    let shared_upper_opt = escape_overlay_opt(shared_upper);
+    let shared_work_opt = escape_overlay_opt(shared_work);
+
+    let primary_opts = format!(
+        "lowerdir={src_opt},upperdir={shared_upper_opt},workdir={shared_work_opt},userxattr"
+    );
+    match try_mount_overlay(dst, &primary_opts)? {
+        Ok(()) => return Ok(()),
+        Err(rustix::io::Errno::BUSY) => {}
+        Err(err) => {
+            return Err(Error::Sandbox(format!(
+                "cow overlay mount {} failed: {err}",
+                source.display()
+            )));
+        }
+    }
+
+    // Another active process in this session holds the shared upper/work pair.
+    // Provision an isolated per-launch upper/work pair so concurrent execs
+    // never fail with EBUSY while keeping the host directory strictly untouched.
+    let launch_upper = fallback_base.join("upper");
+    let launch_work = fallback_base.join("work");
+    fs::create_dir_all(&launch_upper).map_err(|source_err| Error::Io {
+        path: launch_upper.clone(),
+        source: source_err,
+    })?;
+    fs::create_dir_all(&launch_work).map_err(|source_err| Error::Io {
+        path: launch_work.clone(),
+        source: source_err,
+    })?;
+    let launch_upper_opt = escape_overlay_opt(&launch_upper);
+    let launch_work_opt = escape_overlay_opt(&launch_work);
+
+    // First try stacking the session's shared upperdir read-only over the host
+    // lowerdir so prior CoW edits in the session remain visible to concurrent
+    // launches.
+    let stacked_opts = format!(
+        "lowerdir={shared_upper_opt}:{src_opt},upperdir={launch_upper_opt},workdir={launch_work_opt},userxattr"
+    );
+    if try_mount_overlay(dst, &stacked_opts)?.is_ok() {
+        return Ok(());
+    }
+
+    // Some kernel configurations reject an in-use upperdir as a lowerdir; fall
+    // back to mounting directly over the host source with the fresh per-launch
+    // upper/work directories.
+    let _ = fs::remove_dir_all(&launch_work);
+    fs::create_dir_all(&launch_work).map_err(|source_err| Error::Io {
+        path: launch_work.clone(),
+        source: source_err,
+    })?;
+    let direct_opts = format!(
+        "lowerdir={src_opt},upperdir={launch_upper_opt},workdir={launch_work_opt},userxattr"
+    );
+    try_mount_overlay(dst, &direct_opts)?.map_err(|err| {
+        Error::Sandbox(format!(
+            "cow overlay mount {} failed: {err}",
+            source.display()
+        ))
+    })
+}
+
+fn try_mount_overlay(dst: &Path, opts: &str) -> Result<std::result::Result<(), rustix::io::Errno>> {
+    let opts_c = CString::new(opts.as_bytes())
+        .map_err(|_| Error::InvalidArgument("mount path contains NUL".into()))?;
+    Ok(mount(
+        "overlay",
+        dst,
+        "overlay",
+        MountFlags::NOSUID | MountFlags::NODEV,
+        Some(opts_c.as_c_str()),
+    ))
+}
+
+fn escape_overlay_opt(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | ',' | ':') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Remount a bind mount read-only while preserving locked kernel mount flags
@@ -732,4 +829,21 @@ pub fn probe_userns() -> bool {
 /// Child entry point for `unbox internal-probe-userns`.
 pub fn run_userns_probe() -> bool {
     unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_overlay_opt_escapes_delimiters() {
+        assert_eq!(
+            escape_overlay_opt(Path::new("/tmp/a,b:c\\d")),
+            "/tmp/a\\,b\\:c\\\\d"
+        );
+        assert_eq!(
+            escape_overlay_opt(Path::new("/tmp/simple/path")),
+            "/tmp/simple/path"
+        );
+    }
 }

@@ -145,7 +145,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "click",
-            "description": "Send pointer input (click, move, drag, scroll) directly to the embedded compositor. Clicks auto-hover (default hover_ms=40 with cross-panel approach) and hold (default hold_ms=50) in compat pace; set pace='fast' for low-latency bursts (0ms hover, 8ms hold). Scroll supports direction ('up'|'down'|'left'|'right') + amount or raw scroll_dx/scroll_dy. Set check_change=true to report noise-tolerant pixel diff bbox and changed_pct (optionally scoped to region), expect_change=true to fail fast on a no-op, or after='changed_crop'|'full'|'thumbnail' to fuse settled post-action observation (with changed/changed_box/changed_pct/pointer and popup_delta metadata) into one round trip.",
+            "description": "Send pointer input (click, move, drag, scroll) directly to the embedded compositor (including Wayland relative pointer motion and pointer constraints). On action='move', pass absolute x/y or relative dx/dy deltas (with optional steps and duration_ms for smooth multi-step relative motion, including on pointer-locked surfaces). Clicks auto-hover (default hover_ms=40 with cross-panel approach) and hold (default hold_ms=50) in compat pace; set pace='fast' for low-latency bursts (0ms hover, 8ms hold). Scroll supports direction ('up'|'down'|'left'|'right') + amount or raw scroll_dx/scroll_dy. Set check_change=true to report noise-tolerant pixel diff bbox and changed_pct (optionally scoped to region), expect_change=true to fail fast on a no-op, or after='changed_crop'|'full'|'thumbnail' to fuse settled post-action observation (with changed/changed_box/changed_pct/pointer and popup_delta metadata) into one round trip.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -153,6 +153,9 @@ pub fn list_tools() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["click", "move", "drag", "scroll"], "default": "click" },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
+                    "dx": { "type": "integer", "minimum": -10000, "maximum": 10000, "description": "Relative horizontal pointer delta in logical pixels for action='move' (mutually exclusive with x/y)." },
+                    "dy": { "type": "integer", "minimum": -10000, "maximum": 10000, "description": "Relative vertical pointer delta in logical pixels for action='move' (mutually exclusive with x/y)." },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Optional number of incremental steps to split relative dx/dy motion across on action='move'." },
                     "to_x": { "type": "integer" },
                     "to_y": { "type": "integer" },
                     "window": { "type": ["integer", "string"] },
@@ -161,7 +164,7 @@ pub fn list_tools() -> Vec<Value> {
                     "pace": { "type": "string", "enum": ["compat", "fast"], "default": "compat", "description": "Input timing profile: 'compat' for hover-sensitive UIs, 'fast' for rapid bursts." },
                     "hover_ms": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Hover dwell before click/drag (defaults to 40 in compat, 0 in fast)." },
                     "hold_ms": { "type": "integer", "minimum": 5, "maximum": 500, "description": "Button hold duration (defaults to 50 in compat, 8 in fast)." },
-                    "duration_ms": { "type": "integer", "minimum": 10, "maximum": 2000, "default": 150 },
+                    "duration_ms": { "type": "integer", "minimum": 10, "maximum": 2000, "description": "Duration in ms for drag (default 150) or multi-step relative move." },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction (preferred over raw scroll_dx/scroll_dy)." },
                     "amount": { "type": "integer", "minimum": 1, "maximum": 50, "default": 3, "description": "Scroll steps when direction is set." },
                     "scroll_dx": { "type": "integer", "default": 0, "description": "Raw horizontal scroll (+right, -left)." },

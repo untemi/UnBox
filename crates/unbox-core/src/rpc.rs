@@ -21,6 +21,7 @@ pub enum AccessPromptDecision {
     Allow,
     AllowCow,
     Deny,
+    Cancel,
     Timeout,
 }
 
@@ -30,6 +31,7 @@ impl AccessPromptDecision {
             Self::Allow => "allow",
             Self::AllowCow => "allow_cow",
             Self::Deny => "deny",
+            Self::Cancel => "cancel",
             Self::Timeout => "timeout",
         }
     }
@@ -268,6 +270,12 @@ pub enum DaemonRequest {
         action: PointerOp,
         x: Option<i32>,
         y: Option<i32>,
+        #[serde(default)]
+        dx: Option<i32>,
+        #[serde(default)]
+        dy: Option<i32>,
+        #[serde(default)]
+        steps: Option<u32>,
         to_x: Option<i32>,
         to_y: Option<i32>,
         window_id: Option<u64>,
@@ -278,7 +286,8 @@ pub enum DaemonRequest {
         hover_ms: Option<u64>,
         #[serde(default)]
         hold_ms: Option<u64>,
-        duration_ms: u64,
+        #[serde(default)]
+        duration_ms: Option<u64>,
         scroll_dx: i32,
         scroll_dy: i32,
         modifiers: Vec<String>,

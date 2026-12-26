@@ -11,7 +11,83 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use unbox_core::config::validate_mount_path;
-use unbox_core::{Error, MountMode, MountSpec, Result, SandboxPolicy, SessionPaths};
+use unbox_core::{
+    AccessPromptDecision, AccessPromptResult, Error, MountMode, MountSpec, Result, SandboxPolicy,
+    SessionPaths,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessRequestStatus {
+    Approved,
+    Denied,
+    TimedOut,
+    Cancelled,
+}
+
+impl AccessRequestStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessPromptOutcome {
+    pub approved: bool,
+    pub status: AccessRequestStatus,
+    pub decision: AccessPromptDecision,
+}
+
+pub fn outcome_from_decision(decision: AccessPromptDecision) -> AccessPromptOutcome {
+    match decision {
+        AccessPromptDecision::Allow | AccessPromptDecision::AllowCow => AccessPromptOutcome {
+            approved: true,
+            status: AccessRequestStatus::Approved,
+            decision,
+        },
+        AccessPromptDecision::Deny => AccessPromptOutcome {
+            approved: false,
+            status: AccessRequestStatus::Denied,
+            decision,
+        },
+        AccessPromptDecision::Timeout => AccessPromptOutcome {
+            approved: false,
+            status: AccessRequestStatus::TimedOut,
+            decision,
+        },
+        AccessPromptDecision::Cancel => AccessPromptOutcome {
+            approved: false,
+            status: AccessRequestStatus::Cancelled,
+            decision,
+        },
+    }
+}
+
+/// Resolve the exit state and stdout of `unbox internal-prompt` into a
+/// fail-closed structured outcome distinguishing approval, explicit denial,
+/// timeout, and cancellation (e.g. window closed or prompt interrupted).
+pub fn resolve_prompt_outcome(
+    expected_nonce: &str,
+    timed_out: bool,
+    exited_ok: bool,
+    raw_stdout: &str,
+) -> AccessPromptOutcome {
+    let decision = if timed_out {
+        AccessPromptDecision::Timeout
+    } else if exited_ok {
+        match serde_json::from_str::<AccessPromptResult>(raw_stdout.trim()) {
+            Ok(res) if res.request_id == expected_nonce => res.decision,
+            _ => AccessPromptDecision::Cancel,
+        }
+    } else {
+        AccessPromptDecision::Cancel
+    };
+    outcome_from_decision(decision)
+}
 
 pub const MAX_REQUEST_MOUNTS: usize = 8;
 pub const MAX_REASON_CHARS: usize = 280;
@@ -396,5 +472,97 @@ mod tests {
         assert!(need_mounts.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_prompt_outcome_maps_all_decisions_and_failures() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let make_stdout = |id: &str, decision: AccessPromptDecision| {
+            serde_json::to_string(&AccessPromptResult {
+                request_id: id.into(),
+                decision,
+            })
+            .unwrap()
+        };
+
+        let allow = resolve_prompt_outcome(
+            nonce,
+            false,
+            true,
+            &make_stdout(nonce, AccessPromptDecision::Allow),
+        );
+        assert!(allow.approved);
+        assert_eq!(allow.status, AccessRequestStatus::Approved);
+        assert_eq!(allow.status.as_str(), "approved");
+        assert_eq!(allow.decision, AccessPromptDecision::Allow);
+
+        let allow_cow = resolve_prompt_outcome(
+            nonce,
+            false,
+            true,
+            &make_stdout(nonce, AccessPromptDecision::AllowCow),
+        );
+        assert!(allow_cow.approved);
+        assert_eq!(allow_cow.status.as_str(), "approved");
+        assert_eq!(allow_cow.decision, AccessPromptDecision::AllowCow);
+
+        let denied = resolve_prompt_outcome(
+            nonce,
+            false,
+            true,
+            &make_stdout(nonce, AccessPromptDecision::Deny),
+        );
+        assert!(!denied.approved);
+        assert_eq!(denied.status, AccessRequestStatus::Denied);
+        assert_eq!(denied.status.as_str(), "denied");
+        assert_eq!(denied.decision, AccessPromptDecision::Deny);
+
+        let timed_out_self = resolve_prompt_outcome(
+            nonce,
+            false,
+            true,
+            &make_stdout(nonce, AccessPromptDecision::Timeout),
+        );
+        assert!(!timed_out_self.approved);
+        assert_eq!(timed_out_self.status, AccessRequestStatus::TimedOut);
+        assert_eq!(timed_out_self.status.as_str(), "timed_out");
+
+        let timed_out_watchdog = resolve_prompt_outcome(nonce, true, false, "");
+        assert!(!timed_out_watchdog.approved);
+        assert_eq!(timed_out_watchdog.status, AccessRequestStatus::TimedOut);
+        assert_eq!(timed_out_watchdog.decision, AccessPromptDecision::Timeout);
+
+        let cancelled_window = resolve_prompt_outcome(
+            nonce,
+            false,
+            true,
+            &make_stdout(nonce, AccessPromptDecision::Cancel),
+        );
+        assert!(!cancelled_window.approved);
+        assert_eq!(cancelled_window.status, AccessRequestStatus::Cancelled);
+        assert_eq!(cancelled_window.status.as_str(), "cancelled");
+
+        // Non-zero exit, mismatched nonce, or malformed stdout fail closed as cancelled.
+        let crashed = resolve_prompt_outcome(
+            nonce,
+            false,
+            false,
+            &make_stdout(nonce, AccessPromptDecision::Allow),
+        );
+        assert!(!crashed.approved);
+        assert_eq!(crashed.status, AccessRequestStatus::Cancelled);
+
+        let bad_nonce = resolve_prompt_outcome(
+            nonce,
+            false,
+            true,
+            &make_stdout("wrong-nonce", AccessPromptDecision::Allow),
+        );
+        assert!(!bad_nonce.approved);
+        assert_eq!(bad_nonce.status, AccessRequestStatus::Cancelled);
+
+        let malformed = resolve_prompt_outcome(nonce, false, true, "not-json");
+        assert!(!malformed.approved);
+        assert_eq!(malformed.status, AccessRequestStatus::Cancelled);
     }
 }

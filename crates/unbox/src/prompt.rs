@@ -27,9 +27,19 @@ const CARD_W: u32 = 640;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptAction {
+    Cancel,
     Deny,
     AllowCow,
     Allow,
+}
+
+fn decision_for_action(action: PromptAction, armed: bool) -> Option<AccessPromptDecision> {
+    match action {
+        PromptAction::Cancel => Some(AccessPromptDecision::Cancel),
+        PromptAction::Deny => Some(AccessPromptDecision::Deny),
+        PromptAction::AllowCow => armed.then_some(AccessPromptDecision::AllowCow),
+        PromptAction::Allow => armed.then_some(AccessPromptDecision::Allow),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -57,7 +67,7 @@ pub fn run_prompt(spec: AccessPromptSpec) -> Result<AccessPromptResult> {
         .run_app(&mut app)
         .context("approval overlay event loop failed")?;
 
-    let decision = app.decision.unwrap_or(AccessPromptDecision::Deny);
+    let decision = app.decision.unwrap_or(AccessPromptDecision::Cancel);
     Ok(AccessPromptResult {
         request_id,
         decision,
@@ -186,7 +196,7 @@ impl ApplicationHandler for PromptApp {
                 self.window = Some(win);
             }
             Err(_) => {
-                self.choose(AccessPromptDecision::Deny, event_loop);
+                self.choose(AccessPromptDecision::Cancel, event_loop);
             }
         }
     }
@@ -213,7 +223,7 @@ impl ApplicationHandler for PromptApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                self.choose(AccessPromptDecision::Deny, event_loop);
+                self.choose(AccessPromptDecision::Cancel, event_loop);
             }
             WindowEvent::Resized(sz) => {
                 if sz.width > 0 && sz.height > 0 {
@@ -234,18 +244,8 @@ impl ApplicationHandler for PromptApp {
             } => {
                 let (px, py) = self.cursor_pos;
                 if let Some(hit) = self.hitboxes.iter().find(|h| h.contains(px, py)).copied() {
-                    match hit.action {
-                        PromptAction::Deny => self.choose(AccessPromptDecision::Deny, event_loop),
-                        PromptAction::AllowCow => {
-                            if self.is_armed() {
-                                self.choose(AccessPromptDecision::AllowCow, event_loop);
-                            }
-                        }
-                        PromptAction::Allow => {
-                            if self.is_armed() {
-                                self.choose(AccessPromptDecision::Allow, event_loop);
-                            }
-                        }
+                    if let Some(decision) = decision_for_action(hit.action, self.is_armed()) {
+                        self.choose(decision, event_loop);
                     }
                 } else if py < 46
                     && let Some(ref win) = self.window
@@ -264,7 +264,8 @@ impl ApplicationHandler for PromptApp {
                         }
                     }
                     Key::Character(ref s) => match s.to_ascii_lowercase().as_str() {
-                        "n" | "q" => self.choose(AccessPromptDecision::Deny, event_loop),
+                        "n" => self.choose(AccessPromptDecision::Deny, event_loop),
+                        "q" => self.choose(AccessPromptDecision::Cancel, event_loop),
                         "c" if self.has_rw() && self.is_armed() => {
                             self.choose(AccessPromptDecision::AllowCow, event_loop);
                         }
@@ -391,7 +392,7 @@ fn draw_prompt_card(
         y: 12,
         w: 24,
         h: 24,
-        action: PromptAction::Deny,
+        action: PromptAction::Cancel,
     };
     let close_hover = close_box.contains(cursor.0, cursor.1);
     canvas.fill_rounded_rect(
@@ -701,18 +702,41 @@ mod tests {
         let spec = AccessPromptSpec {
             request_id: "deadbeef".into(),
             session_id: "s-123456".into(),
-            reason: "Open Chromium profile to reach GeForce NOW for daily login".into(),
+            reason: "Open project workspace directory with network access".into(),
             net: true,
-            mounts: vec![MountSpec::new("/tmp/chromium-profile", MountMode::Rw).unwrap()],
+            mounts: vec![MountSpec::new("/tmp/workspace-profile", MountMode::Rw).unwrap()],
             timeout_secs: 60,
         };
         let h = compute_card_height(&spec);
         let mut buf = vec![0u32; (CARD_W * h) as usize];
         let mut canvas = PixelCanvas::new(&mut buf, CARD_W, h);
         let hits = draw_prompt_card(&mut canvas, &spec, (0, 0), true, 59, 600, 60_000);
+        assert!(hits.iter().any(|b| b.action == PromptAction::Cancel));
         assert!(hits.iter().any(|b| b.action == PromptAction::Deny));
         assert!(hits.iter().any(|b| b.action == PromptAction::Allow));
         assert!(hits.iter().any(|b| b.action == PromptAction::AllowCow));
         assert!(buf.iter().any(|&px| px != 0));
+    }
+
+    #[test]
+    fn prompt_actions_map_cancel_deny_and_arming_guard() {
+        assert_eq!(
+            decision_for_action(PromptAction::Cancel, false),
+            Some(AccessPromptDecision::Cancel)
+        );
+        assert_eq!(
+            decision_for_action(PromptAction::Deny, false),
+            Some(AccessPromptDecision::Deny)
+        );
+        assert_eq!(decision_for_action(PromptAction::Allow, false), None);
+        assert_eq!(decision_for_action(PromptAction::AllowCow, false), None);
+        assert_eq!(
+            decision_for_action(PromptAction::Allow, true),
+            Some(AccessPromptDecision::Allow)
+        );
+        assert_eq!(
+            decision_for_action(PromptAction::AllowCow, true),
+            Some(AccessPromptDecision::AllowCow)
+        );
     }
 }

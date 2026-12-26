@@ -1543,3 +1543,128 @@ fn shared_mcp_server_isolates_multiple_concurrent_named_sessions() {
     let (stop3, _) = mcp.call("session", json!({"action": "stop"}));
     assert_eq!(stop3["stopped"], true);
 }
+
+#[test]
+fn concurrent_cow_exec_avoids_ebusy_and_preserves_host_isolation() {
+    use std::time::{Duration, Instant};
+
+    let base = temp_dir("unbox-e2e-cow-conc");
+    let _guard = SessionGuard { base: base.clone() };
+    let host_cow = temp_dir("unbox-host-cow-conc");
+    fs::write(host_cow.join("host.txt"), "host-untouched").unwrap();
+
+    run_unbox(&base, &["start", "--cow", host_cow.to_str().unwrap()]);
+
+    // 1. Seed shared session CoW upperdir with a sequential exec.
+    let seed = run_unbox(
+        &base,
+        &[
+            "exec",
+            &format!("echo from-sequential > {}/seq.txt", host_cow.display()),
+        ],
+    );
+    assert_eq!(seed["ok"], true, "seed exec failed: {seed}");
+
+    // 2. Launch a background process that holds the --cow overlayfs mount active
+    //    and signals readiness via /sandbox/out/bg-ready.txt.
+    let bg_cmd = format!(
+        "echo bg-active > {}/bg.txt && echo ready > /sandbox/out/bg-ready.txt && sleep 15",
+        host_cow.display()
+    );
+    let bg = run_unbox(&base, &["exec", "--bg", "--wait-window-ms", "0", &bg_cmd]);
+    assert_eq!(bg["ok"], true, "bg exec launch failed: {bg}");
+
+    let ready_file = base.join("out").join("bg-ready.txt");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !ready_file.is_file() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        ready_file.is_file(),
+        "background sandbox process did not become ready with active --cow mount"
+    );
+
+    // 3. Run a second exec concurrently while the background process holds the
+    //    --cow overlayfs mount; must succeed with zero EBUSY and still enforce
+    //    Landlock/seccomp isolation.
+    let conc_cmd = format!(
+        "cat {d}/host.txt && echo concurrent-ok > {d}/conc.txt && cat {d}/conc.txt && \
+         (touch /usr/unbox-ro-check 2>/dev/null; echo USR_RO=$?) && \
+         (unshare --user true 2>/dev/null; echo UNSHARE=$?)",
+        d = host_cow.display()
+    );
+    let conc = run_unbox(&base, &["exec", &conc_cmd]);
+    assert_eq!(
+        conc["ok"], true,
+        "concurrent --cow exec failed (possible EBUSY): {conc}"
+    );
+    let stdout = conc["stdout"].as_str().unwrap();
+    let stderr = conc["stderr"].as_str().unwrap();
+    assert!(
+        !stderr.contains("Device or resource busy"),
+        "unexpected EBUSY in stderr: {stderr}"
+    );
+    assert!(stdout.contains("host-untouched"), "stdout: {stdout}");
+    assert!(stdout.contains("concurrent-ok"), "stdout: {stdout}");
+    assert!(!stdout.contains("USR_RO=0"), "stdout: {stdout}");
+    assert!(!stdout.contains("UNSHARE=0"), "stdout: {stdout}");
+
+    // 4. Verify host directory was never modified by any sequential, background,
+    //    or concurrent sandbox launch.
+    assert_eq!(
+        fs::read_to_string(host_cow.join("host.txt")).unwrap(),
+        "host-untouched"
+    );
+    assert!(!host_cow.join("seq.txt").exists());
+    assert!(!host_cow.join("bg.txt").exists());
+    assert!(!host_cow.join("conc.txt").exists());
+
+    run_unbox(&base, &["stop"]);
+    let _ = fs::remove_dir_all(&host_cow);
+}
+
+#[test]
+fn mcp_relative_pointer_move_and_batch_misplaced_key_validation() {
+    let base = temp_dir("unbox-e2e-rel-batch");
+    let _guard = SessionGuard { base: base.clone() };
+    let mut mcp = McpClient::spawn(&base);
+
+    let (started, _) = mcp.call("session", json!({"action": "start", "res": "800x600"}));
+    assert_eq!(started["running"], true);
+
+    // Move to known absolute coordinates, then apply multi-step relative delta.
+    mcp.call(
+        "click",
+        json!({"action": "move", "x": 100, "y": 120, "hover_ms": 0}),
+    );
+    let (rel, _) = mcp.call(
+        "click",
+        json!({"action": "move", "dx": 45, "dy": -20, "steps": 5, "duration_ms": 40}),
+    );
+    assert_eq!(rel["ok"], true);
+    assert_eq!(rel["relative"], true);
+    assert_eq!(rel["dx"], 45);
+    assert_eq!(rel["dy"], -20);
+    assert_eq!(rel["steps"], 5);
+    assert_eq!(rel["x"], 145);
+    assert_eq!(rel["y"], 100);
+
+    // Misplaced tool parameters on a batch step fail fast with invalid_args:.
+    let bad_batch = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "batch",
+            "arguments": {
+                "steps": [
+                    {"tool": "click", "action": "move", "x": 50, "y": 60}
+                ]
+            }
+        }),
+    );
+    assert_eq!(bad_batch["result"]["isError"], true);
+    let msg = bad_batch["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(msg.starts_with("invalid_args:"), "got: {msg}");
+    assert!(msg.contains("step 0") && msg.contains("action") && msg.contains("\"args\": {...}"));
+
+    mcp.call("session", json!({"action": "stop"}));
+}

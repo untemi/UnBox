@@ -41,7 +41,10 @@ model cannot damage the host system or read private host data.
    - Host paths are only exposed when the human passes `--ro`, `--cow`, or
      `--rw` at launch, or explicitly approves a runtime
      `session {action: "request_access"}` prompt on the host desktop.
-   - `--cow` uses kernel overlayfs so writes never touch host files.
+   - `--cow` uses kernel overlayfs so writes never touch host files (when
+     multiple commands run concurrently in the same session, fallback
+     per-launch `upper`/`work` directories keep writes ephemeral inside the
+     session work directory while leaving the host strictly untouched).
    - `--rw` mounts protect common VCS, environment, and editor config paths
      (`.git/hooks`, `.git/config`, `.envrc`, `.vscode`, and `.idea`) read-only
      by default (write guards), and runtime requests can never disable write

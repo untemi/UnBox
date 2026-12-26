@@ -15,10 +15,10 @@ use serde_json::json;
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use smithay::wayland::selection::data_device::request_data_device_client_selection;
 use unbox_core::{
-    AccessPromptDecision, AccessPromptResult, AccessPromptSpec, AfterAction, AgentEventKind,
-    AssertSpec, BatchStep, DaemonRequest, DaemonResponse, ENV_PROMPT_SPEC, Error, ImageFormat,
-    InputPace, KeyOp, MarkSpec, MountSpec, PointerOp, Rect, Resolution, Result, SandboxPolicy,
-    ScreenshotMeta, SessionPaths, WaitKind, WindowOp,
+    AccessPromptDecision, AccessPromptSpec, AfterAction, AgentEventKind, AssertSpec, BatchStep,
+    DaemonRequest, DaemonResponse, ENV_PROMPT_SPEC, Error, ImageFormat, InputPace, KeyOp, MarkSpec,
+    MountSpec, PointerOp, Rect, Resolution, Result, SandboxPolicy, ScreenshotMeta, SessionPaths,
+    WaitKind, WindowOp,
 };
 use unbox_sandbox::{ENV_SPEC, LaunchSpec};
 
@@ -871,6 +871,9 @@ fn dispatch_rpc_inner(
             action,
             x,
             y,
+            dx,
+            dy,
+            steps,
             to_x,
             to_y,
             window_id,
@@ -895,6 +898,9 @@ fn dispatch_rpc_inner(
             action,
             x,
             y,
+            dx,
+            dy,
+            steps,
             to_x,
             to_y,
             window_id,
@@ -1452,6 +1458,9 @@ fn handle_pointer(
     action: PointerOp,
     x: Option<i32>,
     y: Option<i32>,
+    dx: Option<i32>,
+    dy: Option<i32>,
+    steps: Option<u32>,
     to_x: Option<i32>,
     to_y: Option<i32>,
     window_id: Option<u64>,
@@ -1460,7 +1469,7 @@ fn handle_pointer(
     count: u32,
     hover_ms: Option<u64>,
     hold_ms: Option<u64>,
-    duration_ms: u64,
+    duration_ms: Option<u64>,
     scroll_dx: i32,
     scroll_dy: i32,
     modifiers: &[String],
@@ -1550,6 +1559,85 @@ fn handle_pointer(
 
     let outcome: Result<serde_json::Value> = (|| match action {
         PointerOp::Move => {
+            if dx.is_some() || dy.is_some() {
+                if x.is_some() || y.is_some() {
+                    return Err(Error::InvalidArgument(
+                        "specify either absolute x/y or relative dx/dy, not both".into(),
+                    ));
+                }
+                let total_dx = dx.unwrap_or(0);
+                let total_dy = dy.unwrap_or(0);
+                let step_count = match (steps, duration_ms) {
+                    (Some(s), _) => s.clamp(1, 200),
+                    (None, Some(dur)) => (dur / 10).clamp(2, 100) as u32,
+                    (None, None) => 1,
+                };
+                let move_dur_ms = match duration_ms {
+                    Some(dur) => dur.clamp(10, 2000),
+                    None if step_count > 1 => {
+                        if fast {
+                            0
+                        } else {
+                            (step_count as u64 * 8).min(300)
+                        }
+                    }
+                    None => 0,
+                };
+                let step_delay = if move_dur_ms > 0 && step_count > 1 {
+                    Some(Duration::from_millis(
+                        (move_dur_ms / step_count as u64).max(1),
+                    ))
+                } else {
+                    None
+                };
+
+                if want_diff {
+                    before = state.render_rgba(None).ok();
+                    before_gen = state.frame_gen;
+                }
+
+                let mut prev_x = 0.0_f64;
+                let mut prev_y = 0.0_f64;
+                for i in 1..=step_count {
+                    let (cum_x, cum_y) = if i == step_count {
+                        (total_dx as f64, total_dy as f64)
+                    } else {
+                        let t = i as f64 / step_count as f64;
+                        (total_dx as f64 * t, total_dy as f64 * t)
+                    };
+                    let step_dx = cum_x - prev_x;
+                    let step_dy = cum_y - prev_y;
+                    prev_x = cum_x;
+                    prev_y = cum_y;
+                    state.pointer_move_relative(step_dx, step_dy);
+                    if let Some(delay) = step_delay {
+                        pump_for(delay, display, wl_listener, state, last_frame_tick);
+                    } else {
+                        pump_wayland(display, wl_listener, state, last_frame_tick);
+                    }
+                }
+                let [fx, fy] = state.pointer_xy();
+                let mut res = json!({
+                    "ok": true,
+                    "x": fx,
+                    "y": fy,
+                    "dx": total_dx,
+                    "dy": total_dy,
+                    "steps": step_count,
+                    "relative": true,
+                });
+                if let Some(kind) = state.pointer_constraint_kind()
+                    && let Some(obj) = res.as_object_mut()
+                {
+                    obj.insert("constraint".into(), json!(kind));
+                }
+                return Ok(res);
+            }
+            if steps.is_some() {
+                return Err(Error::InvalidArgument(
+                    "steps requires relative dx or dy on action='move'".into(),
+                ));
+            }
             if want_diff {
                 before = state.render_rgba(None).ok();
                 before_gen = state.frame_gen;
@@ -1564,7 +1652,8 @@ fn handle_pointer(
                 state,
                 last_frame_tick,
             );
-            Ok(json!({"ok": true, "x": sx, "y": sy}))
+            let [fx, fy] = state.pointer_xy();
+            Ok(json!({"ok": true, "x": fx, "y": fy}))
         }
         PointerOp::Click => {
             let btn = keys::mouse_button_code(button)?;
@@ -1652,8 +1741,9 @@ fn handle_pointer(
             });
             pump_wayland(display, wl_listener, state, last_frame_tick);
 
-            let steps = (duration_ms / 10).clamp(4, 100) as usize;
-            let step_delay = Duration::from_millis((duration_ms / steps as u64).max(2));
+            let drag_dur_ms = duration_ms.unwrap_or(150);
+            let steps = (drag_dur_ms / 10).clamp(4, 100) as usize;
+            let step_delay = Duration::from_millis((drag_dur_ms / steps as u64).max(2));
             for step in 1..=steps {
                 let t = step as f64 / steps as f64;
                 let px = sx as f64 + (ex - sx) as f64 * t;
@@ -3422,6 +3512,7 @@ fn handle_request_access(
             data: json!({
                 "ok": true,
                 "approved": true,
+                "status": access::AccessRequestStatus::Approved.as_str(),
                 "already_granted": true,
                 "decision": "already_granted",
                 "policy": config.policy,
@@ -3523,26 +3614,22 @@ fn handle_request_access(
     };
 
     let raw_out = out_handle.join().unwrap_or_default();
-    let decision = if timed_out {
-        AccessPromptDecision::Timeout
-    } else if status.is_some_and(|s| s.success()) {
-        match serde_json::from_str::<AccessPromptResult>(raw_out.trim()) {
-            Ok(res) if res.request_id == nonce => res.decision,
-            _ => AccessPromptDecision::Deny,
-        }
-    } else {
-        AccessPromptDecision::Deny
-    };
+    let outcome = access::resolve_prompt_outcome(
+        &nonce,
+        timed_out,
+        status.is_some_and(|s| s.success()),
+        &raw_out,
+    );
 
     state.emit_event(AgentEventKind::AccessRequest {
         net: need_net,
         mounts: need_mounts.len(),
-        decision: decision.as_str().into(),
+        decision: outcome.decision.as_str().into(),
     });
 
-    match decision {
+    match outcome.decision {
         AccessPromptDecision::Allow | AccessPromptDecision::AllowCow => {
-            let downgrade = decision == AccessPromptDecision::AllowCow;
+            let downgrade = outcome.decision == AccessPromptDecision::AllowCow;
             let effective_mounts = access::apply_approved_access(
                 &mut config.policy,
                 need_net,
@@ -3555,8 +3642,9 @@ fn handle_request_access(
             DaemonResponse::Ok {
                 data: json!({
                     "ok": true,
-                    "approved": true,
-                    "decision": decision.as_str(),
+                    "approved": outcome.approved,
+                    "status": outcome.status.as_str(),
+                    "decision": outcome.decision.as_str(),
                     "granted_net": need_net,
                     "granted_mounts": effective_mounts,
                     "applies_to": "next_exec",
@@ -3564,13 +3652,16 @@ fn handle_request_access(
                 }),
             }
         }
-        AccessPromptDecision::Deny | AccessPromptDecision::Timeout => {
+        AccessPromptDecision::Deny
+        | AccessPromptDecision::Cancel
+        | AccessPromptDecision::Timeout => {
             state.last_access_denial = Some(Instant::now());
             DaemonResponse::Ok {
                 data: json!({
                     "ok": true,
-                    "approved": false,
-                    "decision": decision.as_str(),
+                    "approved": outcome.approved,
+                    "status": outcome.status.as_str(),
+                    "decision": outcome.decision.as_str(),
                     "policy": config.policy,
                 }),
             }

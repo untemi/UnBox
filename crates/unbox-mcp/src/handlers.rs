@@ -463,10 +463,31 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         .unwrap_or(false);
     let settle_ms = opt_u64_range(args, "settle_ms", 20, 3000)?.unwrap_or(350);
 
+    let x = opt_i32(args, "x")?;
+    let y = opt_i32(args, "y")?;
+    let dx = opt_i32_range(args, "dx", -10_000, 10_000)?;
+    let dy = opt_i32_range(args, "dy", -10_000, 10_000)?;
+    let steps = opt_u64_range(args, "steps", 1, 200)?.map(|v| v as u32);
+    if dx.is_some() || dy.is_some() {
+        if action != PointerOp::Move {
+            return Err("invalid_args: dx and dy are only supported with action='move'".into());
+        }
+        if x.is_some() || y.is_some() {
+            return Err(
+                "invalid_args: specify either absolute x/y or relative dx/dy, not both".into(),
+            );
+        }
+    } else if steps.is_some() {
+        return Err("invalid_args: steps requires relative dx or dy on action='move'".into());
+    }
+
     Ok(DaemonRequest::Pointer {
         action,
-        x: opt_i32(args, "x")?,
-        y: opt_i32(args, "y")?,
+        x,
+        y,
+        dx,
+        dy,
+        steps,
         to_x: opt_i32(args, "to_x")?,
         to_y: opt_i32(args, "to_y")?,
         window_id,
@@ -475,7 +496,7 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         count: opt_u64_range(args, "count", 1, 5)?.unwrap_or(1) as u32,
         hover_ms: opt_u64_range(args, "hover_ms", 0, 500)?,
         hold_ms: opt_u64_range(args, "hold_ms", 5, 500)?,
-        duration_ms: opt_u64_range(args, "duration_ms", 10, 2000)?.unwrap_or(150),
+        duration_ms: opt_u64_range(args, "duration_ms", 10, 2000)?,
         scroll_dx,
         scroll_dy,
         modifiers,
@@ -963,6 +984,54 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
     send_for_session(ctx, args, &req)
 }
 
+fn validate_batch_step_obj(idx: usize, obj: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let is_repeat = obj.contains_key("repeat");
+    let allowed: &[&str] = if is_repeat {
+        &["label", "repeat", "steps"]
+    } else {
+        &["label", "tool", "args"]
+    };
+    let mut unexpected: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if !unexpected.is_empty() {
+        unexpected.sort_unstable();
+        let keys = unexpected.join(", ");
+        if is_repeat {
+            return Err(format!(
+                "invalid_args: step {idx} has unexpected top-level key(s) [{keys}]; repeat steps only allow label, repeat, and steps (place tool parameters inside \"args\": {{...}} on nested steps)"
+            ));
+        }
+        return Err(format!(
+            "invalid_args: step {idx} has unexpected top-level key(s) [{keys}]; place tool parameters inside \"args\": {{...}} (allowed top-level step keys: label, tool, args, repeat, steps)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_batch_steps_tree(steps: &[Value], depth: usize) -> Result<(), String> {
+    if depth > MAX_REPEAT_DEPTH {
+        return Err(format!(
+            "invalid_args: batch repeat nesting exceeds max depth of {MAX_REPEAT_DEPTH}"
+        ));
+    }
+    for (idx, raw_step) in steps.iter().enumerate() {
+        let Some(obj) = raw_step.as_object() else {
+            return Err(format!("invalid_args: step {idx} must be an object"));
+        };
+        validate_batch_step_obj(idx, obj)?;
+        if obj.contains_key("repeat") {
+            let sub_steps = obj.get("steps").and_then(Value::as_array).ok_or_else(|| {
+                format!("invalid_args: repeat block at step {idx} requires a steps array")
+            })?;
+            validate_batch_steps_tree(sub_steps, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
 fn expand_batch_steps(
     steps: &[Value],
     vars: &BTreeMap<String, Value>,
@@ -978,6 +1047,7 @@ fn expand_batch_steps(
         let Some(obj) = raw_step.as_object() else {
             return Err(format!("invalid_args: step {idx} must be an object"));
         };
+        validate_batch_step_obj(idx, obj)?;
         if let Some(repeat_spec) = obj.get("repeat") {
             let sub_steps = obj.get("steps").and_then(Value::as_array).ok_or_else(|| {
                 format!("invalid_args: repeat block at step {idx} requires a steps array")
@@ -992,6 +1062,9 @@ fn expand_batch_steps(
                         return Err(format!(
                             "invalid_args: repeat count {count} exceeds max {MAX_BATCH_STEPS} steps"
                         ));
+                    }
+                    if count == 0 {
+                        validate_batch_steps_tree(sub_steps, depth + 1)?;
                     }
                     for i in 0..count {
                         let mut scope = vars.clone();
@@ -1010,6 +1083,9 @@ fn expand_batch_steps(
                             "invalid_args: repeat array length {} exceeds max {MAX_BATCH_STEPS} steps",
                             items.len()
                         ));
+                    }
+                    if items.is_empty() {
+                        validate_batch_steps_tree(sub_steps, depth + 1)?;
                     }
                     for (i, item) in items.into_iter().enumerate() {
                         let mut scope = vars.clone();
@@ -1390,6 +1466,18 @@ fn opt_i32(args: &Value, key: &str) -> Result<Option<i32>, String> {
     }
 }
 
+fn opt_i32_range(args: &Value, key: &str, min: i32, max: i32) -> Result<Option<i32>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+            Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+            _ => Err(format!(
+                "invalid_args: {key} must be an integer between {min} and {max}"
+            )),
+        },
+    }
+}
+
 fn opt_u64_range(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1553,5 +1641,166 @@ mod tests {
             }
             other => panic!("expected RequestAccess, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn click_relative_move_validation_and_parsing() {
+        match build_click_request(&json!({
+            "action": "move",
+            "dx": 50,
+            "dy": -25,
+            "steps": 5,
+            "duration_ms": 100
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Pointer {
+                action,
+                x,
+                y,
+                dx,
+                dy,
+                steps,
+                duration_ms,
+                ..
+            } => {
+                assert_eq!(action, PointerOp::Move);
+                assert_eq!((x, y), (None, None));
+                assert_eq!((dx, dy), (Some(50), Some(-25)));
+                assert_eq!(steps, Some(5));
+                assert_eq!(duration_ms, Some(100));
+            }
+            other => panic!("expected Pointer request, got {other:?}"),
+        }
+
+        // Single-axis relative move is allowed.
+        match build_click_request(&json!({"action": "move", "dx": -12})).unwrap() {
+            DaemonRequest::Pointer { dx, dy, steps, .. } => {
+                assert_eq!(dx, Some(-12));
+                assert_eq!(dy, None);
+                assert_eq!(steps, None);
+            }
+            other => panic!("expected Pointer request, got {other:?}"),
+        }
+
+        // Reject dx/dy on non-move actions.
+        assert!(
+            build_click_request(&json!({"action": "click", "dx": 10}))
+                .unwrap_err()
+                .contains("only supported with action='move'")
+        );
+        assert!(
+            build_click_request(&json!({"action": "drag", "dy": 10, "to_x": 20, "to_y": 20}))
+                .unwrap_err()
+                .contains("only supported with action='move'")
+        );
+
+        // Reject mixing absolute x/y and relative dx/dy.
+        assert!(
+            build_click_request(&json!({"action": "move", "x": 100, "dx": 10}))
+                .unwrap_err()
+                .contains("not both")
+        );
+
+        // Reject steps without dx/dy.
+        assert!(
+            build_click_request(&json!({"action": "move", "x": 100, "y": 100, "steps": 4}))
+                .unwrap_err()
+                .contains("steps requires relative dx or dy")
+        );
+
+        // Reject out-of-range dx/dy and steps.
+        assert!(build_click_request(&json!({"action": "move", "dx": 20_000})).is_err());
+        assert!(build_click_request(&json!({"action": "move", "dy": -20_000})).is_err());
+        assert!(build_click_request(&json!({"action": "move", "dx": 10, "steps": 0})).is_err());
+        assert!(build_click_request(&json!({"action": "move", "dx": 10, "steps": 201})).is_err());
+    }
+
+    #[test]
+    fn batch_rejects_misplaced_top_level_keys_on_regular_and_repeat_steps() {
+        let vars = BTreeMap::new();
+
+        // Misplaced tool parameters directly on a regular step.
+        let mut out = Vec::new();
+        let err = expand_batch_steps(
+            &[json!({"tool": "click", "action": "click", "x": 100, "y": 200})],
+            &vars,
+            0,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("invalid_args:"), "got: {err}");
+        assert!(err.contains("step 0"), "got: {err}");
+        assert!(err.contains("action") && err.contains("x") && err.contains("y"));
+        assert!(err.contains("\"args\": {...}"), "got: {err}");
+
+        // Misplaced key on second step names step 1.
+        let err_idx1 = expand_batch_steps(
+            &[
+                json!({"tool": "wait", "args": {"kind": "time", "ms": 10}}),
+                json!({"tool": "exec", "command": "echo hi"}),
+            ],
+            &vars,
+            0,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err_idx1.contains("step 1") && err_idx1.contains("command"));
+
+        // Misplaced `steps` without `repeat` on a regular step.
+        let err_steps =
+            expand_batch_steps(&[json!({"tool": "wait", "steps": []})], &vars, 0, &mut out)
+                .unwrap_err();
+        assert!(err_steps.contains("step 0") && err_steps.contains("steps"));
+
+        // Misplaced keys on a repeat step object itself.
+        let err_repeat_top = expand_batch_steps(
+            &[json!({
+                "repeat": 2,
+                "x": 10,
+                "tool": "click",
+                "steps": [{"tool": "wait", "args": {"kind": "time", "ms": 5}}]
+            })],
+            &vars,
+            0,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err_repeat_top.starts_with("invalid_args:"));
+        assert!(err_repeat_top.contains("step 0"));
+        assert!(err_repeat_top.contains("tool") && err_repeat_top.contains("x"));
+        assert!(err_repeat_top.contains("\"args\": {...}"));
+
+        // Misplaced key inside nested steps of a repeat block (including repeat: 0).
+        for repeat_val in [json!(2), json!(0), json!([])] {
+            let err_nested = expand_batch_steps(
+                &[json!({
+                    "repeat": repeat_val,
+                    "steps": [{"tool": "type", "text": "hello"}]
+                })],
+                &vars,
+                0,
+                &mut out,
+            )
+            .unwrap_err();
+            assert!(err_nested.starts_with("invalid_args:"));
+            assert!(err_nested.contains("text"));
+            assert!(err_nested.contains("\"args\": {...}"));
+        }
+
+        // Valid labeled repeat block passes cleanly.
+        out.clear();
+        expand_batch_steps(
+            &[json!({
+                "label": "loop",
+                "repeat": 2,
+                "steps": [{"label": "w", "tool": "wait", "args": {"kind": "time", "ms": 5}}]
+            })],
+            &vars,
+            0,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 2);
     }
 }

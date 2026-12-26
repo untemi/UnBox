@@ -5,6 +5,30 @@
 Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
 agent runs:
 
+- **Concurrent `--cow` overlayfs mounts without `EBUSY`**: when an active
+  background process in a session already holds a `--cow` overlayfs mount on
+  the session's shared `upper`/`work` directories, subsequent concurrent `exec`
+  launches transparently provision an isolated per-launch `upper`/`work` pair
+  (stacking the shared upper layer read-only over the host source when
+  permitted, or mounting directly over the host source) and clean it up on
+  exit, eliminating `Device or resource busy` errors while preserving zero host
+  writes and full Landlock/seccomp isolation.
+- **Wayland relative pointer motion and pointer constraints**: advertised
+  `zwp_relative_pointer_manager_v1` and `zwp_pointer_constraints_v1` in the
+  embedded compositor, emitting `relative_motion` events alongside pointer
+  motion and honoring active locked and confined pointer constraints (including
+  cursor position hints and focus-change deactivation). Added optional `dx`,
+  `dy`, `steps`, and `duration_ms` parameters on `click {action: "move"}` for
+  single-step or smooth multi-step relative pointer deltas.
+- **Strict top-level key validation on `batch` steps**: each regular and
+  `repeat` step object is validated against the allowed top-level keys
+  (`label`, `tool`, `args`, `repeat`, `steps`), failing fast with an actionable
+  `invalid_args:` error naming the step index and unexpected keys instead of
+  silently dropping misplaced tool parameters.
+- **Structured `status` on `session {action: "request_access"}`**: responses
+  now include a structured `status` field (`"approved"`, `"denied"`,
+  `"timed_out"`, or `"cancelled"`) alongside `approved: bool` and `decision`,
+  distinguishing explicit denials from prompt timeouts and window closes/cancellations.
 - **Multi-session shared-MCP isolation, concurrent dispatch, and clean daemon
   reaping**: a single `unbox mcp` process can now host multiple concurrent,
   fully isolated UnBox sessions simultaneously (fixing collisions on host

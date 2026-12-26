@@ -51,7 +51,9 @@ Host
 - **Protocols**: `wl_compositor`, `wl_shm`, `zwp_linux_dmabuf_v1` (with v4
   default feedback when GPU is active), `xdg_shell`,
   `zxdg_decoration_manager_v1` (server-side decorations), `wl_seat` (pointer +
-  XKB keyboard), `wl_data_device_manager` (in-process clipboard), `wl_output`,
+  XKB keyboard), `zwp_relative_pointer_manager_v1`,
+  `zwp_pointer_constraints_v1` (locked and confined pointer surfaces),
+  `wl_data_device_manager` (in-process clipboard), `wl_output`,
   `wp_viewporter`.
 - **Rendering & capture**: uses headless Smithay `GlesRenderer` (via
   `EGL_EXT_platform_device`) when a usable `/dev/dri` GPU is present (enabled by
@@ -116,6 +118,10 @@ Host
   `landlock`, and `unbox-sys`.
 - Each launch forks once after `unshare(CLONE_NEWPID)` so the sandboxed process
   becomes PID 1 inside its own PID namespace with a fresh `/proc`.
+- For `--cow` mounts, launches share the session's `upper`/`work` directories
+  sequentially and transparently fall back to per-launch `upper`/`work`
+  directories on overlayfs `EBUSY` when another background process holds the
+  mount active, cleaning up per-launch directories when the child exits.
 - When a session stops (or the daemon dies), `PR_SET_PDEATHSIG(SIGKILL)` kills
   PID 1 and the kernel atomically terminates every descendant process in that
   namespace.

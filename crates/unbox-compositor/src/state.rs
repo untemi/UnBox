@@ -24,7 +24,9 @@ use smithay::desktop::{
     find_popup_root_surface, get_popup_toplevel_coords, space::space_render_elements,
 };
 use smithay::input::keyboard::{FilterResult, Keycode, XkbConfig};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, Focus as PointerFocus, MotionEvent};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, Focus as PointerFocus, MotionEvent, PointerHandle, RelativeMotionEvent,
+};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
@@ -38,13 +40,17 @@ use smithay::utils::{
 };
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction,
-    with_states, with_surface_tree_downward,
+    CompositorClientState, CompositorHandler, CompositorState, RectangleKind, SurfaceAttributes,
+    TraversalAction, with_states, with_surface_tree_downward,
 };
 use smithay::wayland::dmabuf::{
     DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
 };
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
+use smithay::wayland::pointer_constraints::{
+    PointerConstraint, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint,
+};
+use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
     set_data_device_selection,
@@ -58,8 +64,9 @@ use smithay::wayland::shell::xdg::{
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::{
-    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_output, delegate_seat,
-    delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_output,
+    delegate_pointer_constraints, delegate_relative_pointer, delegate_seat, delegate_shm,
+    delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
 };
 use unbox_core::{
     AgentEventKind, Error, ImageFormat, MarkSpec, PopupInfo, Rect, Resolution, Result, WindowInfo,
@@ -132,6 +139,8 @@ pub struct UnboxCompositor {
     pub render_node: Option<PathBuf>,
     pub output_manager_state: OutputManagerState,
     pub viewporter_state: ViewporterState,
+    pub relative_pointer_state: RelativePointerManagerState,
+    pub pointer_constraints_state: PointerConstraintsState,
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
     pub popups: PopupManager,
@@ -178,6 +187,8 @@ impl UnboxCompositor {
         let mut dmabuf_state = DmabufState::new();
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
+        let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
+        let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "unbox-seat");
         let data_device_state = DataDeviceState::new::<Self>(&dh);
@@ -267,6 +278,8 @@ impl UnboxCompositor {
             render_node,
             output_manager_state,
             viewporter_state,
+            relative_pointer_state,
+            pointer_constraints_state,
             seat_state,
             data_device_state,
             popups: PopupManager::default(),
@@ -306,6 +319,192 @@ impl UnboxCompositor {
 
     pub fn now_ms(&self) -> u32 {
         self.start_time.elapsed().as_millis() as u32
+    }
+
+    pub fn now_us(&self) -> u64 {
+        self.start_time.elapsed().as_micros() as u64
+    }
+
+    fn clamp_to_output(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let max_x = self.resolution.width.saturating_sub(1) as f64;
+        let max_y = self.resolution.height.saturating_sub(1) as f64;
+        Point::from((pos.x.clamp(0.0, max_x), pos.y.clamp(0.0, max_y)))
+    }
+
+    fn surface_bounds(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<(Point<f64, Logical>, Size<f64, Logical>)> {
+        for mw in self.windows.iter().rev() {
+            let Some(toplevel) = mw.window.toplevel() else {
+                continue;
+            };
+            let win_loc = self
+                .space
+                .element_location(&mw.window)
+                .unwrap_or((0, 0).into());
+            for (popup, offset) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                if popup.wl_surface() == surface {
+                    let geom = popup.geometry();
+                    let popup_loc = win_loc + offset - geom.loc;
+                    return Some((
+                        popup_loc.to_f64(),
+                        (geom.size.w.max(1) as f64, geom.size.h.max(1) as f64).into(),
+                    ));
+                }
+            }
+            if toplevel.wl_surface() == surface {
+                let bbox = mw.window.geometry();
+                let w = if bbox.size.w > 0 {
+                    bbox.size.w as f64
+                } else {
+                    self.resolution.width as f64
+                };
+                let h = if bbox.size.h > 0 {
+                    bbox.size.h as f64
+                } else {
+                    self.resolution.height as f64
+                };
+                return Some((win_loc.to_f64(), (w, h).into()));
+            }
+        }
+        self.surface_under(self.pointer_pos)
+            .filter(|(s, _)| s == surface)
+            .map(|(_, origin)| {
+                (
+                    origin,
+                    (self.resolution.width as f64, self.resolution.height as f64).into(),
+                )
+            })
+    }
+
+    pub fn pointer_constraint_kind(&self) -> Option<&'static str> {
+        let pointer = self.seat.get_pointer()?;
+        let focused = pointer.current_focus()?;
+        with_pointer_constraint(&focused, &pointer, |constraint| {
+            let c = constraint?;
+            if !c.is_active() {
+                return None;
+            }
+            match &*c {
+                PointerConstraint::Locked(_) => Some("locked"),
+                PointerConstraint::Confined(_) => Some("confined"),
+            }
+        })
+    }
+
+    fn maybe_activate_pointer_constraint(
+        &self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+    ) {
+        let Some(focused) = pointer.current_focus() else {
+            return;
+        };
+        if &focused != surface {
+            return;
+        }
+        let local = self
+            .surface_bounds(surface)
+            .map(|(origin, _)| self.pointer_pos - origin)
+            .unwrap_or(self.pointer_pos);
+        let local_i32: Point<i32, Logical> =
+            (local.x.floor() as i32, local.y.floor() as i32).into();
+        with_pointer_constraint(surface, pointer, |constraint| {
+            let Some(constraint) = constraint else {
+                return;
+            };
+            if constraint.is_active() {
+                return;
+            }
+            let in_region = constraint.region().is_none_or(|r| r.contains(local_i32));
+            if in_region {
+                constraint.activate();
+            }
+        });
+    }
+
+    fn deactivate_pointer_constraint_if_other(&self, new_surface: Option<&WlSurface>) {
+        if let Some(pointer) = self.seat.get_pointer()
+            && let Some(focused) = pointer.current_focus()
+            && new_surface != Some(&focused)
+        {
+            with_pointer_constraint(&focused, &pointer, |constraint| {
+                if let Some(c) = constraint
+                    && c.is_active()
+                {
+                    c.deactivate();
+                }
+            });
+        }
+    }
+
+    fn clamp_confined_pos(
+        &self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        candidate: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        let Some((origin, size)) = self.surface_bounds(surface) else {
+            return self.clamp_to_output(candidate);
+        };
+        let clamped_surface = Point::from((
+            candidate
+                .x
+                .clamp(origin.x, origin.x + (size.w - 1.0).max(0.0)),
+            candidate
+                .y
+                .clamp(origin.y, origin.y + (size.h - 1.0).max(0.0)),
+        ));
+        let region_pos = with_pointer_constraint(surface, pointer, |constraint| {
+            let c = constraint?;
+            let region = c.region()?;
+            if region.rects.is_empty() {
+                return None;
+            }
+            let check = |pt: Point<f64, Logical>| -> bool {
+                let local = pt - origin;
+                region.contains((local.x.floor() as i32, local.y.floor() as i32))
+            };
+            if check(clamped_surface) {
+                return Some(clamped_surface);
+            }
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for (kind, rect) in &region.rects {
+                if matches!(kind, RectangleKind::Add) {
+                    min_x = min_x.min(rect.loc.x);
+                    min_y = min_y.min(rect.loc.y);
+                    max_x = max_x.max(rect.loc.x + rect.size.w - 1);
+                    max_y = max_y.max(rect.loc.y + rect.size.h - 1);
+                }
+            }
+            if min_x <= max_x && min_y <= max_y {
+                let boxed = Point::from((
+                    candidate
+                        .x
+                        .clamp(origin.x + min_x as f64, origin.x + max_x as f64),
+                    candidate
+                        .y
+                        .clamp(origin.y + min_y as f64, origin.y + max_y as f64),
+                ));
+                if check(boxed) {
+                    return Some(boxed);
+                }
+            }
+            let slide_x = Point::from((clamped_surface.x, self.pointer_pos.y));
+            if check(slide_x) {
+                return Some(slide_x);
+            }
+            let slide_y = Point::from((self.pointer_pos.x, clamped_surface.y));
+            if check(slide_y) {
+                return Some(slide_y);
+            }
+            Some(self.pointer_pos)
+        });
+        self.clamp_to_output(region_pos.unwrap_or(clamped_surface))
     }
 
     pub fn pointer_xy(&self) -> [i32; 2] {
@@ -590,6 +789,7 @@ impl UnboxCompositor {
         }
         self.focused_window_id = Some(id);
         self.bump_frame_gen();
+        self.deactivate_pointer_constraint_if_other(surface.as_ref());
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, surface, serial);
@@ -957,26 +1157,238 @@ impl UnboxCompositor {
     }
 
     pub fn pointer_move(&mut self, x: f64, y: f64) {
-        let pos = Point::from((x, y));
-        self.pointer_pos = pos;
-        let under = self.surface_under(pos);
+        let old_pos = self.pointer_pos;
+        let target = Point::from((x, y));
+        let delta = Point::from((target.x - old_pos.x, target.y - old_pos.y));
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.now_ms();
+        let utime = self.now_us();
+
         if let Some(pointer) = self.seat.get_pointer() {
+            if let Some(focused) = pointer.current_focus() {
+                let active_constraint = with_pointer_constraint(&focused, &pointer, |c| {
+                    let c = c?;
+                    if !c.is_active() {
+                        return None;
+                    }
+                    Some(matches!(&*c, PointerConstraint::Locked(_)))
+                });
+                if let Some(is_locked) = active_constraint {
+                    if is_locked {
+                        if delta.x != 0.0 || delta.y != 0.0 {
+                            let under = self
+                                .surface_bounds(&focused)
+                                .map(|(o, _)| (focused.clone(), o))
+                                .or_else(|| self.surface_under(self.pointer_pos));
+                            pointer.relative_motion(
+                                self,
+                                under,
+                                &RelativeMotionEvent {
+                                    delta,
+                                    delta_unaccel: delta,
+                                    utime,
+                                },
+                            );
+                            pointer.frame(self);
+                        }
+                        return;
+                    }
+                    let confined_pos = self.clamp_confined_pos(&focused, &pointer, target);
+                    self.pointer_pos = confined_pos;
+                    let origin = self
+                        .surface_bounds(&focused)
+                        .map(|(o, _)| o)
+                        .unwrap_or_else(|| Point::from((0.0, 0.0)));
+                    let under = Some((focused.clone(), origin));
+                    pointer.motion(
+                        self,
+                        under.clone(),
+                        &MotionEvent {
+                            location: confined_pos,
+                            serial,
+                            time,
+                        },
+                    );
+                    if delta.x != 0.0 || delta.y != 0.0 {
+                        pointer.relative_motion(
+                            self,
+                            under,
+                            &RelativeMotionEvent {
+                                delta,
+                                delta_unaccel: delta,
+                                utime,
+                            },
+                        );
+                    }
+                    pointer.frame(self);
+                    self.emit_event(AgentEventKind::PointerMove {
+                        x: confined_pos.x.round() as i32,
+                        y: confined_pos.y.round() as i32,
+                    });
+                    return;
+                }
+            }
+
+            self.pointer_pos = target;
+            let under = self.surface_under(target);
             pointer.motion(
                 self,
-                under,
+                under.clone(),
                 &MotionEvent {
-                    location: pos,
+                    location: target,
                     serial,
                     time,
                 },
             );
+            if delta.x != 0.0 || delta.y != 0.0 {
+                pointer.relative_motion(
+                    self,
+                    under.clone(),
+                    &RelativeMotionEvent {
+                        delta,
+                        delta_unaccel: delta,
+                        utime,
+                    },
+                );
+            }
             pointer.frame(self);
+            if let Some((ref surf, _)) = under {
+                self.maybe_activate_pointer_constraint(surf, &pointer);
+            }
+        } else {
+            self.pointer_pos = target;
         }
         self.emit_event(AgentEventKind::PointerMove {
-            x: x.round() as i32,
-            y: y.round() as i32,
+            x: self.pointer_pos.x.round() as i32,
+            y: self.pointer_pos.y.round() as i32,
+        });
+    }
+
+    pub fn pointer_move_relative(&mut self, dx: f64, dy: f64) {
+        self.mark_input();
+        let delta = Point::from((dx, dy));
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.now_ms();
+        let utime = self.now_us();
+
+        let Some(pointer) = self.seat.get_pointer() else {
+            self.pointer_pos = self.clamp_to_output(self.pointer_pos + delta);
+            self.emit_event(AgentEventKind::PointerMove {
+                x: self.pointer_pos.x.round() as i32,
+                y: self.pointer_pos.y.round() as i32,
+            });
+            return;
+        };
+
+        if pointer.current_focus().is_none() {
+            let cur = self.pointer_pos;
+            let under = self.surface_under(cur);
+            if let Some((ref surf, _)) = under {
+                pointer.motion(
+                    self,
+                    under.clone(),
+                    &MotionEvent {
+                        location: cur,
+                        serial,
+                        time,
+                    },
+                );
+                pointer.frame(self);
+                self.maybe_activate_pointer_constraint(surf, &pointer);
+            }
+        }
+
+        if let Some(focused) = pointer.current_focus() {
+            self.maybe_activate_pointer_constraint(&focused, &pointer);
+            let active_constraint = with_pointer_constraint(&focused, &pointer, |c| {
+                let c = c?;
+                if !c.is_active() {
+                    return None;
+                }
+                Some(matches!(&*c, PointerConstraint::Locked(_)))
+            });
+
+            if let Some(is_locked) = active_constraint {
+                if is_locked {
+                    let under = self
+                        .surface_bounds(&focused)
+                        .map(|(o, _)| (focused.clone(), o))
+                        .or_else(|| self.surface_under(self.pointer_pos));
+                    pointer.relative_motion(
+                        self,
+                        under,
+                        &RelativeMotionEvent {
+                            delta,
+                            delta_unaccel: delta,
+                            utime,
+                        },
+                    );
+                    pointer.frame(self);
+                    return;
+                }
+                let candidate = self.pointer_pos + delta;
+                let confined_pos = self.clamp_confined_pos(&focused, &pointer, candidate);
+                self.pointer_pos = confined_pos;
+                let origin = self
+                    .surface_bounds(&focused)
+                    .map(|(o, _)| o)
+                    .unwrap_or_else(|| Point::from((0.0, 0.0)));
+                let under = Some((focused.clone(), origin));
+                pointer.motion(
+                    self,
+                    under.clone(),
+                    &MotionEvent {
+                        location: confined_pos,
+                        serial,
+                        time,
+                    },
+                );
+                pointer.relative_motion(
+                    self,
+                    under,
+                    &RelativeMotionEvent {
+                        delta,
+                        delta_unaccel: delta,
+                        utime,
+                    },
+                );
+                pointer.frame(self);
+                self.emit_event(AgentEventKind::PointerMove {
+                    x: confined_pos.x.round() as i32,
+                    y: confined_pos.y.round() as i32,
+                });
+                return;
+            }
+        }
+
+        let next = self.clamp_to_output(self.pointer_pos + delta);
+        self.pointer_pos = next;
+        let under = self.surface_under(next);
+        pointer.motion(
+            self,
+            under.clone(),
+            &MotionEvent {
+                location: next,
+                serial,
+                time,
+            },
+        );
+        pointer.relative_motion(
+            self,
+            under.clone(),
+            &RelativeMotionEvent {
+                delta,
+                delta_unaccel: delta,
+                utime,
+            },
+        );
+        pointer.frame(self);
+        if let Some((ref surf, _)) = under {
+            self.maybe_activate_pointer_constraint(surf, &pointer);
+        }
+        self.emit_event(AgentEventKind::PointerMove {
+            x: next.x.round() as i32,
+            y: next.y.round() as i32,
         });
     }
 
@@ -1019,6 +1431,9 @@ impl UnboxCompositor {
                 },
             );
             pointer.frame(self);
+            if pressed && let Some(focused) = pointer.current_focus() {
+                self.maybe_activate_pointer_constraint(&focused, &pointer);
+            }
         }
     }
 
@@ -1159,6 +1574,9 @@ impl CompositorHandler for UnboxCompositor {
         }
         self.last_commit_at = Instant::now();
         self.bump_frame_gen();
+        if let Some(pointer) = self.seat.get_pointer() {
+            self.maybe_activate_pointer_constraint(surface, &pointer);
+        }
     }
 }
 
@@ -1389,6 +1807,31 @@ impl ServerDndGrabHandler for UnboxCompositor {
 
 impl OutputHandler for UnboxCompositor {}
 
+impl PointerConstraintsHandler for UnboxCompositor {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        self.maybe_activate_pointer_constraint(surface, pointer);
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        location: Point<f64, Logical>,
+    ) {
+        let active = with_pointer_constraint(surface, pointer, |constraint| {
+            constraint.is_some_and(|c| c.is_active())
+        });
+        if !active {
+            return;
+        }
+        if let Some((origin, _)) = self.surface_bounds(surface) {
+            let hinted = self.clamp_to_output(origin + location);
+            self.pointer_pos = hinted;
+            pointer.set_location(hinted);
+        }
+    }
+}
+
 delegate_compositor!(UnboxCompositor);
 delegate_shm!(UnboxCompositor);
 delegate_dmabuf!(UnboxCompositor);
@@ -1398,7 +1841,257 @@ delegate_seat!(UnboxCompositor);
 delegate_data_device!(UnboxCompositor);
 delegate_output!(UnboxCompositor);
 delegate_viewporter!(UnboxCompositor);
+delegate_relative_pointer!(UnboxCompositor);
+delegate_pointer_constraints!(UnboxCompositor);
 
 pub fn new_client_data() -> Arc<ClientState> {
     Arc::new(ClientState::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::reexports::wayland_server::Display;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    fn wl_msg(obj_id: u32, opcode: u16, payload: &[u32]) -> Vec<u8> {
+        let size = (8 + payload.len() * 4) as u32;
+        let mut buf = Vec::with_capacity(size as usize);
+        buf.extend_from_slice(&obj_id.to_le_bytes());
+        buf.extend_from_slice(&((size << 16) | u32::from(opcode)).to_le_bytes());
+        for word in payload {
+            buf.extend_from_slice(&word.to_le_bytes());
+        }
+        buf
+    }
+
+    fn wl_str_words(s: &str) -> Vec<u32> {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        let len = bytes.len() as u32;
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        let mut words = Vec::with_capacity(1 + bytes.len() / 4);
+        words.push(len);
+        for &chunk in bytes.as_chunks::<4>().0 {
+            words.push(u32::from_le_bytes(chunk));
+        }
+        words
+    }
+
+    fn pump_display(display: &mut Display<UnboxCompositor>, state: &mut UnboxCompositor) {
+        display.dispatch_clients(state).unwrap();
+        display.flush_clients().unwrap();
+    }
+
+    fn drain_events(sock: &mut UnixStream) -> Vec<(u32, u16, Vec<u8>)> {
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match sock.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(e) => panic!("read client socket failed: {e}"),
+            }
+        }
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + 8 <= raw.len() {
+            let obj = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            let hdr = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+            let size = (hdr >> 16) as usize;
+            let op = (hdr & 0xffff) as u16;
+            assert!(size >= 8 && off + size <= raw.len());
+            out.push((obj, op, raw[off + 8..off + size].to_vec()));
+            off += size;
+        }
+        out
+    }
+
+    fn parse_wl_global(payload: &[u8]) -> (u32, String, u32) {
+        let name = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+        let slen = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+        let iface = String::from_utf8(payload[8..8 + slen - 1].to_vec()).unwrap();
+        let padded = (slen + 3) & !3;
+        let ver_off = 8 + padded;
+        let version = u32::from_le_bytes(payload[ver_off..ver_off + 4].try_into().unwrap());
+        (name, iface, version)
+    }
+
+    fn bind_global(
+        sock: &mut UnixStream,
+        registry_id: u32,
+        global_name: u32,
+        iface: &str,
+        version: u32,
+        new_id: u32,
+    ) {
+        let mut payload = vec![global_name];
+        payload.extend(wl_str_words(iface));
+        payload.push(version);
+        payload.push(new_id);
+        // wl_registry.bind is opcode 0
+        sock.write_all(&wl_msg(registry_id, 0, &payload)).unwrap();
+    }
+
+    #[test]
+    fn relative_pointer_and_pointer_constraints_emit_deltas_and_lock_pointer() {
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let mut dh = display.handle();
+        let mut state =
+            UnboxCompositor::new(dh.clone(), Resolution::new(800, 600).unwrap(), false).unwrap();
+
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        client_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        client_sock.set_nonblocking(true).unwrap();
+        dh.insert_client(server_sock, new_client_data()).unwrap();
+
+        // Request wl_registry (id 2)
+        client_sock.write_all(&wl_msg(1, 1, &[2])).unwrap();
+        pump_display(&mut display, &mut state);
+
+        let mut globals = std::collections::HashMap::new();
+        for (obj, op, payload) in drain_events(&mut client_sock) {
+            if obj == 2 && op == 0 {
+                let (name, iface, ver) = parse_wl_global(&payload);
+                globals.insert(iface, (name, ver));
+            }
+        }
+
+        let (comp_name, _) = *globals
+            .get("wl_compositor")
+            .expect("wl_compositor advertised");
+        let (seat_name, _) = *globals.get("wl_seat").expect("wl_seat advertised");
+        let (xdg_name, _) = *globals.get("xdg_wm_base").expect("xdg_wm_base advertised");
+        let (rel_name, _) = *globals
+            .get("zwp_relative_pointer_manager_v1")
+            .expect("zwp_relative_pointer_manager_v1 advertised");
+        let (con_name, _) = *globals
+            .get("zwp_pointer_constraints_v1")
+            .expect("zwp_pointer_constraints_v1 advertised");
+
+        // Bind globals with strictly sequential Wayland client object IDs (3..=7)
+        bind_global(&mut client_sock, 2, comp_name, "wl_compositor", 4, 3);
+        bind_global(&mut client_sock, 2, seat_name, "wl_seat", 7, 4);
+        bind_global(&mut client_sock, 2, xdg_name, "xdg_wm_base", 2, 5);
+        bind_global(
+            &mut client_sock,
+            2,
+            rel_name,
+            "zwp_relative_pointer_manager_v1",
+            1,
+            6,
+        );
+        bind_global(
+            &mut client_sock,
+            2,
+            con_name,
+            "zwp_pointer_constraints_v1",
+            1,
+            7,
+        );
+
+        // Create wl_surface (8), xdg_surface (9), xdg_toplevel (10), wl_pointer (11),
+        // zwp_relative_pointer_v1 (12)
+        client_sock.write_all(&wl_msg(3, 0, &[8])).unwrap(); // wl_compositor.create_surface
+        client_sock.write_all(&wl_msg(5, 2, &[9, 8])).unwrap(); // xdg_wm_base.get_xdg_surface
+        client_sock.write_all(&wl_msg(9, 1, &[10])).unwrap(); // xdg_surface.get_toplevel
+        client_sock.write_all(&wl_msg(8, 6, &[])).unwrap(); // wl_surface.commit
+        client_sock.write_all(&wl_msg(4, 0, &[11])).unwrap(); // wl_seat.get_pointer
+        client_sock.write_all(&wl_msg(6, 1, &[12, 11])).unwrap(); // get_relative_pointer
+        pump_display(&mut display, &mut state);
+        let _ = drain_events(&mut client_sock);
+
+        // Focus pointer onto the new surface at (200, 150)
+        let surf = state.windows[0]
+            .window
+            .toplevel()
+            .unwrap()
+            .wl_surface()
+            .clone();
+        let start_pos = Point::from((200.0, 150.0));
+        state.pointer_pos = start_pos;
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = state.now_ms();
+        let pointer = state.seat.get_pointer().unwrap();
+        pointer.motion(
+            &mut state,
+            Some((surf.clone(), (0.0, 0.0).into())),
+            &MotionEvent {
+                location: start_pos,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(&mut state);
+        pump_display(&mut display, &mut state);
+        let _ = drain_events(&mut client_sock);
+
+        // Lock pointer on surface 8: zwp_pointer_constraints_v1.lock_pointer (op 1)
+        // args: id=13, surface=8, pointer=11, region=0 (null), lifetime=2 (persistent)
+        client_sock
+            .write_all(&wl_msg(7, 1, &[13, 8, 11, 0, 2]))
+            .unwrap();
+        pump_display(&mut display, &mut state);
+
+        let lock_events = drain_events(&mut client_sock);
+        assert!(
+            lock_events
+                .iter()
+                .any(|(obj, op, _)| *obj == 13 && *op == 0),
+            "expected zwp_locked_pointer_v1.locked event, got {lock_events:?}"
+        );
+        assert_eq!(state.pointer_constraint_kind(), Some("locked"));
+
+        // Relative motion while locked must emit exact deltas without drifting pointer_pos
+        let locked_pos = state.pointer_pos;
+        state.pointer_move_relative(42.5, -18.25);
+        pump_display(&mut display, &mut state);
+        assert_eq!(state.pointer_pos, locked_pos);
+
+        let rel_events = drain_events(&mut client_sock);
+        let (_, _, rel_payload) = rel_events
+            .iter()
+            .find(|(obj, op, _)| *obj == 12 && *op == 0)
+            .expect("expected zwp_relative_pointer_v1.relative_motion event");
+        // payload: utime_hi (u32), utime_lo (u32), dx (fixed), dy (fixed), dx_unaccel (fixed), dy_unaccel (fixed)
+        assert_eq!(rel_payload.len(), 24);
+        let dx_fixed = i32::from_le_bytes(rel_payload[8..12].try_into().unwrap());
+        let dy_fixed = i32::from_le_bytes(rel_payload[12..16].try_into().unwrap());
+        let dx_unaccel = i32::from_le_bytes(rel_payload[16..20].try_into().unwrap());
+        let dy_unaccel = i32::from_le_bytes(rel_payload[20..24].try_into().unwrap());
+        assert_eq!(dx_fixed, (42.5 * 256.0) as i32);
+        assert_eq!(dy_fixed, (-18.25 * 256.0) as i32);
+        assert_eq!(dx_unaccel, dx_fixed);
+        assert_eq!(dy_unaccel, dy_fixed);
+
+        // Absolute pointer_move while locked also emits relative delta without moving pointer_pos
+        state.pointer_move(210.0, 140.0);
+        pump_display(&mut display, &mut state);
+        assert_eq!(state.pointer_pos, locked_pos);
+        let abs_rel_events = drain_events(&mut client_sock);
+        let (_, _, abs_payload) = abs_rel_events
+            .iter()
+            .find(|(obj, op, _)| *obj == 12 && *op == 0)
+            .expect("expected relative_motion from pointer_move while locked");
+        let abs_dx = i32::from_le_bytes(abs_payload[8..12].try_into().unwrap());
+        let abs_dy = i32::from_le_bytes(abs_payload[12..16].try_into().unwrap());
+        assert_eq!(abs_dx, 10 * 256);
+        assert_eq!(abs_dy, -10 * 256);
+
+        // Destroy locked pointer (op 0) and confirm unlocked relative motion updates pointer_pos
+        client_sock.write_all(&wl_msg(13, 0, &[])).unwrap();
+        pump_display(&mut display, &mut state);
+        assert_eq!(state.pointer_constraint_kind(), None);
+
+        state.pointer_move_relative(15.0, -5.0);
+        assert_eq!(state.pointer_pos, Point::from((215.0, 145.0)));
+    }
 }
