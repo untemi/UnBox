@@ -18,11 +18,13 @@ use smithay::backend::renderer::utils::{draw_render_elements, on_commit_buffer_h
 use smithay::backend::renderer::{
     Bind, Color32F, ExportMem, Frame, ImportDma, Offscreen, Renderer,
 };
+use smithay::desktop::utils::{send_frames_surface_tree, under_from_surface_tree};
 use smithay::desktop::{
-    PopupKind, PopupManager, Space, Window, WindowSurfaceType, space::space_render_elements,
+    PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, Space, Window, WindowSurfaceType,
+    find_popup_root_surface, get_popup_toplevel_coords, space::space_render_elements,
 };
 use smithay::input::keyboard::{FilterResult, Keycode, XkbConfig};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
+use smithay::input::pointer::{AxisFrame, ButtonEvent, Focus as PointerFocus, MotionEvent};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
@@ -36,7 +38,8 @@ use smithay::utils::{
 };
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    CompositorClientState, CompositorHandler, CompositorState, with_states,
+    CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction,
+    with_states, with_surface_tree_downward,
 };
 use smithay::wayland::dmabuf::{
     DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
@@ -58,7 +61,11 @@ use smithay::{
     delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_output, delegate_seat,
     delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
 };
-use unbox_core::{Error, Resolution, Result, WindowInfo};
+use unbox_core::{
+    AgentEventKind, Error, ImageFormat, MarkSpec, PopupInfo, Rect, Resolution, Result, WindowInfo,
+};
+
+use crate::watch::WatchHub;
 
 #[derive(Default)]
 pub struct ClientState {
@@ -99,6 +106,20 @@ impl UnboxRenderer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShotCacheKey {
+    pub frame_gen: u64,
+    pub window_id: Option<u64>,
+    pub region: Option<Rect>,
+    pub format: ImageFormat,
+    pub quality: u8,
+    pub scale_bits: u32,
+    pub grid: u32,
+    pub mark: Option<MarkSpec>,
+    pub cursor: Option<[i32; 2]>,
+    pub has_save_path: bool,
+}
+
 pub struct UnboxCompositor {
     pub start_time: Instant,
     pub dh: DisplayHandle,
@@ -118,6 +139,7 @@ pub struct UnboxCompositor {
     pub output: Output,
     pub seat: Seat<Self>,
     pub renderer: UnboxRenderer,
+    pub effective_gpu: bool,
 
     pub resolution: Resolution,
     pub next_window_id: u64,
@@ -129,14 +151,22 @@ pub struct UnboxCompositor {
     pub clipboard_text: String,
     pub client_owns_clipboard: bool,
     pub last_frame_hash: Option<String>,
-    pub last_shot_gen: u64,
+    pub last_shot_key: Option<ShotCacheKey>,
+    pub last_shot_bytes: usize,
+    pub last_shot_dims: (u32, u32),
+    pub last_shot_origin: [i32; 2],
     pub frame_gen: u64,
+    pub last_commit_at: Instant,
+    pub last_input_at: Option<Instant>,
+    pub last_input_frame_gen: u64,
     pub last_screen_gen: u64,
     pub last_screen_size: (u32, u32),
     pub last_screen_rgba: Vec<u8>,
     pub cached_gles: Option<(u32, u32, GlesTexture)>,
     pub shot_seq: u64,
     pub bg_children: Vec<Child>,
+    pub last_access_denial: Option<Instant>,
+    pub watch: WatchHub,
 }
 
 impl UnboxCompositor {
@@ -219,6 +249,7 @@ impl UnboxCompositor {
             (UnboxRenderer::Pixman(pix), None, None)
         };
 
+        let effective_gpu = matches!(renderer, UnboxRenderer::Gles(_));
         let center = Point::from((
             resolution.width as f64 / 2.0,
             resolution.height as f64 / 2.0,
@@ -243,6 +274,7 @@ impl UnboxCompositor {
             output,
             seat,
             renderer,
+            effective_gpu,
             resolution,
             next_window_id: 1,
             windows: Vec::new(),
@@ -253,14 +285,22 @@ impl UnboxCompositor {
             clipboard_text: String::new(),
             client_owns_clipboard: false,
             last_frame_hash: None,
-            last_shot_gen: 0,
+            last_shot_key: None,
+            last_shot_bytes: 0,
+            last_shot_dims: (0, 0),
+            last_shot_origin: [0, 0],
             frame_gen: 1,
+            last_commit_at: Instant::now(),
+            last_input_at: None,
+            last_input_frame_gen: 0,
             last_screen_gen: 0,
             last_screen_size: (0, 0),
             last_screen_rgba: Vec::new(),
             cached_gles: None,
             shot_seq: 0,
             bg_children: Vec::new(),
+            last_access_denial: None,
+            watch: WatchHub::default(),
         })
     }
 
@@ -268,11 +308,104 @@ impl UnboxCompositor {
         self.start_time.elapsed().as_millis() as u32
     }
 
+    pub fn pointer_xy(&self) -> [i32; 2] {
+        [
+            self.pointer_pos.x.round() as i32,
+            self.pointer_pos.y.round() as i32,
+        ]
+    }
+
+    pub fn emit_event(&mut self, kind: AgentEventKind) {
+        let ts_ms = self.start_time.elapsed().as_millis() as u64;
+        let pointer = self.pointer_xy();
+        let popups = if self.watch.has_subscribers() {
+            self.list_popups()
+        } else {
+            Vec::new()
+        };
+        let win_count = self.windows.len();
+        self.watch
+            .record_event(ts_ms, kind, pointer, win_count, &popups);
+    }
+
+    pub fn flush_watchers(&mut self) {
+        if !self.watch.has_subscribers() {
+            return;
+        }
+        self.watch.poll_and_drain();
+        if !self.watch.any_due_for_frame(self.frame_gen) {
+            return;
+        }
+        if self.render_screen_cached().is_ok() {
+            let popups = self.list_popups();
+            let win_count = self.windows.len();
+            let pointer = self.pointer_xy();
+            let renderer = self.renderer.kind_name();
+            self.watch.push_frames(
+                &self.last_screen_rgba,
+                self.resolution.width,
+                self.resolution.height,
+                self.frame_gen,
+                pointer,
+                win_count,
+                renderer,
+                &popups,
+            );
+        }
+    }
+
     pub fn bump_frame_gen(&mut self) {
         self.frame_gen = self.frame_gen.wrapping_add(1);
         if self.frame_gen == 0 {
             self.frame_gen = 1;
         }
+    }
+
+    pub fn mark_input(&mut self) {
+        self.last_input_at = Some(Instant::now());
+        self.last_input_frame_gen = self.frame_gen;
+    }
+
+    pub fn frame_age_ms(&self) -> u64 {
+        self.last_commit_at.elapsed().as_millis() as u64
+    }
+
+    pub fn has_pending_frame_callbacks(&self) -> bool {
+        let surface_has_cb = |surface: &WlSurface| -> bool {
+            let found = std::cell::Cell::new(false);
+            with_surface_tree_downward(
+                surface,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |_, states, _| {
+                    if !found.get()
+                        && !states
+                            .cached_state
+                            .get::<SurfaceAttributes>()
+                            .current()
+                            .frame_callbacks
+                            .is_empty()
+                    {
+                        found.set(true);
+                    }
+                },
+                |_, _, _| !found.get(),
+            );
+            found.get()
+        };
+        for mw in &self.windows {
+            if let Some(toplevel) = mw.window.toplevel() {
+                if surface_has_cb(toplevel.wl_surface()) {
+                    return true;
+                }
+                for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                    if surface_has_cb(popup.wl_surface()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub fn has_screen_changed_since(&mut self, since_gen: u64) -> bool {
@@ -331,6 +464,17 @@ impl UnboxCompositor {
             mw.window.send_frame(&self.output, elapsed, None, |_, _| {
                 Some(self.output.clone())
             });
+            if let Some(toplevel) = mw.window.toplevel() {
+                for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                    send_frames_surface_tree(
+                        popup.wl_surface(),
+                        &self.output,
+                        elapsed,
+                        None,
+                        |_, _| Some(self.output.clone()),
+                    );
+                }
+            }
         }
     }
 
@@ -356,6 +500,34 @@ impl UnboxCompositor {
                 focused: self.focused_window_id == Some(mw.id),
                 maximized: mw.maximized,
             });
+        }
+        out
+    }
+
+    pub fn list_popups(&mut self) -> Vec<PopupInfo> {
+        self.prune_dead_windows();
+        let mut out = Vec::new();
+        for mw in &self.windows {
+            let Some(toplevel) = mw.window.toplevel() else {
+                continue;
+            };
+            let win_loc = self
+                .space
+                .element_location(&mw.window)
+                .unwrap_or((0, 0).into());
+            for (popup, offset) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                let geom = popup.geometry();
+                if geom.size.w <= 0 || geom.size.h <= 0 {
+                    continue;
+                }
+                out.push(PopupInfo {
+                    parent_window_id: mw.id,
+                    x: win_loc.x + offset.x + geom.loc.x,
+                    y: win_loc.y + offset.y + geom.loc.y,
+                    width: geom.size.w as u32,
+                    height: geom.size.h as u32,
+                });
+            }
         }
         out
     }
@@ -421,6 +593,14 @@ impl UnboxCompositor {
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, surface, serial);
+        }
+        // Deliver wl_pointer.enter at the current pointer position when no
+        // popup grab is active so newly opened/focused windows know which
+        // region is hovered even before the first explicit pointer move.
+        let has_pointer_grab = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
+        if !has_pointer_grab {
+            let pos = self.pointer_pos;
+            self.pointer_move(pos.x, pos.y);
         }
         self.resolve_window(Some(id), None)
     }
@@ -746,6 +926,29 @@ impl UnboxCompositor {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        // Check live popups topmost-first so popups overhanging parent window
+        // bounds still receive accurate pointer enter, motion, and button events.
+        for mw in self.windows.iter().rev() {
+            let Some(toplevel) = mw.window.toplevel() else {
+                continue;
+            };
+            let win_loc = self
+                .space
+                .element_location(&mw.window)
+                .unwrap_or((0, 0).into());
+            let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
+            for (popup, offset) in popups.into_iter().rev() {
+                let popup_loc = win_loc + offset - popup.geometry().loc;
+                if let Some((surf, surf_loc)) = under_from_surface_tree(
+                    popup.wl_surface(),
+                    pos - popup_loc.to_f64(),
+                    (0, 0),
+                    WindowSurfaceType::ALL,
+                ) {
+                    return Some((surf, (surf_loc + popup_loc).to_f64()));
+                }
+            }
+        }
         self.space.element_under(pos).and_then(|(window, loc)| {
             window
                 .surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL)
@@ -771,13 +974,20 @@ impl UnboxCompositor {
             );
             pointer.frame(self);
         }
+        self.emit_event(AgentEventKind::PointerMove {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        });
     }
 
     pub fn pointer_button(&mut self, button_code: u32, pressed: bool) {
-        if pressed {
-            // Focus window under pointer on press only if not already focused,
-            // avoiding redundant xdg_toplevel configure/set_focus calls that can
-            // dismiss or disrupt open popup menus.
+        self.mark_input();
+        let has_pointer_grab = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
+        if pressed && !has_pointer_grab {
+            // Focus window under pointer on press only if not already focused
+            // and no popup grab is active, avoiding redundant configure calls
+            // that disrupt open popups and letting PopupPointerGrab dismiss
+            // outside clicks cleanly.
             if let Some((window, _)) = self.space.element_under(self.pointer_pos) {
                 let win_id = self
                     .windows
@@ -813,6 +1023,7 @@ impl UnboxCompositor {
     }
 
     pub fn pointer_scroll(&mut self, dx: i32, dy: i32) {
+        self.mark_input();
         let time = self.now_ms();
         let mut frame = AxisFrame::new(time).source(AxisSource::Wheel);
         if dy != 0 {
@@ -832,6 +1043,7 @@ impl UnboxCompositor {
     }
 
     pub fn send_evdev(&mut self, evdev: u32, pressed: bool) {
+        self.mark_input();
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.now_ms();
         let key_state = if pressed {
@@ -945,6 +1157,7 @@ impl CompositorHandler for UnboxCompositor {
                 mw.window.on_commit();
             }
         }
+        self.last_commit_at = Instant::now();
         self.bump_frame_gen();
     }
 }
@@ -1019,13 +1232,59 @@ impl XdgShellHandler for UnboxCompositor {
         let _ = self.focus_window_by_id(id);
     }
 
-    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
-        let _ = self.popups.track_popup(PopupKind::Xdg(surface.clone()));
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        let kind = PopupKind::Xdg(surface.clone());
+        if let Ok(root) = find_popup_root_surface(&kind)
+            && let Some(win_loc) = self
+                .windows
+                .iter()
+                .find(|mw| {
+                    mw.window
+                        .toplevel()
+                        .is_some_and(|t| t.wl_surface() == &root)
+                })
+                .and_then(|mw| self.space.element_location(&mw.window))
+        {
+            let mut target = Rectangle::from_size(
+                (self.resolution.width as i32, self.resolution.height as i32).into(),
+            );
+            target.loc -= win_loc + get_popup_toplevel_coords(&kind);
+            surface.with_pending_state(|state| {
+                state.geometry = positioner.get_unconstrained_geometry(target);
+            });
+        }
+        let _ = self.popups.track_popup(kind);
         let _ = surface.send_configure();
         self.bump_frame_gen();
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+    fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {
+        let kind = PopupKind::Xdg(surface);
+        let Ok(root) = find_popup_root_surface(&kind) else {
+            return;
+        };
+        let seat = self.seat.clone();
+        if let Ok(grab) = self.popups.grab_popup(root, kind, &seat, serial) {
+            if let Some(keyboard) = seat.get_keyboard() {
+                if keyboard.is_grabbed()
+                    && !(keyboard.has_grab(serial)
+                        || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
+                {
+                    return;
+                }
+                keyboard.set_focus(self, grab.current_grab(), serial);
+                keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+            }
+            if let Some(pointer) = seat.get_pointer() {
+                pointer.set_grab(
+                    self,
+                    PopupPointerGrab::new(&grab),
+                    serial,
+                    PointerFocus::Keep,
+                );
+            }
+        }
+    }
 
     fn reposition_request(
         &mut self,

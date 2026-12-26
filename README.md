@@ -35,6 +35,13 @@ Zero external runtime binaries are required. (See
   `.envrc`, `.vscode`, and `.idea`) read-only by default.
 - **10-tool MCP server (`unbox mcp`)**: `session`, `exec`, `windows`,
   `screenshot`, `click`, `type`, `wait`, `clipboard`, `files`, `batch`.
+- **Live terminal preview (`unbox watch` / `unbox live`)**: automatically
+  discovers all running CLI and MCP sessions across custom `--base` /
+  `UNBOX_BASE` paths via a user-private session registry, streams live frames
+  and agent action events over `ctl.sock` without blocking RPCs, auto-detects
+  Kitty / Sixel / 24-bit TrueColor half-block graphics, and composites kinetic
+  cursor comet trails, click ripples, drag vectors, a toggleable spring-damped
+  follow-cam ("Skydive mode"), and a live HUD ticker.
 - **Native and packaged app compatibility**: runs standard Linux binaries and
   GUI apps directly inside UnBox's kernel sandbox. Installed packaged runtimes
   such as Flatpak are mounted directly without nested sandboxes while still
@@ -63,6 +70,10 @@ unbox exec --bg <gui-app>
 # Inspect windows and capture a screenshot with a 100px grid
 unbox windows
 unbox shot --grid 100 --out /tmp/shot.png
+
+# List all active sessions across the host and watch an agent live in a native GUI window (or --tui)
+unbox sessions
+unbox watch --follow
 
 # Stop the session and wipe ephemeral state
 unbox stop

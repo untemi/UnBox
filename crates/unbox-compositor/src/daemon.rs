@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,14 +15,17 @@ use serde_json::json;
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use smithay::wayland::selection::data_device::request_data_device_client_selection;
 use unbox_core::{
-    BatchStep, DaemonRequest, DaemonResponse, Error, KeyOp, MarkSpec, PointerOp, Resolution,
-    Result, SandboxPolicy, ScreenshotMeta, SessionPaths, WaitKind, WindowOp,
+    AccessPromptDecision, AccessPromptResult, AccessPromptSpec, AfterAction, AgentEventKind,
+    AssertSpec, BatchStep, DaemonRequest, DaemonResponse, ENV_PROMPT_SPEC, Error, ImageFormat,
+    InputPace, KeyOp, MarkSpec, MountSpec, PointerOp, Rect, Resolution, Result, SandboxPolicy,
+    ScreenshotMeta, SessionPaths, WaitKind, WindowOp,
 };
 use unbox_sandbox::{ENV_SPEC, LaunchSpec};
 
+use crate::access;
 use crate::capture;
 use crate::keys;
-use crate::state::{UnboxCompositor, new_client_data};
+use crate::state::{ShotCacheKey, UnboxCompositor, new_client_data};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DaemonConfig {
@@ -33,7 +36,7 @@ pub struct DaemonConfig {
     pub paths: SessionPaths,
 }
 
-pub fn run(config: DaemonConfig) -> Result<()> {
+pub fn run(mut config: DaemonConfig) -> Result<()> {
     let mut display: Display<UnboxCompositor> = Display::new()
         .map_err(|err| Error::Protocol(format!("failed to create Wayland display: {err}")))?;
     let dh = display.handle();
@@ -73,6 +76,12 @@ pub fn run(config: DaemonConfig) -> Result<()> {
         })?;
 
     let mut state = UnboxCompositor::new(dh, config.resolution, config.policy.gpu)?;
+    state.watch.set_shm_dir(config.paths.work.clone());
+    // Propagate effective GPU state so sandboxed apps never receive /dev/dri
+    // when GLES failed and the compositor fell back to Pixman software rendering.
+    if config.policy.gpu && !state.effective_gpu {
+        config.policy.gpu = false;
+    }
     let mut last_frame_tick = Instant::now();
     let mut running = true;
 
@@ -91,17 +100,19 @@ pub fn run(config: DaemonConfig) -> Result<()> {
                     &mut display,
                     &wl_listener,
                     &mut state,
-                    &config,
+                    &mut config,
                     &mut last_frame_tick,
                 ) {
                     running = false;
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                let idle_wait = if state.windows.is_empty() {
-                    Duration::from_millis(250)
-                } else {
+                let idle_wait = if state.watch.has_pending_writes() {
+                    Duration::from_millis(16)
+                } else if !state.windows.is_empty() || state.watch.has_subscribers() {
                     Duration::from_millis(50)
+                } else {
+                    Duration::from_millis(250)
                 };
                 wait_wayland_or_timeout(
                     &mut display,
@@ -118,7 +129,9 @@ pub fn run(config: DaemonConfig) -> Result<()> {
         }
     }
 
+    state.watch.broadcast_shutdown();
     state.kill_all_children();
+    crate::session::unregister_session(&config.session_id);
     let _ = fs::remove_file(&config.paths.ctl_sock);
     let _ = fs::remove_file(&config.paths.wayland_sock);
     Ok(())
@@ -179,6 +192,99 @@ fn pump_wayland(
         *last_frame_tick = Instant::now();
     }
     let _ = display.flush_clients();
+    state.flush_watchers();
+}
+
+fn flush_frame_callbacks_now(
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+) {
+    while let Ok(Some(stream)) = wl_listener.accept() {
+        let _ = display.handle().insert_client(stream, new_client_data());
+    }
+    let _ = display.dispatch_clients(state);
+    state.send_frames();
+    *last_frame_tick = Instant::now();
+    let _ = display.flush_clients();
+    state.flush_watchers();
+}
+
+/// Wake clients waiting on `wl_surface.frame` and settle any pending post-input
+/// redraw before capturing a framebuffer, while staying near-instant when idle.
+fn flush_and_settle_frame(
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+) {
+    if state.windows.is_empty() {
+        pump_for(
+            Duration::from_millis(4),
+            display,
+            wl_listener,
+            state,
+            last_frame_tick,
+        );
+        return;
+    }
+
+    flush_frame_callbacks_now(display, wl_listener, state, last_frame_tick);
+    let awaiting_post_input = state
+        .last_input_at
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        && state.frame_gen == state.last_input_frame_gen;
+    let pending_cb = state.has_pending_frame_callbacks();
+
+    if !awaiting_post_input && !pending_cb {
+        pump_for(
+            Duration::from_millis(16),
+            display,
+            wl_listener,
+            state,
+            last_frame_tick,
+        );
+        return;
+    }
+
+    let start_gen = state.frame_gen;
+    let deadline = Instant::now() + Duration::from_millis(120);
+    let mut saw_commit = false;
+    while Instant::now() < deadline {
+        pump_wayland(display, wl_listener, state, last_frame_tick);
+        if state.frame_gen != start_gen {
+            saw_commit = true;
+            break;
+        }
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(16));
+        wait_wayland_or_timeout(display, wl_listener, None, rem, last_frame_tick, true);
+    }
+
+    if saw_commit {
+        flush_frame_callbacks_now(display, wl_listener, state, last_frame_tick);
+        let quiet_target = Duration::from_millis(24);
+        let grace_deadline = Instant::now() + Duration::from_millis(48);
+        let mut quiet_since = Instant::now();
+        let mut seen_gen = state.frame_gen;
+        while Instant::now() < grace_deadline {
+            pump_wayland(display, wl_listener, state, last_frame_tick);
+            if state.frame_gen != seen_gen {
+                seen_gen = state.frame_gen;
+                quiet_since = Instant::now();
+            }
+            if quiet_since.elapsed() >= quiet_target {
+                break;
+            }
+            let rem = grace_deadline
+                .saturating_duration_since(Instant::now())
+                .min(quiet_target.saturating_sub(quiet_since.elapsed()))
+                .min(Duration::from_millis(16));
+            wait_wayland_or_timeout(display, wl_listener, None, rem, last_frame_tick, true);
+        }
+    }
 }
 
 fn pump_for(
@@ -215,7 +321,7 @@ fn handle_rpc_connection(
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
-    config: &DaemonConfig,
+    config: &mut DaemonConfig,
     last_frame_tick: &mut Instant,
 ) -> bool {
     let Ok(read_stream) = stream.try_clone() else {
@@ -234,8 +340,12 @@ fn handle_rpc_connection(
                 pump_wayland(display, wl_listener, state, last_frame_tick);
                 state.reap_children();
                 let cap_frame = !state.windows.is_empty();
-                let base_wait = if cap_frame {
+                let base_wait = if state.watch.has_pending_writes() {
+                    Duration::from_millis(16)
+                } else if cap_frame {
                     Duration::from_millis(16).saturating_sub(last_frame_tick.elapsed())
+                } else if state.watch.has_subscribers() {
+                    Duration::from_millis(50)
                 } else {
                     Duration::from_millis(250)
                 };
@@ -289,6 +399,53 @@ fn handle_rpc_connection(
             }
         };
 
+        if let DaemonRequest::Subscribe {
+            max_fps,
+            max_width,
+            max_height,
+            quality,
+            shm,
+        } = request
+        {
+            let ack = DaemonResponse::Ok {
+                data: json!({
+                    "subscribed": true,
+                    "session_id": config.session_id,
+                    "width": state.resolution.width,
+                    "height": state.resolution.height,
+                    "renderer": state.renderer.kind_name(),
+                    "shm": shm,
+                }),
+            };
+            if !write_resp(&mut stream, &ack) {
+                return false;
+            }
+            let leftover = reader.buffer().to_vec();
+            drop(reader);
+            let popups = state.list_popups();
+            let win_count = state.windows.len();
+            let pointer = state.pointer_xy();
+            let _ = state.watch.add_subscriber(
+                stream,
+                leftover,
+                max_fps,
+                max_width,
+                max_height,
+                quality,
+                shm,
+                config.session_id.clone(),
+                state.resolution.width,
+                state.resolution.height,
+                state.renderer.kind_name().to_string(),
+                win_count,
+                pointer,
+                state.frame_gen,
+                popups,
+            );
+            state.flush_watchers();
+            return false;
+        }
+
         let shutdown = matches!(request, DaemonRequest::Shutdown);
         let response = dispatch_rpc(
             request,
@@ -324,7 +481,7 @@ fn dispatch_rpc(
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
-    config: &DaemonConfig,
+    config: &mut DaemonConfig,
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
     dispatch_rpc_inner(
@@ -338,14 +495,15 @@ fn dispatch_rpc(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_rpc_inner(
     req: DaemonRequest,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
-    config: &DaemonConfig,
+    config: &mut DaemonConfig,
     last_frame_tick: &mut Instant,
-    skip_base64: bool,
+    skip_encode: bool,
 ) -> DaemonResponse {
     pump_wayland(display, wl_listener, state, last_frame_tick);
 
@@ -355,24 +513,30 @@ fn dispatch_rpc_inner(
         },
         DaemonRequest::Status => {
             let windows = state.list_windows();
-            DaemonResponse::Ok {
-                data: json!({
-                    "running": true,
-                    "session_id": config.session_id,
-                    "resolution": state.resolution.to_string(),
-                    "width": state.resolution.width,
-                    "height": state.resolution.height,
-                    "pointer": [state.pointer_pos.x.round() as i32, state.pointer_pos.y.round() as i32],
-                    "windows": windows.len(),
-                    "focused_window_id": state.focused_window_id,
-                    "renderer": state.renderer.kind_name(),
-                    "policy": config.policy,
-                }),
+            let popups = state.list_popups();
+            let mut data = json!({
+                "running": true,
+                "session_id": config.session_id,
+                "resolution": state.resolution.to_string(),
+                "width": state.resolution.width,
+                "height": state.resolution.height,
+                "pointer": [state.pointer_pos.x.round() as i32, state.pointer_pos.y.round() as i32],
+                "windows": windows.len(),
+                "focused_window_id": state.focused_window_id,
+                "renderer": state.renderer.kind_name(),
+                "policy": config.policy,
+            });
+            if !popups.is_empty()
+                && let Some(obj) = data.as_object_mut()
+            {
+                obj.insert("popup_count".into(), json!(popups.len()));
             }
+            DaemonResponse::Ok { data }
         }
         DaemonRequest::Resize { width, height } => match Resolution::new(width, height) {
             Ok(res) => {
                 state.resize_output(res);
+                state.emit_event(AgentEventKind::Resize { width, height });
                 pump_for(
                     Duration::from_millis(12),
                     display,
@@ -420,6 +584,7 @@ fn dispatch_rpc_inner(
             sample,
             no_image,
             if_changed,
+            cursor,
         } => {
             let target_id = match (window_id, window_query.as_deref()) {
                 (Some(id), _) => Some(id),
@@ -429,35 +594,42 @@ fn dispatch_rpc_inner(
                 },
                 (None, None) => None,
             };
-            pump_for(
-                Duration::from_millis(4),
-                display,
-                wl_listener,
-                state,
-                last_frame_tick,
-            );
+            flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
 
-            let is_plain_fullscreen = target_id.is_none()
-                && region.is_none()
-                && grid == 0
-                && mark.is_none()
-                && sample.is_empty()
-                && (scale - 1.0).abs() <= f32::EPSILON;
+            let pointer_xy = [
+                state.pointer_pos.x.round() as i32,
+                state.pointer_pos.y.round() as i32,
+            ];
+            let cache_key = ShotCacheKey {
+                frame_gen: state.frame_gen,
+                window_id: target_id,
+                region,
+                format,
+                quality,
+                scale_bits: scale.to_bits(),
+                grid,
+                mark: mark.clone(),
+                cursor: if cursor { Some(pointer_xy) } else { None },
+                has_save_path: save_path.is_some(),
+            };
 
             if if_changed
-                && is_plain_fullscreen
-                && state.last_shot_gen == state.frame_gen
+                && sample.is_empty()
+                && save_path.is_none()
+                && state.last_shot_key.as_ref() == Some(&cache_key)
                 && let Some(prev_hash) = state.last_frame_hash.as_deref()
             {
                 return DaemonResponse::Ok {
                     data: json!({
-                        "width": state.resolution.width,
-                        "height": state.resolution.height,
-                        "origin": [0, 0],
-                        "frame": "screen",
+                        "width": state.last_shot_dims.0,
+                        "height": state.last_shot_dims.1,
+                        "origin": state.last_shot_origin,
+                        "frame": if target_id.is_some() { "window" } else { "screen" },
                         "format": format,
-                        "bytes": 0,
+                        "bytes": state.last_shot_bytes,
                         "sha256": prev_hash,
+                        "pointer": pointer_xy,
+                        "frame_age_ms": state.frame_age_ms(),
                         "unchanged": true,
                         "skipped": true,
                     }),
@@ -501,6 +673,56 @@ fn dispatch_rpc_inner(
                 }
             };
 
+            // Bypass PNG/JPEG encoding completely for pure metadata/sample probes
+            // and intermediate batch screenshots that are neither saved nor returned.
+            let bypass_encode =
+                (no_image && save_path.is_none()) || (skip_encode && save_path.is_none());
+            if bypass_encode {
+                let (out_w, out_h) = match region {
+                    Some(r) => {
+                        if r.x < 0
+                            || r.y < 0
+                            || r.width == 0
+                            || r.height == 0
+                            || r.x as u32 + r.width > rendered.width
+                            || r.y as u32 + r.height > rendered.height
+                        {
+                            return err_resp(Error::InvalidArgument(format!(
+                                "region [{}, {}, {}, {}] outside image {}x{}",
+                                r.x, r.y, r.width, r.height, rendered.width, rendered.height
+                            )));
+                        }
+                        (r.width, r.height)
+                    }
+                    None => (rendered.width, rendered.height),
+                };
+                let unchanged = state
+                    .last_shot_key
+                    .as_ref()
+                    .is_some_and(|k| k.frame_gen == state.frame_gen && k.window_id == target_id);
+                let sha256 = state
+                    .last_frame_hash
+                    .clone()
+                    .unwrap_or_else(|| format!("gen-{:016x}", state.frame_gen));
+                let meta = ScreenshotMeta {
+                    width: out_w,
+                    height: out_h,
+                    origin: resolved_origin,
+                    frame: rendered.frame.to_string(),
+                    format,
+                    bytes: 0,
+                    sha256,
+                    unchanged,
+                    pointer: Some(pointer_xy),
+                    frame_age_ms: Some(state.frame_age_ms()),
+                    path: None,
+                    samples,
+                };
+                return DaemonResponse::Ok {
+                    data: serde_json::to_value(meta).unwrap_or_else(|_| json!({"ok": true})),
+                };
+            }
+
             let resolved_mark = match mark {
                 None => None,
                 Some(MarkSpec::Point(pt)) => Some(pt),
@@ -516,6 +738,17 @@ fn dispatch_rpc_inner(
                 }
             };
 
+            let cursor_overlay = if cursor {
+                Some(capture::CursorOverlay {
+                    x: pointer_xy[0] - resolved_origin[0],
+                    y: pointer_xy[1] - resolved_origin[1],
+                    label_x: pointer_xy[0],
+                    label_y: pointer_xy[1],
+                })
+            } else {
+                None
+            };
+
             let encoded = match capture::process_rgba(
                 rendered.rgba,
                 rendered.width,
@@ -526,6 +759,7 @@ fn dispatch_rpc_inner(
                 quality,
                 grid,
                 resolved_mark,
+                cursor_overlay,
             ) {
                 Ok(enc) => enc,
                 Err(err) => return err_resp(err),
@@ -533,15 +767,24 @@ fn dispatch_rpc_inner(
             let unchanged = state
                 .last_frame_hash
                 .as_deref()
-                .is_some_and(|prev| prev == encoded.sha256);
+                .is_some_and(|prev| prev == encoded.sha256)
+                && state.last_shot_key.as_ref().is_some_and(|k| {
+                    k.window_id == cache_key.window_id
+                        && k.region == cache_key.region
+                        && k.format == cache_key.format
+                        && k.quality == cache_key.quality
+                        && k.scale_bits == cache_key.scale_bits
+                        && k.grid == cache_key.grid
+                        && k.mark == cache_key.mark
+                        && k.cursor == cache_key.cursor
+                });
             state.last_frame_hash = Some(encoded.sha256.clone());
-            state.last_shot_gen = if is_plain_fullscreen {
-                state.frame_gen
-            } else {
-                0
-            };
+            state.last_shot_key = Some(cache_key);
+            state.last_shot_bytes = encoded.bytes.len();
+            state.last_shot_dims = (encoded.width, encoded.height);
+            state.last_shot_origin = resolved_origin;
 
-            if if_changed && unchanged {
+            if if_changed && unchanged && save_path.is_none() {
                 let mut skipped = json!({
                     "width": encoded.width,
                     "height": encoded.height,
@@ -566,21 +809,7 @@ fn dispatch_rpc_inner(
 
             let is_auto_save = save_path.is_none() && !no_image;
             let auto_save_name = if is_auto_save {
-                state.shot_seq += 1;
-                const MAX_AUTO_SHOTS: u64 = 64;
-                if state.shot_seq > MAX_AUTO_SHOTS {
-                    let old = state.shot_seq - MAX_AUTO_SHOTS;
-                    for old_ext in ["jpg", "png"] {
-                        let _ = fs::remove_file(
-                            config.paths.shots.join(format!("shot-{old:04}.{old_ext}")),
-                        );
-                    }
-                }
-                let ext = match format {
-                    unbox_core::ImageFormat::Png => "png",
-                    unbox_core::ImageFormat::Jpeg => "jpg",
-                };
-                Some(format!("shot-{:04}.{ext}", state.shot_seq))
+                Some(next_auto_shot_name(state, config, format))
             } else {
                 None
             };
@@ -614,11 +843,18 @@ fn dispatch_rpc_inner(
                 bytes: encoded.bytes.len(),
                 sha256: encoded.sha256,
                 unchanged,
+                pointer: Some(pointer_xy),
+                frame_age_ms: Some(state.frame_age_ms()),
                 path: saved,
                 samples,
             };
+            state.emit_event(AgentEventKind::Screenshot {
+                frame: rendered.frame.to_string(),
+                width: encoded.width,
+                height: encoded.height,
+            });
 
-            if no_image || skip_base64 {
+            if no_image || skip_encode {
                 DaemonResponse::Ok {
                     data: serde_json::to_value(meta).unwrap_or_else(|_| json!({"ok": true})),
                 }
@@ -647,9 +883,14 @@ fn dispatch_rpc_inner(
             scroll_dx,
             scroll_dy,
             modifiers,
+            pace,
+            region,
             check_change,
             expect_change,
             settle_ms,
+            after,
+            crop_pad,
+            grid,
         } => handle_pointer(
             action,
             x,
@@ -666,9 +907,15 @@ fn dispatch_rpc_inner(
             scroll_dx,
             scroll_dy,
             &modifiers,
+            pace,
+            region,
             check_change,
             expect_change,
             settle_ms,
+            after,
+            crop_pad,
+            grid,
+            config,
             display,
             wl_listener,
             state,
@@ -679,43 +926,69 @@ fn dispatch_rpc_inner(
             text,
             key,
             combo,
+            x,
+            y,
             window_id,
             window_query,
             delay_ms,
             method,
+            pace,
+            region,
             check_change,
             expect_change,
             settle_ms,
+            after,
+            crop_pad,
+            grid,
         } => handle_keyboard(
             action,
             text.as_deref(),
             key.as_deref(),
             combo.as_deref(),
+            x,
+            y,
             window_id,
             window_query.as_deref(),
             delay_ms,
             method.as_deref(),
+            pace,
+            region,
             check_change,
             expect_change,
             settle_ms,
+            after,
+            crop_pad,
+            grid,
+            config,
             display,
             wl_listener,
             state,
             last_frame_tick,
         ),
         DaemonRequest::ClipboardWrite { text } => {
-            state.set_clipboard(text.clone());
+            let bytes = text.len();
+            state.set_clipboard(text);
+            state.emit_event(AgentEventKind::Clipboard {
+                action: "write".into(),
+                bytes,
+            });
             pump_wayland(display, wl_listener, state, last_frame_tick);
             DaemonResponse::Ok {
-                data: json!({"ok": true, "bytes": text.len()}),
+                data: json!({"ok": true, "bytes": bytes}),
             }
         }
         DaemonRequest::ClipboardRead => {
             let text = read_clipboard(display, wl_listener, state, last_frame_tick);
             match text {
-                Ok(t) => DaemonResponse::Ok {
-                    data: json!({"ok": true, "text": t}),
-                },
+                Ok(t) => {
+                    state.emit_event(AgentEventKind::Clipboard {
+                        action: "read".into(),
+                        bytes: t.len(),
+                    });
+                    DaemonResponse::Ok {
+                        data: json!({"ok": true, "text": t}),
+                    }
+                }
                 Err(err) => err_resp(err),
             }
         }
@@ -741,6 +1014,7 @@ fn dispatch_rpc_inner(
             kind,
             window_id,
             window_query,
+            region,
             timeout_ms,
             quiet_ms,
             ms,
@@ -748,6 +1022,7 @@ fn dispatch_rpc_inner(
             kind,
             window_id,
             window_query.as_deref(),
+            region,
             timeout_ms,
             quiet_ms,
             ms,
@@ -756,18 +1031,38 @@ fn dispatch_rpc_inner(
             state,
             last_frame_tick,
         ),
+        DaemonRequest::Assert(spec) => handle_assert(&spec, state, config),
         DaemonRequest::Batch {
             steps,
             step_delay_ms,
             compact,
+            continue_on_error,
         } => handle_batch(
             steps,
             step_delay_ms,
             compact,
+            continue_on_error,
             display,
             wl_listener,
             state,
             config,
+            last_frame_tick,
+        ),
+        DaemonRequest::Subscribe { .. } => err_resp(Error::InvalidArgument(
+            "subscribe cannot be nested inside another request".into(),
+        )),
+        DaemonRequest::RequestAccess {
+            reason,
+            net,
+            mounts,
+        } => handle_request_access(
+            reason,
+            net,
+            mounts,
+            config,
+            display,
+            wl_listener,
+            state,
             last_frame_tick,
         ),
         DaemonRequest::Shutdown => DaemonResponse::Ok {
@@ -781,32 +1076,42 @@ fn handle_batch(
     steps: Vec<BatchStep>,
     step_delay_ms: u64,
     compact: bool,
+    continue_on_error: bool,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
-    config: &DaemonConfig,
+    config: &mut DaemonConfig,
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
-    if steps.is_empty() || steps.len() > 200 {
+    if steps.is_empty() || steps.len() > 500 {
         return err_resp(Error::InvalidArgument(
-            "batch requires 1 to 200 steps".into(),
+            "batch requires 1 to 500 steps".into(),
         ));
     }
     let delay = step_delay_ms.min(2000);
     let total_steps = steps.len();
 
-    // Only base64-encode the final screenshot step that actually produces an image.
+    // Only encode the final image-producing step; intermediate unsaved
+    // screenshots bypass PNG/JPEG encoding and auto-save completely.
     let last_image_idx = steps.iter().rposition(|s| {
         matches!(
             s.request,
             DaemonRequest::Screenshot {
                 no_image: false,
                 ..
+            } | DaemonRequest::Pointer {
+                after: AfterAction::ChangedCrop | AfterAction::Full | AfterAction::Thumbnail,
+                ..
+            } | DaemonRequest::Keyboard {
+                after: AfterAction::ChangedCrop | AfterAction::Full | AfterAction::Thumbnail,
+                ..
             }
         )
     });
 
     let mut results = Vec::new();
+    let mut trace: Vec<String> = Vec::with_capacity(total_steps);
+    let mut failed_steps = 0usize;
     let mut last_screenshot_meta: Option<serde_json::Value> = None;
     let mut last_image: Option<(String, String)> = None;
 
@@ -818,14 +1123,28 @@ fn handle_batch(
         } = step;
         if matches!(
             request,
-            DaemonRequest::Batch { .. } | DaemonRequest::Shutdown
+            DaemonRequest::Batch { .. }
+                | DaemonRequest::Shutdown
+                | DaemonRequest::Subscribe { .. }
+                | DaemonRequest::RequestAccess { .. }
         ) {
             return err_resp(Error::InvalidArgument(format!(
                 "step {idx} unsupported request in batch"
             )));
         }
-        let skip_b64 =
-            matches!(request, DaemonRequest::Screenshot { .. }) && last_image_idx != Some(idx);
+        state.emit_event(AgentEventKind::BatchStep {
+            step: idx + 1,
+            total: total_steps,
+            tool: tool.clone(),
+            label: label.clone(),
+        });
+        let skip_encode = matches!(
+            request,
+            DaemonRequest::Screenshot {
+                save_path: None,
+                ..
+            }
+        ) && last_image_idx != Some(idx);
 
         let resp = dispatch_rpc_inner(
             request,
@@ -834,13 +1153,14 @@ fn handle_batch(
             state,
             config,
             last_frame_tick,
-            skip_b64,
+            skip_encode,
         );
         match resp {
             DaemonResponse::Ok { data } => {
                 if tool == "screenshot" {
                     last_screenshot_meta = Some(data.clone());
                 }
+                trace.push(format_batch_trace(idx, &tool, label.as_deref(), &data));
                 let keep = !compact
                     || label.is_some()
                     || matches!(tool.as_str(), "exec" | "clipboard" | "windows")
@@ -864,6 +1184,7 @@ fn handle_batch(
                 if tool == "screenshot" {
                     last_screenshot_meta = Some(data.clone());
                 }
+                trace.push(format_batch_trace(idx, &tool, label.as_deref(), &data));
                 last_image = Some((data_base64, mime));
                 let keep = !compact || label.is_some();
                 if keep {
@@ -876,8 +1197,31 @@ fn handle_batch(
                     results.push(entry);
                 }
             }
-            DaemonResponse::Batch { .. } => {
-                return err_resp(Error::Protocol("nested batch response".into()));
+            DaemonResponse::Batch {
+                data,
+                image_base64,
+                mime,
+            } => {
+                if let (Some(b64), Some(m)) = (image_base64, mime) {
+                    last_image = Some((b64, m));
+                }
+                if data.get("shot_path").is_some() || data.get("crop_rect").is_some() {
+                    last_screenshot_meta = Some(data.clone());
+                }
+                trace.push(format_batch_trace(idx, &tool, label.as_deref(), &data));
+                let keep = !compact
+                    || label.is_some()
+                    || data.get("changed").is_some()
+                    || data.get("shot_path").is_some();
+                if keep {
+                    let mut entry = json!({"step": idx, "tool": tool, "result": data});
+                    if let Some(lbl) = label
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert("label".into(), json!(lbl));
+                    }
+                    results.push(entry);
+                }
             }
             DaemonResponse::Err { code, message } => {
                 let err_text = if message.starts_with(&format!("{code}:")) {
@@ -885,28 +1229,50 @@ fn handle_batch(
                 } else {
                     format!("{code}: {message}")
                 };
-                let mut report = json!({
-                    "ok": false,
-                    "failed_step": idx,
-                    "completed_steps": idx,
-                    "tool": tool,
-                    "error": err_text,
-                });
-                if !compact {
-                    report["completed"] = json!(results);
-                } else if !results.is_empty() {
-                    let tail_start = results.len().saturating_sub(5);
-                    report["recent"] = json!(&results[tail_start..]);
+                if continue_on_error {
+                    failed_steps += 1;
+                    let lbl_tag = label
+                        .as_deref()
+                        .map(|l| format!("[{l}]"))
+                        .unwrap_or_default();
+                    trace.push(format!("{idx}:{tool}{lbl_tag}(err:{code})"));
+                    let mut entry = json!({
+                        "step": idx,
+                        "tool": tool,
+                        "ok": false,
+                        "error": err_text,
+                    });
+                    if let Some(lbl) = label
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert("label".into(), json!(lbl));
+                    }
+                    results.push(entry);
+                } else {
+                    let mut report = json!({
+                        "ok": false,
+                        "failed_step": idx,
+                        "completed_steps": idx,
+                        "tool": tool,
+                        "error": err_text,
+                        "trace": trace,
+                    });
+                    if !compact {
+                        report["completed"] = json!(results);
+                    } else if !results.is_empty() {
+                        let tail_start = results.len().saturating_sub(5);
+                        report["recent"] = json!(&results[tail_start..]);
+                    }
+                    if let Some(lbl) = label
+                        && let Some(obj) = report.as_object_mut()
+                    {
+                        obj.insert("label".into(), json!(lbl));
+                    }
+                    return DaemonResponse::Err {
+                        code,
+                        message: serde_json::to_string(&report).unwrap_or(err_text),
+                    };
                 }
-                if let Some(lbl) = label
-                    && let Some(obj) = report.as_object_mut()
-                {
-                    obj.insert("label".into(), json!(lbl));
-                }
-                return DaemonResponse::Err {
-                    code,
-                    message: serde_json::to_string(&report).unwrap_or(err_text),
-                };
             }
         }
 
@@ -921,18 +1287,33 @@ fn handle_batch(
         }
     }
 
+    let ok = failed_steps == 0;
     let summary = if compact {
         let mut obj = json!({
-            "ok": true,
-            "completed_steps": total_steps,
+            "ok": ok,
+            "completed_steps": total_steps - failed_steps,
+            "total_steps": total_steps,
+            "trace": trace,
             "steps": results,
         });
+        if failed_steps > 0 {
+            obj["failed_steps"] = json!(failed_steps);
+        }
         if let Some(meta) = last_screenshot_meta {
             obj["last_screenshot"] = meta;
         }
         obj
     } else {
-        json!({"ok": true, "steps": results})
+        let mut obj = json!({
+            "ok": ok,
+            "completed_steps": total_steps - failed_steps,
+            "total_steps": total_steps,
+            "steps": results,
+        });
+        if failed_steps > 0 {
+            obj["failed_steps"] = json!(failed_steps);
+        }
+        obj
     };
 
     if let Some((image_base64, mime)) = last_image {
@@ -944,6 +1325,38 @@ fn handle_batch(
     } else {
         DaemonResponse::Ok { data: summary }
     }
+}
+
+fn format_batch_trace(
+    idx: usize,
+    tool: &str,
+    label: Option<&str>,
+    data: &serde_json::Value,
+) -> String {
+    let mut s = if let Some(lbl) = label {
+        format!("{idx}:{tool}[{lbl}]")
+    } else {
+        format!("{idx}:{tool}")
+    };
+    let mut tags = Vec::new();
+    if let Some(ch) = data.get("changed").and_then(serde_json::Value::as_bool) {
+        if let Some(pct) = data.get("changed_pct").and_then(serde_json::Value::as_f64) {
+            tags.push(format!("changed={ch}:{pct:.1}%"));
+        } else {
+            tags.push(format!("changed={ch}"));
+        }
+    }
+    if let Some(pd) = data.get("popup_delta").and_then(serde_json::Value::as_i64)
+        && pd != 0
+    {
+        tags.push(format!("popup={pd:+}"));
+    }
+    if !tags.is_empty() {
+        s.push('(');
+        s.push_str(&tags.join(","));
+        s.push(')');
+    }
+    s
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -962,44 +1375,58 @@ fn handle_window_action(
 ) -> DaemonResponse {
     if action == WindowOp::List {
         let windows = state.list_windows();
+        let popups = state.list_popups();
         return DaemonResponse::Ok {
-            data: json!({"windows": windows}),
+            data: json!({"windows": windows, "popups": popups}),
         };
     }
     let resolved = match state.resolve_window(window_id, query) {
         Ok(w) => w,
         Err(err) => return err_resp(err),
     };
-    let result = match action {
-        WindowOp::Focus => state
-            .focus_window_by_id(resolved.id)
-            .map(|w| json!({"ok": true, "window": w})),
-        WindowOp::Close => state
-            .close_window_by_id(resolved.id)
-            .map(|()| json!({"ok": true, "closed": resolved.id})),
+    let op_res = match action {
+        WindowOp::Focus => state.focus_window_by_id(resolved.id).map(Some),
+        WindowOp::Close => state.close_window_by_id(resolved.id).map(|()| None),
         WindowOp::Resize => {
             let (Some(w), Some(h)) = (width, height) else {
                 return err_resp(Error::InvalidArgument(
                     "resize requires width and height".into(),
                 ));
             };
-            state
-                .resize_window_by_id(resolved.id, w, h)
-                .map(|w| json!({"ok": true, "window": w}))
+            state.resize_window_by_id(resolved.id, w, h).map(Some)
         }
         WindowOp::Move => {
             let (Some(nx), Some(ny)) = (x, y) else {
                 return err_resp(Error::InvalidArgument("move requires x and y".into()));
             };
-            state
-                .move_window_by_id(resolved.id, nx, ny)
-                .map(|w| json!({"ok": true, "window": w}))
+            state.move_window_by_id(resolved.id, nx, ny).map(Some)
         }
-        WindowOp::Maximize => state
-            .maximize_window_by_id(resolved.id)
-            .map(|w| json!({"ok": true, "window": w})),
+        WindowOp::Maximize => state.maximize_window_by_id(resolved.id).map(Some),
         WindowOp::List => unreachable!(),
     };
+    let fallback_win = match op_res {
+        Ok(win) => win,
+        Err(err) => return err_resp(err),
+    };
+    let action_name = match action {
+        WindowOp::Focus => "focus",
+        WindowOp::Close => "close",
+        WindowOp::Resize => "resize",
+        WindowOp::Move => "move",
+        WindowOp::Maximize => "maximize",
+        WindowOp::List => "list",
+    };
+    let win_label = if !resolved.title.is_empty() {
+        preview_text(&resolved.title, 28)
+    } else if !resolved.app_id.is_empty() {
+        resolved.app_id.clone()
+    } else {
+        format!("#{}", resolved.id)
+    };
+    state.emit_event(AgentEventKind::Window {
+        action: action_name.into(),
+        detail: win_label,
+    });
     pump_for(
         Duration::from_millis(12),
         display,
@@ -1007,9 +1434,16 @@ fn handle_window_action(
         state,
         last_frame_tick,
     );
-    match result {
-        Ok(data) => DaemonResponse::Ok { data },
-        Err(err) => err_resp(err),
+    match fallback_win {
+        Some(win) => {
+            let updated = state.resolve_window(Some(resolved.id), None).unwrap_or(win);
+            DaemonResponse::Ok {
+                data: json!({"ok": true, "window": updated}),
+            }
+        }
+        None => DaemonResponse::Ok {
+            data: json!({"ok": true, "closed": resolved.id}),
+        },
     }
 }
 
@@ -1024,27 +1458,48 @@ fn handle_pointer(
     window_query: Option<&str>,
     button: u8,
     count: u32,
-    hover_ms: u64,
-    hold_ms: u64,
+    hover_ms: Option<u64>,
+    hold_ms: Option<u64>,
     duration_ms: u64,
     scroll_dx: i32,
     scroll_dy: i32,
     modifiers: &[String],
+    pace: InputPace,
+    region: Option<Rect>,
     check_change: bool,
     expect_change: bool,
     settle_ms: u64,
+    after: AfterAction,
+    crop_pad: u32,
+    grid: u32,
+    config: &DaemonConfig,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
+    let fast = pace == InputPace::Fast;
+    let resolved_hover = hover_ms.unwrap_or(if fast { 0 } else { 40 }).min(500);
+    let resolved_hold = hold_ms.unwrap_or(if fast { 8 } else { 50 }).clamp(5, 500);
+    let focus_pump_ms = if fast { 4 } else { 15 };
+    let mod_pump_ms = if fast { 4 } else { 12 };
+    let release_pump_ms = if fast { 2 } else { 8 };
+    let multi_click_gap_ms = if fast { 20 } else { 50 };
+    let scroll_pump_ms = if fast { 8 } else { 20 };
+
+    if let Some(r) = region
+        && let Err(err) = validate_screen_region(r, state)
+    {
+        return err_resp(err);
+    }
+
     let origin = if window_id.is_some() || window_query.is_some() {
         match state.resolve_window(window_id, window_query) {
             Ok(w) => {
                 if state.focused_window_id != Some(w.id) {
                     let _ = state.focus_window_by_id(w.id);
                     pump_for(
-                        Duration::from_millis(15),
+                        Duration::from_millis(focus_pump_ms),
                         display,
                         wl_listener,
                         state,
@@ -1067,12 +1522,7 @@ fn handle_pointer(
         }
     }
 
-    let before = if check_change || expect_change {
-        state.render_rgba(None).ok()
-    } else {
-        None
-    };
-
+    let want_diff = check_change || expect_change || after != AfterAction::None;
     let cur_x = state.pointer_pos.x.round() as i32;
     let cur_y = state.pointer_pos.y.round() as i32;
     let sx = x.map(|v| v + origin.0).unwrap_or(cur_x);
@@ -1083,7 +1533,7 @@ fn handle_pointer(
             state.send_evdev(mc, true);
         }
         pump_for(
-            Duration::from_millis(12),
+            Duration::from_millis(mod_pump_ms),
             display,
             wl_listener,
             state,
@@ -1091,12 +1541,24 @@ fn handle_pointer(
         );
     }
 
+    // For Move and Scroll, capture baseline before moving/scrolling.
+    // For Click and Drag, capture baseline AFTER hover settles so hover
+    // highlights do not falsely trigger expect_change or bloat changed_box.
+    let popups_before = state.list_popups().len();
+    let mut before: Option<crate::state::RenderedFrame> = None;
+    let mut before_gen = state.frame_gen;
+
     let outcome: Result<serde_json::Value> = (|| match action {
         PointerOp::Move => {
+            if want_diff {
+                before = state.render_rgba(None).ok();
+                before_gen = state.frame_gen;
+            }
             move_pointer_with_hover(
                 (cur_x, cur_y),
                 (sx, sy),
-                hover_ms.max(25),
+                resolved_hover,
+                fast,
                 display,
                 wl_listener,
                 state,
@@ -1109,18 +1571,29 @@ fn handle_pointer(
             move_pointer_with_hover(
                 (cur_x, cur_y),
                 (sx, sy),
-                hover_ms,
+                resolved_hover,
+                fast,
                 display,
                 wl_listener,
                 state,
                 last_frame_tick,
             );
+            if want_diff {
+                before = state.render_rgba(None).ok();
+                before_gen = state.frame_gen;
+            }
             state.last_click_pos = Some([sx, sy]);
             let clicks = count.clamp(1, 5);
+            state.emit_event(AgentEventKind::Click {
+                x: sx,
+                y: sy,
+                button,
+                count: clicks,
+            });
             for i in 0..clicks {
                 state.pointer_button(btn, true);
                 pump_for(
-                    Duration::from_millis(hold_ms.clamp(5, 500)),
+                    Duration::from_millis(resolved_hold),
                     display,
                     wl_listener,
                     state,
@@ -1128,7 +1601,7 @@ fn handle_pointer(
                 );
                 state.pointer_button(btn, false);
                 pump_for(
-                    Duration::from_millis(8),
+                    Duration::from_millis(release_pump_ms),
                     display,
                     wl_listener,
                     state,
@@ -1136,7 +1609,7 @@ fn handle_pointer(
                 );
                 if i + 1 < clicks {
                     pump_for(
-                        Duration::from_millis(50),
+                        Duration::from_millis(multi_click_gap_ms),
                         display,
                         wl_listener,
                         state,
@@ -1154,9 +1627,9 @@ fn handle_pointer(
             let ex = tx + origin.0;
             let ey = ty + origin.1;
             state.pointer_move(sx as f64, sy as f64);
-            if hover_ms > 0 {
+            if resolved_hover > 0 {
                 pump_for(
-                    Duration::from_millis(hover_ms.min(500)),
+                    Duration::from_millis(resolved_hover),
                     display,
                     wl_listener,
                     state,
@@ -1165,7 +1638,18 @@ fn handle_pointer(
             } else {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
             }
+            if want_diff {
+                before = state.render_rgba(None).ok();
+                before_gen = state.frame_gen;
+            }
             state.pointer_button(btn, true);
+            state.emit_event(AgentEventKind::DragStart {
+                x: sx,
+                y: sy,
+                to_x: ex,
+                to_y: ey,
+                button,
+            });
             pump_wayland(display, wl_listener, state, last_frame_tick);
 
             let steps = (duration_ms / 10).clamp(4, 100) as usize;
@@ -1178,15 +1662,30 @@ fn handle_pointer(
                 pump_for(step_delay, display, wl_listener, state, last_frame_tick);
             }
             state.pointer_button(btn, false);
+            state.emit_event(AgentEventKind::DragEnd {
+                from: [sx, sy],
+                to: [ex, ey],
+                button,
+            });
             pump_wayland(display, wl_listener, state, last_frame_tick);
             Ok(json!({"ok": true, "from": [sx, sy], "to": [ex, ey], "button": button}))
         }
         PointerOp::Scroll => {
+            if want_diff {
+                before = state.render_rgba(None).ok();
+                before_gen = state.frame_gen;
+            }
             state.pointer_move(sx as f64, sy as f64);
             pump_wayland(display, wl_listener, state, last_frame_tick);
             state.pointer_scroll(scroll_dx, scroll_dy);
+            state.emit_event(AgentEventKind::Scroll {
+                x: sx,
+                y: sy,
+                dx: scroll_dx,
+                dy: scroll_dy,
+            });
             pump_for(
-                Duration::from_millis(20),
+                Duration::from_millis(scroll_pump_ms),
                 display,
                 wl_listener,
                 state,
@@ -1206,9 +1705,16 @@ fn handle_pointer(
     finish_with_change_check(
         outcome,
         before,
+        before_gen,
+        popups_before,
+        region,
         check_change,
         expect_change,
         settle_ms,
+        after,
+        crop_pad,
+        grid,
+        config,
         display,
         wl_listener,
         state,
@@ -1220,67 +1726,307 @@ fn handle_pointer(
 fn finish_with_change_check(
     outcome: Result<serde_json::Value>,
     before: Option<crate::state::RenderedFrame>,
+    before_gen: u64,
+    popups_before: usize,
+    region: Option<Rect>,
     check_change: bool,
     expect_change: bool,
     settle_ms: u64,
+    after: AfterAction,
+    crop_pad: u32,
+    grid: u32,
+    config: &DaemonConfig,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
+    const DIFF_CHANNEL_TOL: u8 = 4;
+
     let mut data = match outcome {
         Ok(d) => d,
         Err(err) => return err_resp(err),
     };
-    if !(check_change || expect_change) {
-        return DaemonResponse::Ok { data };
+    let want_diff = check_change || expect_change || after != AfterAction::None;
+    let mut changed_stats: Option<capture::DiffStats> = None;
+
+    // Immediately deliver pending wl_surface.frame callbacks so clients start
+    // painting their post-action frame at t=0ms instead of waiting for a 16ms tick.
+    if want_diff {
+        flush_frame_callbacks_now(display, wl_listener, state, last_frame_tick);
     }
-    let Some(base) = before else {
-        return DaemonResponse::Ok { data };
-    };
-    let deadline = Instant::now() + Duration::from_millis(settle_ms.clamp(20, 3000));
-    let mut changed_box = None;
-    let mut last_checked_gen = 0u64;
-    loop {
-        pump_wayland(display, wl_listener, state, last_frame_tick);
-        if state.has_screen_changed_since(last_checked_gen) {
-            let cur_gen = state.frame_gen;
-            if let Ok(after) = state.render_screen_cached()
-                && let Some(bbox) =
-                    capture::diff_rgba_bbox(&base.rgba, after, base.width, base.height)
-            {
-                changed_box = Some(bbox);
+
+    if want_diff && let Some(base) = before {
+        let base_cropped = match region {
+            Some(r) => match crop_rgba_region(&base.rgba, base.width, base.height, r) {
+                Ok(buf) => Some((buf, r)),
+                Err(err) => return err_resp(err),
+            },
+            None => None,
+        };
+        let compute_diff = |cur_after: &[u8]| -> Option<capture::DiffStats> {
+            if let Some((ref base_crop, r)) = base_cropped {
+                crop_rgba_region(cur_after, base.width, base.height, r)
+                    .ok()
+                    .and_then(|after_crop| {
+                        capture::diff_rgba_stats(
+                            base_crop,
+                            &after_crop,
+                            r.width,
+                            r.height,
+                            DIFF_CHANNEL_TOL,
+                        )
+                    })
+                    .map(|mut s| {
+                        s.bbox[0] += r.x as u32;
+                        s.bbox[1] += r.y as u32;
+                        s
+                    })
+            } else {
+                capture::diff_rgba_stats(
+                    &base.rgba,
+                    cur_after,
+                    base.width,
+                    base.height,
+                    DIFF_CHANNEL_TOL,
+                )
+            }
+        };
+
+        let effective_settle = if check_change || expect_change || after == AfterAction::ChangedCrop
+        {
+            settle_ms.clamp(20, 3000)
+        } else {
+            settle_ms.clamp(20, 450)
+        };
+        let deadline = Instant::now() + Duration::from_millis(effective_settle);
+        let mut last_checked_gen = if state.frame_gen == before_gen {
+            before_gen
+        } else {
+            0
+        };
+        loop {
+            pump_wayland(display, wl_listener, state, last_frame_tick);
+            if state.has_screen_changed_since(last_checked_gen) {
+                let cur_gen = state.frame_gen;
+                if let Ok(cur_after) = state.render_screen_cached()
+                    && let Some(stats) = compute_diff(cur_after)
+                {
+                    changed_stats = Some(stats);
+                    last_checked_gen = cur_gen;
+                    break;
+                }
+                last_checked_gen = cur_gen;
+            }
+            let now = Instant::now();
+            if now >= deadline {
                 break;
             }
-            last_checked_gen = cur_gen;
+            wait_wayland_or_timeout(
+                display,
+                wl_listener,
+                None,
+                deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(16)),
+                last_frame_tick,
+                !state.windows.is_empty(),
+            );
         }
-        let now = Instant::now();
-        if now >= deadline {
-            break;
+
+        // When capturing an `after` image, wait one brief quiet window after the
+        // first frame commit so multi-frame popups and dialogs finish painting
+        // instead of capturing an intermediate highlight frame.
+        if after != AfterAction::None && changed_stats.is_some() {
+            let quiet_target = Duration::from_millis(32);
+            let grace_deadline = Instant::now() + Duration::from_millis(64);
+            let mut quiet_since = Instant::now();
+            let mut seen_gen = last_checked_gen;
+            while Instant::now() < grace_deadline {
+                pump_wayland(display, wl_listener, state, last_frame_tick);
+                if state.has_screen_changed_since(seen_gen) {
+                    seen_gen = state.frame_gen;
+                    quiet_since = Instant::now();
+                }
+                if quiet_since.elapsed() >= quiet_target {
+                    break;
+                }
+                let rem = grace_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(quiet_target.saturating_sub(quiet_since.elapsed()))
+                    .min(Duration::from_millis(16));
+                wait_wayland_or_timeout(
+                    display,
+                    wl_listener,
+                    None,
+                    rem,
+                    last_frame_tick,
+                    !state.windows.is_empty(),
+                );
+            }
+            if let Ok(settled_after) = state.render_screen_cached()
+                && let Some(settled_stats) = compute_diff(settled_after)
+            {
+                changed_stats = Some(settled_stats);
+            }
         }
-        wait_wayland_or_timeout(
+
+        if expect_change && changed_stats.is_none() {
+            return err_resp(Error::NoChange(
+                "action produced no visible screen change".into(),
+            ));
+        }
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("changed".into(), json!(changed_stats.is_some()));
+            if let Some(stats) = changed_stats {
+                obj.insert("changed_box".into(), json!(stats.bbox));
+                obj.insert("changed_pct".into(), json!(stats.changed_pct));
+                state.emit_event(AgentEventKind::ScreenChange {
+                    changed_box: stats.bbox,
+                    changed_pct: stats.changed_pct,
+                });
+            }
+        }
+    } else if after != AfterAction::None {
+        // Give the client a brief frame to paint before capturing full/thumbnail.
+        pump_for(
+            Duration::from_millis(20),
             display,
             wl_listener,
-            None,
-            deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(16)),
+            state,
             last_frame_tick,
-            !state.windows.is_empty(),
         );
     }
-    if expect_change && changed_box.is_none() {
-        return err_resp(Error::NoChange(
-            "action produced no visible screen change".into(),
-        ));
-    }
-    if let Some(obj) = data.as_object_mut() {
-        obj.insert("changed".into(), json!(changed_box.is_some()));
-        if let Some(bbox) = changed_box {
-            obj.insert("changed_box".into(), json!(bbox));
+
+    let popups_after = state.list_popups();
+    let popup_delta = popups_after.len() as i64 - popups_before as i64;
+    if popup_delta != 0 {
+        let latest_rect = popups_after.last().map(|p| Rect {
+            x: p.x,
+            y: p.y,
+            width: p.width,
+            height: p.height,
+        });
+        state.emit_event(AgentEventKind::Popup {
+            delta: popup_delta,
+            rect: latest_rect,
+        });
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("popup_delta".into(), json!(popup_delta));
         }
     }
-    DaemonResponse::Ok { data }
+    if !popups_after.is_empty()
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert("popup_count".into(), json!(popups_after.len()));
+        obj.insert("popups".into(), json!(popups_after));
+    }
+
+    if after == AfterAction::None {
+        return DaemonResponse::Ok { data };
+    }
+
+    let rendered = match state.render_rgba(None) {
+        Ok(f) => f,
+        Err(err) => return err_resp(err),
+    };
+
+    let (crop_rect, scale) = match after {
+        AfterAction::None => unreachable!(),
+        AfterAction::ChangedCrop => {
+            let Some(stats) = changed_stats else {
+                return DaemonResponse::Ok { data };
+            };
+            let [bx, by, bw, bh] = stats.bbox;
+            let pad = crop_pad.min(200);
+            let x0 = bx.saturating_sub(pad);
+            let y0 = by.saturating_sub(pad);
+            let x1 = bx
+                .saturating_add(bw)
+                .saturating_add(pad)
+                .min(rendered.width);
+            let y1 = by
+                .saturating_add(bh)
+                .saturating_add(pad)
+                .min(rendered.height);
+            let rect = Rect {
+                x: x0 as i32,
+                y: y0 as i32,
+                width: x1.saturating_sub(x0).max(1),
+                height: y1.saturating_sub(y0).max(1),
+            };
+            (Some(rect), 1.0f32)
+        }
+        AfterAction::Full => (None, 1.0f32),
+        AfterAction::Thumbnail => (None, 0.5f32),
+    };
+
+    let pointer_xy = [
+        state.pointer_pos.x.round() as i32,
+        state.pointer_pos.y.round() as i32,
+    ];
+    let crop_origin = crop_rect.map(|r| [r.x, r.y]).unwrap_or([0, 0]);
+    let cursor_overlay = Some(capture::CursorOverlay {
+        x: pointer_xy[0] - crop_origin[0],
+        y: pointer_xy[1] - crop_origin[1],
+        label_x: pointer_xy[0],
+        label_y: pointer_xy[1],
+    });
+
+    let after_quality = if after == AfterAction::Thumbnail {
+        70
+    } else {
+        75
+    };
+    let after_grid = if (scale - 1.0).abs() < f32::EPSILON {
+        grid
+    } else {
+        0
+    };
+    let encoded = match capture::process_rgba(
+        rendered.rgba,
+        rendered.width,
+        rendered.height,
+        crop_rect,
+        scale,
+        ImageFormat::Jpeg,
+        after_quality,
+        after_grid,
+        None,
+        cursor_overlay,
+    ) {
+        Ok(enc) => enc,
+        Err(err) => return err_resp(err),
+    };
+
+    let save_name = next_auto_shot_name(state, config, ImageFormat::Jpeg);
+    let out_path = config.paths.shots.join(&save_name);
+    let saved = if fs::write(&out_path, &encoded.bytes).is_ok() {
+        Some(out_path.display().to_string())
+    } else {
+        None
+    };
+
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("pointer".into(), json!(pointer_xy));
+        obj.insert("frame_age_ms".into(), json!(state.frame_age_ms()));
+        obj.insert("shot_width".into(), json!(encoded.width));
+        obj.insert("shot_height".into(), json!(encoded.height));
+        obj.insert("shot_bytes".into(), json!(encoded.bytes.len()));
+        if let Some(r) = crop_rect {
+            obj.insert("crop_rect".into(), json!([r.x, r.y, r.width, r.height]));
+        }
+        if let Some(p) = saved {
+            obj.insert("shot_path".into(), json!(p));
+        }
+    }
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&encoded.bytes);
+    DaemonResponse::Batch {
+        data,
+        image_base64: Some(b64),
+        mime: Some(ImageFormat::Jpeg.mime().to_string()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1289,13 +2035,21 @@ fn handle_keyboard(
     text: Option<&str>,
     key: Option<&str>,
     combo: Option<&str>,
+    x: Option<i32>,
+    y: Option<i32>,
     window_id: Option<u64>,
     window_query: Option<&str>,
     delay_ms: u64,
     method: Option<&str>,
+    pace: InputPace,
+    region: Option<Rect>,
     check_change: bool,
     expect_change: bool,
     settle_ms: u64,
+    after: AfterAction,
+    crop_pad: u32,
+    grid: u32,
+    config: &DaemonConfig,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -1308,39 +2062,85 @@ fn handle_keyboard(
             "unknown type method '{m}' (expected auto, keys, or paste)"
         )));
     }
-    let before = if check_change || expect_change {
-        state.render_rgba(None).ok()
-    } else {
-        None
-    };
-    if window_id.is_some() || window_query.is_some() {
+    if let Some(r) = region
+        && let Err(err) = validate_screen_region(r, state)
+    {
+        return err_resp(err);
+    }
+
+    let fast = pace == InputPace::Fast;
+    let focus_pump_ms = if fast { 4 } else { 15 };
+    let shift_pump_ms = if fast { 1 } else { 4 };
+    let paste_clip_ms = if fast { 4 } else { 12 };
+    let paste_mod_ms = if fast { 4 } else { 12 };
+    let paste_hold_ms = if fast { 8 } else { 20 };
+    let paste_rel_ms = if fast { 4 } else { 8 };
+    let paste_after_ms = if fast { 8 } else { 20 };
+    let tap_shift_ms = if fast { 2 } else { 8 };
+    let tap_after_ms = if fast { 4 } else { 12 };
+    let hk_mod_ms = if fast { 4 } else { 20 };
+    let hk_hold_ms = if fast { 10 } else { 30 };
+    let hk_rel_ms = if fast { 4 } else { 12 };
+    let hk_after_ms = if fast { 4 } else { 12 };
+
+    let origin = if window_id.is_some() || window_query.is_some() {
         match state.resolve_window(window_id, window_query) {
             Ok(w) => {
                 if state.focused_window_id != Some(w.id) {
                     let _ = state.focus_window_by_id(w.id);
                     pump_for(
-                        Duration::from_millis(15),
+                        Duration::from_millis(focus_pump_ms),
                         display,
                         wl_listener,
                         state,
                         last_frame_tick,
                     );
                 }
+                (w.x, w.y)
             }
             Err(err) => return err_resp(err),
         }
-    } else if state.focused_window_id.is_none()
-        && let Some(first_id) = state.windows.last().map(|w| w.id)
-    {
-        let _ = state.focus_window_by_id(first_id);
-        pump_for(
-            Duration::from_millis(15),
+    } else {
+        if state.focused_window_id.is_none()
+            && let Some(first_id) = state.windows.last().map(|w| w.id)
+        {
+            let _ = state.focus_window_by_id(first_id);
+            pump_for(
+                Duration::from_millis(focus_pump_ms),
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
+        }
+        (0, 0)
+    };
+
+    // Optional pre-keyboard pointer targeting for pointer-routed apps.
+    if let (Some(px), Some(py)) = (x, y) {
+        let cur_x = state.pointer_pos.x.round() as i32;
+        let cur_y = state.pointer_pos.y.round() as i32;
+        let hover_dwell = if fast { 0 } else { 25 };
+        move_pointer_with_hover(
+            (cur_x, cur_y),
+            (px + origin.0, py + origin.1),
+            hover_dwell,
+            fast,
             display,
             wl_listener,
             state,
             last_frame_tick,
         );
     }
+
+    let popups_before = state.list_popups().len();
+    let want_diff = check_change || expect_change || after != AfterAction::None;
+    let before = if want_diff {
+        state.render_rgba(None).ok()
+    } else {
+        None
+    };
+    let before_gen = state.frame_gen;
 
     let delay = Duration::from_millis(delay_ms.clamp(1, 250));
     let outcome: Result<serde_json::Value> = (|| match action {
@@ -1352,13 +2152,18 @@ fn handle_keyboard(
             let use_paste = match method.unwrap_or("auto") {
                 "paste" => true,
                 "keys" => false,
-                _ => !text.is_ascii() || text.len() > 2048,
+                _ => !text.is_ascii() || text.len() > 128,
             };
+            state.emit_event(AgentEventKind::Type {
+                summary: preview_text(text, 32),
+                chars: text.chars().count(),
+                method: if use_paste { "paste" } else { "keys" }.into(),
+            });
             if use_paste {
                 let v_code = keys::lookup_char('v').map(|kp| kp.evdev).unwrap_or(47);
                 state.set_clipboard(text.to_string());
                 pump_for(
-                    Duration::from_millis(12),
+                    Duration::from_millis(paste_clip_ms),
                     display,
                     wl_listener,
                     state,
@@ -1366,7 +2171,7 @@ fn handle_keyboard(
                 );
                 state.send_evdev(keys::EVDEV_LEFTCTRL, true);
                 pump_for(
-                    Duration::from_millis(12),
+                    Duration::from_millis(paste_mod_ms),
                     display,
                     wl_listener,
                     state,
@@ -1374,7 +2179,7 @@ fn handle_keyboard(
                 );
                 state.send_evdev(v_code, true);
                 pump_for(
-                    Duration::from_millis(20),
+                    Duration::from_millis(paste_hold_ms),
                     display,
                     wl_listener,
                     state,
@@ -1382,7 +2187,7 @@ fn handle_keyboard(
                 );
                 state.send_evdev(v_code, false);
                 pump_for(
-                    Duration::from_millis(8),
+                    Duration::from_millis(paste_rel_ms),
                     display,
                     wl_listener,
                     state,
@@ -1390,7 +2195,7 @@ fn handle_keyboard(
                 );
                 state.send_evdev(keys::EVDEV_LEFTCTRL, false);
                 pump_for(
-                    Duration::from_millis(20),
+                    Duration::from_millis(paste_after_ms),
                     display,
                     wl_listener,
                     state,
@@ -1412,7 +2217,7 @@ fn handle_keyboard(
                     state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
                     shift_held = true;
                     pump_for(
-                        Duration::from_millis(4),
+                        Duration::from_millis(shift_pump_ms),
                         display,
                         wl_listener,
                         state,
@@ -1422,7 +2227,7 @@ fn handle_keyboard(
                     state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
                     shift_held = false;
                     pump_for(
-                        Duration::from_millis(4),
+                        Duration::from_millis(shift_pump_ms),
                         display,
                         wl_listener,
                         state,
@@ -1437,7 +2242,7 @@ fn handle_keyboard(
             if shift_held {
                 state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
                 pump_for(
-                    Duration::from_millis(4),
+                    Duration::from_millis(shift_pump_ms),
                     display,
                     wl_listener,
                     state,
@@ -1449,10 +2254,14 @@ fn handle_keyboard(
         KeyOp::Tap => {
             let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
             let kp = keys::lookup_key(name)?;
+            state.emit_event(AgentEventKind::Key {
+                action: "key".into(),
+                label: name.to_string(),
+            });
             if kp.shift {
                 state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
                 pump_for(
-                    Duration::from_millis(8),
+                    Duration::from_millis(tap_shift_ms),
                     display,
                     wl_listener,
                     state,
@@ -1464,7 +2273,7 @@ fn handle_keyboard(
             state.send_evdev(kp.evdev, false);
             if kp.shift {
                 pump_for(
-                    Duration::from_millis(8),
+                    Duration::from_millis(tap_shift_ms),
                     display,
                     wl_listener,
                     state,
@@ -1473,7 +2282,7 @@ fn handle_keyboard(
                 state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
             }
             pump_for(
-                Duration::from_millis(12),
+                Duration::from_millis(tap_after_ms),
                 display,
                 wl_listener,
                 state,
@@ -1484,6 +2293,10 @@ fn handle_keyboard(
         KeyOp::Down => {
             let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
             let kp = keys::lookup_key(name)?;
+            state.emit_event(AgentEventKind::Key {
+                action: "down".into(),
+                label: name.to_string(),
+            });
             state.send_evdev(kp.evdev, true);
             pump_wayland(display, wl_listener, state, last_frame_tick);
             Ok(json!({"ok": true, "key": name, "state": "down"}))
@@ -1491,6 +2304,10 @@ fn handle_keyboard(
         KeyOp::Up => {
             let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
             let kp = keys::lookup_key(name)?;
+            state.emit_event(AgentEventKind::Key {
+                action: "up".into(),
+                label: name.to_string(),
+            });
             state.send_evdev(kp.evdev, false);
             pump_wayland(display, wl_listener, state, last_frame_tick);
             Ok(json!({"ok": true, "key": name, "state": "up"}))
@@ -1498,6 +2315,9 @@ fn handle_keyboard(
         KeyOp::Hotkey => {
             let raw = combo.ok_or_else(|| Error::InvalidArgument("combo is required".into()))?;
             let (mods, kp) = keys::parse_combo(raw)?;
+            state.emit_event(AgentEventKind::Hotkey {
+                combo: raw.to_string(),
+            });
             for &m in &mods {
                 state.send_evdev(m, true);
             }
@@ -1507,7 +2327,7 @@ fn handle_keyboard(
             // Flush and wait briefly so Wayland clients apply wl_keyboard.modifiers
             // with an earlier timestamp before receiving the main key press.
             pump_for(
-                Duration::from_millis(12),
+                Duration::from_millis(hk_mod_ms),
                 display,
                 wl_listener,
                 state,
@@ -1515,7 +2335,7 @@ fn handle_keyboard(
             );
             state.send_evdev(kp.evdev, true);
             pump_for(
-                Duration::from_millis(25),
+                Duration::from_millis(hk_hold_ms),
                 display,
                 wl_listener,
                 state,
@@ -1523,7 +2343,7 @@ fn handle_keyboard(
             );
             state.send_evdev(kp.evdev, false);
             pump_for(
-                Duration::from_millis(12),
+                Duration::from_millis(hk_rel_ms),
                 display,
                 wl_listener,
                 state,
@@ -1536,7 +2356,7 @@ fn handle_keyboard(
                 state.send_evdev(m, false);
             }
             pump_for(
-                Duration::from_millis(12),
+                Duration::from_millis(hk_after_ms),
                 display,
                 wl_listener,
                 state,
@@ -1546,6 +2366,10 @@ fn handle_keyboard(
         }
         KeyOp::ReleaseAll => {
             let released = state.release_all_keys();
+            state.emit_event(AgentEventKind::Key {
+                action: "release".into(),
+                label: format!("{released} keys"),
+            });
             pump_wayland(display, wl_listener, state, last_frame_tick);
             Ok(json!({"ok": true, "released": released}))
         }
@@ -1554,9 +2378,16 @@ fn handle_keyboard(
     finish_with_change_check(
         outcome,
         before,
+        before_gen,
+        popups_before,
+        region,
         check_change,
         expect_change,
         settle_ms,
+        after,
+        crop_pad,
+        grid,
+        config,
         display,
         wl_listener,
         state,
@@ -1652,6 +2483,10 @@ fn handle_exec(
         Ok(p) => p,
         Err(err) => return err_resp(Error::Protocol(format!("current_exe failed: {err}"))),
     };
+    state.emit_event(AgentEventKind::Exec {
+        command: preview_text(&command, 48),
+        background,
+    });
     let spec = LaunchSpec {
         command,
         cwd,
@@ -1671,16 +2506,42 @@ fn handle_exec(
 
     if background {
         let existing_ids: Vec<u64> = state.list_windows().into_iter().map(|w| w.id).collect();
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.stdout(Stdio::null());
+        let err_path = if wait_window_ms > 0 {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let p = config.paths.work.join(format!("bg-{stamp}.err"));
+            match fs::File::create(&p) {
+                Ok(f) => {
+                    cmd.stderr(Stdio::from(f));
+                    Some(p)
+                }
+                Err(_) => {
+                    cmd.stderr(Stdio::null());
+                    None
+                }
+            }
+        } else {
+            cmd.stderr(Stdio::null());
+            None
+        };
         let child = match cmd.spawn() {
             Ok(c) => c,
-            Err(err) => return err_resp(Error::Sandbox(format!("spawn failed: {err}"))),
+            Err(err) => {
+                if let Some(ref p) = err_path {
+                    let _ = fs::remove_file(p);
+                }
+                return err_resp(Error::Sandbox(format!("spawn failed: {err}")));
+            }
         };
         let pid = child.id();
         state.bg_children.push(child);
 
         if wait_window_ms > 0 {
-            let deadline = Instant::now() + Duration::from_millis(wait_window_ms.min(15_000));
+            let mut deadline = Instant::now() + Duration::from_millis(wait_window_ms.min(15_000));
+            let mut exited_zero = false;
             while Instant::now() < deadline {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
                 let wins = state.list_windows();
@@ -1728,12 +2589,45 @@ fn handle_exec(
                             last_frame_tick,
                         );
                     }
+                    if let Some(ref p) = err_path {
+                        let _ = fs::remove_file(p);
+                    }
                     let updated = state
                         .resolve_window(Some(new_win.id), None)
                         .unwrap_or(new_win);
                     return DaemonResponse::Ok {
                         data: json!({"ok": true, "pid": pid, "background": true, "window": updated}),
                     };
+                }
+                // Check if the spawned process already terminated before opening a window.
+                if !exited_zero
+                    && let Some(child) = state.bg_children.last_mut()
+                    && let Ok(Some(status)) = child.try_wait()
+                {
+                    state.bg_children.pop();
+                    let stderr_tail = err_path
+                        .as_ref()
+                        .and_then(|p| read_file_tail(p, 4096))
+                        .unwrap_or_default();
+                    if !status.success() {
+                        if let Some(ref p) = err_path {
+                            let _ = fs::remove_file(p);
+                        }
+                        let code = status.code().unwrap_or(1);
+                        let detail = if stderr_tail.trim().is_empty() {
+                            format!("background command exited immediately with code {code}")
+                        } else {
+                            format!(
+                                "background command exited with code {code}: {}",
+                                stderr_tail.trim()
+                            )
+                        };
+                        return err_resp(Error::Sandbox(detail));
+                    }
+                    // Exit 0 could be a wrapper that daemonized a GUI child; give it a brief
+                    // grace window instead of blocking for the full wait_window_ms.
+                    exited_zero = true;
+                    deadline = deadline.min(Instant::now() + Duration::from_millis(250));
                 }
                 let rem = deadline
                     .saturating_duration_since(Instant::now())
@@ -1747,6 +2641,22 @@ fn handle_exec(
                     !state.windows.is_empty(),
                 );
             }
+            if let Some(ref p) = err_path {
+                let _ = fs::remove_file(p);
+            }
+            if exited_zero {
+                return DaemonResponse::Ok {
+                    data: json!({
+                        "ok": true,
+                        "pid": pid,
+                        "background": true,
+                        "exited": true,
+                        "exit_code": 0,
+                    }),
+                };
+            }
+        } else if let Some(ref p) = err_path {
+            let _ = fs::remove_file(p);
         }
 
         return DaemonResponse::Ok {
@@ -1805,42 +2715,80 @@ fn handle_exec(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn move_pointer_with_hover(
     (cur_x, cur_y): (i32, i32),
     (sx, sy): (i32, i32),
     hover_ms: u64,
+    fast: bool,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) {
-    // Emit a subtle 1-pixel approach step when moving to a new coordinate so
+    let dwell = hover_ms.min(500);
+    // Emit a subtle 1-pixel approach step when dwelling on a new coordinate so
     // hover-triggered popup submenus register an explicit motion delta inside
-    // the target item before dwelling.
-    if cur_x != sx || cur_y != sy {
-        let ax = if cur_x < sx {
-            sx - 1
-        } else if cur_x > sx {
-            sx + 1
-        } else {
-            sx
+    // the target item. When hover_ms is 0, move directly without extra latency.
+    if dwell > 0 && (cur_x != sx || cur_y != sy) {
+        let dist = (sx - cur_x).abs() + (sy - cur_y).abs();
+        let approach_point = |step: i32| -> (i32, i32) {
+            let ax = if cur_x < sx {
+                (sx - step).max(cur_x)
+            } else if cur_x > sx {
+                (sx + step).min(cur_x)
+            } else {
+                sx
+            };
+            let ay = if cur_y < sy {
+                (sy - step).max(cur_y)
+            } else if cur_y > sy {
+                (sy + step).min(cur_y)
+            } else {
+                sy
+            };
+            if ax == sx && ay == sy {
+                ((sx - 1).max(0), sy)
+            } else {
+                (ax.max(0), ay.max(0))
+            }
         };
-        let ay = if ax == sx {
-            if cur_y < sy { sy - 1 } else { sy + 1 }
+
+        // On cross-panel jumps in compat mode, emit two frame-synced approach
+        // motions so hover-sensitive toolkits activate the target panel and
+        // arm the hovered control before button_down arrives.
+        if !fast && dist > 80 {
+            let (ax1, ay1) = approach_point(8);
+            state.pointer_move(ax1 as f64, ay1 as f64);
+            pump_for(
+                Duration::from_millis(12),
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
+            let (ax2, ay2) = approach_point(2);
+            state.pointer_move(ax2 as f64, ay2 as f64);
+            pump_for(
+                Duration::from_millis(16),
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
         } else {
-            sy
-        };
-        state.pointer_move(ax.max(0) as f64, ay.max(0) as f64);
-        pump_for(
-            Duration::from_millis(8),
-            display,
-            wl_listener,
-            state,
-            last_frame_tick,
-        );
+            let (ax, ay) = approach_point(if fast { 1 } else { 4 });
+            state.pointer_move(ax as f64, ay as f64);
+            pump_for(
+                Duration::from_millis(if fast { 2 } else { 16 }),
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
+        }
     }
     state.pointer_move(sx as f64, sy as f64);
-    let dwell = hover_ms.min(500);
     if dwell > 0 {
         pump_for(
             Duration::from_millis(dwell),
@@ -1894,6 +2842,7 @@ fn handle_wait(
     kind: WaitKind,
     window_id: Option<u64>,
     window_query: Option<&str>,
+    region: Option<Rect>,
     timeout_ms: u64,
     quiet_ms: u64,
     ms: u64,
@@ -1904,6 +2853,29 @@ fn handle_wait(
 ) -> DaemonResponse {
     let timeout = Duration::from_millis(timeout_ms.clamp(50, 120_000));
     let start = Instant::now();
+    let (wait_kind, wait_detail) = match kind {
+        WaitKind::Time => ("time", format!("{ms}ms")),
+        WaitKind::Window => (
+            "window",
+            window_query
+                .map(|q| preview_text(q, 24))
+                .or_else(|| window_id.map(|id| format!("#{id}")))
+                .unwrap_or_else(|| "any".into()),
+        ),
+        WaitKind::WindowGone => (
+            "window_gone",
+            window_query
+                .map(|q| preview_text(q, 24))
+                .or_else(|| window_id.map(|id| format!("#{id}")))
+                .unwrap_or_else(|| "any".into()),
+        ),
+        WaitKind::Stable => ("stable", format!("quiet {quiet_ms}ms")),
+        WaitKind::Change => ("change", format!("timeout {timeout_ms}ms")),
+    };
+    state.emit_event(AgentEventKind::Wait {
+        kind: wait_kind.into(),
+        detail: wait_detail,
+    });
     match kind {
         WaitKind::Time => {
             let wait = Duration::from_millis(ms.min(60_000));
@@ -1971,31 +2943,77 @@ fn handle_wait(
             ))
         }
         WaitKind::Stable => {
+            let target_id = if window_id.is_some() || window_query.is_some() {
+                match state.resolve_window(window_id, window_query) {
+                    Ok(w) => Some(w.id),
+                    Err(err) => return err_resp(err),
+                }
+            } else {
+                None
+            };
             let quiet = Duration::from_millis(quiet_ms.clamp(50, 10_000));
             let deadline = start + timeout;
+            flush_frame_callbacks_now(display, wl_listener, state, last_frame_tick);
+
+            // If called right after an input event before the client has committed
+            // any new frame, wait briefly for the post-input commit before starting
+            // the quiet timer so we don't declare "stable" on the pre-action frame.
+            let awaiting_post_input = !state.windows.is_empty()
+                && state
+                    .last_input_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+                && state.frame_gen == state.last_input_frame_gen;
+            if awaiting_post_input {
+                let post_input_gen = state.frame_gen;
+                let first_commit_deadline =
+                    deadline.min(Instant::now() + Duration::from_millis(500));
+                while Instant::now() < first_commit_deadline {
+                    pump_wayland(display, wl_listener, state, last_frame_tick);
+                    if state.frame_gen != post_input_gen {
+                        break;
+                    }
+                    let rem = first_commit_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(16));
+                    wait_wayland_or_timeout(display, wl_listener, None, rem, last_frame_tick, true);
+                }
+            }
+
             let mut prev_rgba: Vec<u8> = Vec::new();
             let mut have_prev = false;
+            let mut commits_seen = 0u64;
             let mut last_checked_gen = 0u64;
             let mut stable_since = Instant::now();
             while Instant::now() < deadline {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
                 if !have_prev || state.has_screen_changed_since(last_checked_gen) {
                     let cur_gen = state.frame_gen;
-                    if let Ok(cur_rgba) = state.render_screen_cached() {
-                        if have_prev && prev_rgba.as_slice() == cur_rgba {
-                            last_checked_gen = cur_gen;
-                        } else {
-                            prev_rgba.clear();
-                            prev_rgba.extend_from_slice(cur_rgba);
-                            have_prev = true;
-                            last_checked_gen = cur_gen;
-                            stable_since = Instant::now();
+                    if have_prev {
+                        commits_seen += 1;
+                    }
+                    match capture_scoped_rgba(state, target_id, region) {
+                        Ok((cur_rgba, _, _)) => {
+                            if have_prev && prev_rgba == cur_rgba {
+                                last_checked_gen = cur_gen;
+                            } else {
+                                prev_rgba = cur_rgba;
+                                have_prev = true;
+                                last_checked_gen = cur_gen;
+                                stable_since = Instant::now();
+                            }
                         }
+                        Err(err) => return err_resp(err),
                     }
                 }
                 if have_prev && stable_since.elapsed() >= quiet {
                     return DaemonResponse::Ok {
-                        data: json!({"ok": true, "stable": true, "elapsed_ms": start.elapsed().as_millis() as u64}),
+                        data: json!({
+                            "ok": true,
+                            "stable": true,
+                            "commits_seen": commits_seen,
+                            "frame_age_ms": state.frame_age_ms(),
+                            "elapsed_ms": start.elapsed().as_millis() as u64,
+                        }),
                     };
                 }
                 let now = Instant::now();
@@ -2015,8 +3033,16 @@ fn handle_wait(
             ))
         }
         WaitKind::Change => {
-            let base = match state.render_rgba(None) {
-                Ok(frame) => frame,
+            let target_id = if window_id.is_some() || window_query.is_some() {
+                match state.resolve_window(window_id, window_query) {
+                    Ok(w) => Some(w.id),
+                    Err(err) => return err_resp(err),
+                }
+            } else {
+                None
+            };
+            let (base_rgba, base_w, base_h) = match capture_scoped_rgba(state, target_id, region) {
+                Ok(v) => v,
                 Err(err) => return err_resp(err),
             };
             let mut last_checked_gen = state.frame_gen;
@@ -2025,18 +3051,34 @@ fn handle_wait(
                 pump_wayland(display, wl_listener, state, last_frame_tick);
                 if state.has_screen_changed_since(last_checked_gen) {
                     let cur_gen = state.frame_gen;
-                    if let Ok(after) = state.render_screen_cached()
-                        && let Some(bbox) =
-                            capture::diff_rgba_bbox(&base.rgba, after, base.width, base.height)
+                    if let Ok((after_rgba, aw, ah)) = capture_scoped_rgba(state, target_id, region)
                     {
-                        return DaemonResponse::Ok {
-                            data: json!({
-                                "ok": true,
-                                "changed": true,
-                                "changed_box": bbox,
-                                "elapsed_ms": start.elapsed().as_millis() as u64,
-                            }),
-                        };
+                        if aw != base_w || ah != base_h {
+                            return DaemonResponse::Ok {
+                                data: json!({
+                                    "ok": true,
+                                    "changed": true,
+                                    "changed_box": [0, 0, aw, ah],
+                                    "elapsed_ms": start.elapsed().as_millis() as u64,
+                                }),
+                            };
+                        }
+                        if let Some(mut bbox) =
+                            capture::diff_rgba_bbox(&base_rgba, &after_rgba, base_w, base_h)
+                        {
+                            if let Some(r) = region {
+                                bbox[0] += r.x as u32;
+                                bbox[1] += r.y as u32;
+                            }
+                            return DaemonResponse::Ok {
+                                data: json!({
+                                    "ok": true,
+                                    "changed": true,
+                                    "changed_box": bbox,
+                                    "elapsed_ms": start.elapsed().as_millis() as u64,
+                                }),
+                            };
+                        }
                     }
                     last_checked_gen = cur_gen;
                 }
@@ -2055,6 +3097,483 @@ fn handle_wait(
             err_resp(Error::Timeout(
                 "timed out waiting for screen to change".into(),
             ))
+        }
+    }
+}
+
+fn next_auto_shot_name(
+    state: &mut UnboxCompositor,
+    config: &DaemonConfig,
+    format: ImageFormat,
+) -> String {
+    state.shot_seq += 1;
+    let ext = match format {
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Png => "png",
+    };
+    let name = format!("shot-{:04}.{ext}", state.shot_seq);
+    if state.shot_seq > 64 {
+        let old = state.shot_seq - 64;
+        let _ = fs::remove_file(config.paths.shots.join(format!("shot-{old:04}.jpg")));
+        let _ = fs::remove_file(config.paths.shots.join(format!("shot-{old:04}.png")));
+    }
+    name
+}
+
+fn validate_screen_region(r: Rect, state: &UnboxCompositor) -> Result<()> {
+    let sw = state.resolution.width;
+    let sh = state.resolution.height;
+    if r.x < 0
+        || r.y < 0
+        || r.width == 0
+        || r.height == 0
+        || r.x as u32 + r.width > sw
+        || r.y as u32 + r.height > sh
+    {
+        return Err(Error::InvalidArgument(format!(
+            "region [{}, {}, {}, {}] outside screen {}x{}",
+            r.x, r.y, r.width, r.height, sw, sh
+        )));
+    }
+    Ok(())
+}
+
+fn crop_rgba_region(rgba: &[u8], src_w: u32, src_h: u32, r: Rect) -> Result<Vec<u8>> {
+    if r.x < 0
+        || r.y < 0
+        || r.width == 0
+        || r.height == 0
+        || r.x as u32 + r.width > src_w
+        || r.y as u32 + r.height > src_h
+    {
+        return Err(Error::InvalidArgument(format!(
+            "region [{}, {}, {}, {}] outside image {}x{}",
+            r.x, r.y, r.width, r.height, src_w, src_h
+        )));
+    }
+    let rx = r.x as usize;
+    let ry = r.y as usize;
+    let rw = r.width as usize;
+    let rh = r.height as usize;
+    let src_stride = src_w as usize * 4;
+    let dst_stride = rw * 4;
+    let mut out = Vec::with_capacity(dst_stride * rh);
+    for row in ry..ry + rh {
+        let start = row * src_stride + rx * 4;
+        out.extend_from_slice(&rgba[start..start + dst_stride]);
+    }
+    Ok(out)
+}
+
+fn capture_scoped_rgba(
+    state: &mut UnboxCompositor,
+    target_id: Option<u64>,
+    region: Option<Rect>,
+) -> Result<(Vec<u8>, u32, u32)> {
+    if target_id.is_none() && region.is_none() {
+        let w = state.resolution.width;
+        let h = state.resolution.height;
+        let buf = state.render_screen_cached()?.to_vec();
+        return Ok((buf, w, h));
+    }
+    let frame = state.render_rgba(target_id)?;
+    if let Some(r) = region {
+        let cropped = crop_rgba_region(&frame.rgba, frame.width, frame.height, r)?;
+        Ok((cropped, r.width, r.height))
+    } else {
+        Ok((frame.rgba, frame.width, frame.height))
+    }
+}
+
+fn read_file_tail(path: &Path, max_bytes: usize) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let start = bytes.len().saturating_sub(max_bytes);
+    Some(String::from_utf8_lossy(&bytes[start..]).into_owned())
+}
+
+fn preview_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (count, ch) in raw.chars().enumerate() {
+        let piece: Option<&str> = match ch {
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            c if c.is_control() => None,
+            _ => None,
+        };
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if let Some(esc) = piece {
+            out.push_str(esc);
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_hex_rgb(raw: &str) -> Result<[u8; 3]> {
+    let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::InvalidArgument(format!(
+            "invalid hex color '{raw}' (expected #RRGGBB)"
+        )));
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).map_err(|_| Error::InvalidArgument(raw.into()))?;
+    let g = u8::from_str_radix(&s[2..4], 16).map_err(|_| Error::InvalidArgument(raw.into()))?;
+    let b = u8::from_str_radix(&s[4..6], 16).map_err(|_| Error::InvalidArgument(raw.into()))?;
+    Ok([r, g, b])
+}
+
+fn handle_assert(
+    spec: &AssertSpec,
+    state: &mut UnboxCompositor,
+    config: &DaemonConfig,
+) -> DaemonResponse {
+    let assert_kind = match spec {
+        AssertSpec::PixelEquals { .. } => "pixel_equals",
+        AssertSpec::WindowExists { .. } => "window_exists",
+        AssertSpec::FileExists { .. } => "file_exists",
+    };
+    let resp = handle_assert_inner(spec, state, config);
+    state.emit_event(AgentEventKind::Assert {
+        kind: assert_kind.into(),
+        ok: !matches!(resp, DaemonResponse::Err { .. }),
+    });
+    resp
+}
+
+fn handle_assert_inner(
+    spec: &AssertSpec,
+    state: &mut UnboxCompositor,
+    config: &DaemonConfig,
+) -> DaemonResponse {
+    match spec {
+        AssertSpec::PixelEquals {
+            x,
+            y,
+            hex,
+            tolerance,
+            negate,
+        } => {
+            let expected = match parse_hex_rgb(hex) {
+                Ok(rgb) => rgb,
+                Err(err) => return err_resp(err),
+            };
+            let frame = match state.render_rgba(None) {
+                Ok(f) => f,
+                Err(err) => return err_resp(err),
+            };
+            let samples =
+                match capture::sample_rgba(&frame.rgba, frame.width, frame.height, &[[*x, *y]]) {
+                    Ok(s) => s,
+                    Err(err) => return err_resp(err),
+                };
+            let actual = &samples[0];
+            let tol = *tolerance;
+            let matches = actual.rgb[0].abs_diff(expected[0]) <= tol
+                && actual.rgb[1].abs_diff(expected[1]) <= tol
+                && actual.rgb[2].abs_diff(expected[2]) <= tol;
+            let expected_hex =
+                format!("#{:02X}{:02X}{:02X}", expected[0], expected[1], expected[2]);
+            let passed = if *negate { !matches } else { matches };
+            if !passed {
+                let msg = if *negate {
+                    format!(
+                        "pixel at [{x}, {y}] matched {expected_hex} (expected != {expected_hex}, tolerance {tol})"
+                    )
+                } else {
+                    format!(
+                        "pixel at [{x}, {y}] was {} (expected {expected_hex}, tolerance {tol})",
+                        actual.hex
+                    )
+                };
+                return err_resp(Error::AssertionFailed(msg));
+            }
+            DaemonResponse::Ok {
+                data: json!({
+                    "ok": true,
+                    "assert": "pixel_equals",
+                    "x": x,
+                    "y": y,
+                    "actual": actual.hex,
+                    "expected": expected_hex,
+                    "negate": negate,
+                }),
+            }
+        }
+        AssertSpec::WindowExists {
+            window_id,
+            query,
+            negate,
+        } => {
+            let found = if window_id.is_some() || query.is_some() {
+                state.resolve_window(*window_id, query.as_deref()).ok()
+            } else {
+                state.list_windows().into_iter().last()
+            };
+            let exists = found.is_some();
+            if exists == *negate {
+                let msg = if *negate {
+                    "expected no matching window, but one exists".to_string()
+                } else {
+                    "expected matching window to exist, but none was found".to_string()
+                };
+                return err_resp(Error::AssertionFailed(msg));
+            }
+            DaemonResponse::Ok {
+                data: json!({
+                    "ok": true,
+                    "assert": "window_exists",
+                    "exists": exists,
+                    "window": found,
+                }),
+            }
+        }
+        AssertSpec::FileExists {
+            name,
+            dir,
+            min_bytes,
+            negate,
+        } => {
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains('\0')
+            {
+                return err_resp(Error::InvalidArgument(
+                    "name must be a single filename with no path separators".into(),
+                ));
+            }
+            let dir_name = dir.as_deref().unwrap_or("out");
+            let base_dir = match dir_name {
+                "out" => &config.paths.out,
+                "in" => &config.paths.input,
+                "shots" => &config.paths.shots,
+                other => {
+                    return err_resp(Error::InvalidArgument(format!(
+                        "unknown file dir '{other}' (expected out, in, or shots)"
+                    )));
+                }
+            };
+            let path = base_dir.join(name);
+            let file_bytes = match fs::symlink_metadata(&path) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_file() => Some(m.len()),
+                _ => None,
+            };
+            let meets = file_bytes.is_some_and(|len| len >= *min_bytes);
+            let passed = if *negate { !meets } else { meets };
+            if !passed {
+                let msg = if *negate {
+                    format!("file '{name}' exists in {dir_name}/ (expected absent)")
+                } else if let Some(len) = file_bytes {
+                    format!("file '{name}' is {len} bytes (expected at least {min_bytes} bytes)")
+                } else {
+                    format!("file '{name}' does not exist in {dir_name}/")
+                };
+                return err_resp(Error::AssertionFailed(msg));
+            }
+            DaemonResponse::Ok {
+                data: json!({
+                    "ok": true,
+                    "assert": "file_exists",
+                    "name": name,
+                    "dir": dir_name,
+                    "exists": file_bytes.is_some(),
+                    "bytes": file_bytes.unwrap_or(0),
+                }),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_request_access(
+    reason: String,
+    net: bool,
+    mounts: Vec<MountSpec>,
+    config: &mut DaemonConfig,
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+) -> DaemonResponse {
+    if !net && mounts.is_empty() {
+        return err_resp(Error::InvalidArgument(
+            "request_access requires net=true and/or at least one mount".into(),
+        ));
+    }
+    let clean_reason = match access::sanitize_reason(&reason) {
+        Ok(r) => r,
+        Err(err) => return err_resp(err),
+    };
+    let validated =
+        match access::validate_requested_mounts(&config.host_home, &config.paths, &mounts) {
+            Ok(m) => m,
+            Err(err) => return err_resp(err),
+        };
+    let (need_net, need_mounts) = access::filter_new_capabilities(&config.policy, net, validated);
+    if !need_net && need_mounts.is_empty() {
+        return DaemonResponse::Ok {
+            data: json!({
+                "ok": true,
+                "approved": true,
+                "already_granted": true,
+                "decision": "already_granted",
+                "policy": config.policy,
+            }),
+        };
+    }
+
+    if let Some(last_denied) = state.last_access_denial {
+        let elapsed = last_denied.elapsed().as_secs();
+        if elapsed < access::DENIAL_COOLDOWN_SECS {
+            let wait = access::DENIAL_COOLDOWN_SECS - elapsed;
+            return err_resp(Error::InvalidArgument(format!(
+                "access request was recently denied; wait {wait}s before requesting again"
+            )));
+        }
+    }
+
+    if !access::has_host_display() {
+        return err_resp(Error::Protocol(
+            "cannot display interactive approval overlay because no host WAYLAND_DISPLAY or DISPLAY is available; start unbox with explicit --net/--ro/--cow/--rw flags instead".into(),
+        ));
+    }
+
+    let nonce = match access::generate_request_nonce() {
+        Ok(n) => n,
+        Err(err) => return err_resp(err),
+    };
+    let spec = AccessPromptSpec {
+        request_id: nonce.clone(),
+        session_id: config.session_id.clone(),
+        reason: clean_reason,
+        net: need_net,
+        mounts: need_mounts.clone(),
+        timeout_secs: access::PROMPT_TIMEOUT_SECS,
+    };
+    let spec_json = match serde_json::to_string(&spec) {
+        Ok(s) => s,
+        Err(err) => return err_resp(Error::Protocol(format!("encode prompt spec: {err}"))),
+    };
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => return err_resp(Error::Protocol(format!("current_exe failed: {err}"))),
+    };
+
+    state.emit_event(AgentEventKind::AccessRequest {
+        net: need_net,
+        mounts: need_mounts.len(),
+        decision: "pending".into(),
+    });
+
+    let mut child = match Command::new(exe)
+        .arg("internal-prompt")
+        .env(ENV_PROMPT_SPEC, spec_json)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return err_resp(Error::Protocol(format!(
+                "failed to launch host approval overlay: {err}"
+            )));
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let out_handle = thread::spawn(move || read_capped(stdout_pipe, 16 * 1024));
+
+    let deadline = Instant::now() + Duration::from_secs(access::PROMPT_TIMEOUT_SECS + 5);
+    let mut timed_out = false;
+    let status = loop {
+        pump_wayland(display, wl_listener, state, last_frame_tick);
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                wait_wayland_or_timeout(
+                    display,
+                    wl_listener,
+                    None,
+                    Duration::from_millis(25),
+                    last_frame_tick,
+                    !state.windows.is_empty(),
+                );
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let raw_out = out_handle.join().unwrap_or_default();
+    let decision = if timed_out {
+        AccessPromptDecision::Timeout
+    } else if status.is_some_and(|s| s.success()) {
+        match serde_json::from_str::<AccessPromptResult>(raw_out.trim()) {
+            Ok(res) if res.request_id == nonce => res.decision,
+            _ => AccessPromptDecision::Deny,
+        }
+    } else {
+        AccessPromptDecision::Deny
+    };
+
+    state.emit_event(AgentEventKind::AccessRequest {
+        net: need_net,
+        mounts: need_mounts.len(),
+        decision: decision.as_str().into(),
+    });
+
+    match decision {
+        AccessPromptDecision::Allow | AccessPromptDecision::AllowCow => {
+            let downgrade = decision == AccessPromptDecision::AllowCow;
+            let effective_mounts = access::apply_approved_access(
+                &mut config.policy,
+                need_net,
+                &need_mounts,
+                downgrade,
+            );
+            if let Some(base_dir) = config.paths.work.parent() {
+                let _ = crate::session::update_policy(base_dir, &config.policy);
+            }
+            DaemonResponse::Ok {
+                data: json!({
+                    "ok": true,
+                    "approved": true,
+                    "decision": decision.as_str(),
+                    "granted_net": need_net,
+                    "granted_mounts": effective_mounts,
+                    "applies_to": "next_exec",
+                    "policy": config.policy,
+                }),
+            }
+        }
+        AccessPromptDecision::Deny | AccessPromptDecision::Timeout => {
+            state.last_access_denial = Some(Instant::now());
+            DaemonResponse::Ok {
+                data: json!({
+                    "ok": true,
+                    "approved": false,
+                    "decision": decision.as_str(),
+                    "policy": config.policy,
+                }),
+            }
         }
     }
 }

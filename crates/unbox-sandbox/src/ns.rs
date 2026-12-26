@@ -175,7 +175,12 @@ fn run_pid1_child(
     .map_err(|err| Error::Sandbox(format!("mount newroot tmpfs failed: {err}")))?;
 
     // Check if the command invokes an installed Flatpak application.
-    let flatpak_launch = flatpak::resolve_command(&spec.command, &spec.policy.mounts);
+    let flatpak_launch = match flatpak::resolve_command_checked(&spec.command, &spec.policy.mounts)
+    {
+        flatpak::ResolveOutcome::NotFlatpak => None,
+        flatpak::ResolveOutcome::Resolved(fp) => Some(*fp),
+        flatpak::ResolveOutcome::Error(msg) => return Err(Error::Sandbox(msg)),
+    };
     let mounted_flatpak = if let Some(ref fp) = flatpak_launch {
         Some(flatpak::mount_rootfs(
             newroot,

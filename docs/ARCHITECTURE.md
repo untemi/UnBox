@@ -40,7 +40,7 @@ Host
       ├── User + Mount + PID + IPC + UTS (+ Net when --net is off) namespaces
       ├── pivot_root into clean tmpfs root (host / RO, host $HOME hidden)
       ├── /run/user/<uid>/wayland-0 -> host compositor Wayland socket
-      ├── /sandbox/in (RO) and /sandbox/out (RW)
+      ├── /sandbox/in (RO) and /sandbox/out (RW, persisted under <base>/out)
       ├── Declarative --ro / --cow (overlayfs) / --rw (+ write guards)
       ├── Landlock LSM + cBPF seccomp + RLIMITs + drop_all_caps
       └── PID 1 runs user command / GUI app
@@ -62,13 +62,51 @@ Host
   marks with a built-in bitmap font, and encodes PNG/JPEG using pure-Rust
   `image`.
 - **Input & windows**: Pointer and keyboard events go directly into Smithay's
-  `Seat`. Window metadata uses exact client PIDs from `SO_PEERCRED`.
+  `Seat` (supporting both `compat` and low-latency `fast` pacing profiles, plus
+  optional fused `after` crop/full/thumbnail capture). Window metadata uses
+  exact client PIDs from `SO_PEERCRED` and exposes live `PopupManager` popup
+  bounds alongside toplevel windows.
 - **Event loop & capture fast paths**: The daemon uses `rustix::event::poll`
   over its control socket, Wayland listener, and display fd, keeps RPC sockets
-  alive across calls, executes `batch` sequences natively in-process, caches
-  offscreen render targets behind a commit-dirty frame generation counter, and
-  uses fast PNG / single-pass RGBA-to-RGB JPEG encoding with edge-narrowing
-  framebuffer diffs.
+  alive across calls (retrying only pre-delivery stale socket resets, never
+  read timeouts), executes parameterized `batch` sequences natively in-process
+  (bypassing encode on intermediate unsaved screenshots and `no_image` probes),
+  caches offscreen render targets behind a commit-dirty frame generation
+  counter and full screenshot cache key, and uses fast PNG / single-pass
+  RGBA-to-RGB JPEG encoding with edge-narrowing framebuffer diffs.
+- **Live preview streaming and session registry**: `session.rs` maintains a
+  user-private (`0700`) session registry under `$XDG_RUNTIME_DIR/unbox-sessions`
+  (falling back to `/tmp/unbox-sessions-<uid>`) updated on start/stop with live
+  PID pruning so `unbox watch` / `unbox live` and `unbox sessions` discover
+  every running session across custom `--base` / `UNBOX_BASE` directories.
+  Each live `unbox mcp` process also acquires a non-blocking `flock` lease
+  (`mcp-owner.lock`) on its preferred base directory (`McpLease`); concurrent
+  MCP servers pointing at the same base automatically isolate under
+  `<base>/agents/mcp-<pid>` so parallel agents never hijack or stop each
+  other's sessions, while every isolated session still appears in `unbox watch`
+  and `unbox sessions`.
+  `watch.rs` upgrades `DaemonRequest::Subscribe` connections on `ctl.sock` into
+  non-blocking observers that receive delta-gated frames (zero render or work
+  while idle) and real-time `AgentEvent` telemetry without blocking or starving
+  MCP/CLI RPCs. Local watchers opt into double-buffered host-only shared-memory
+  streaming (`watch-fb-*.shm` mapped atomically via `unbox-sys::ShmWriter` /
+  `ShmReader`, bypassing JPEG/base64 encode and decode completely, with JPEG
+  fallback for non-SHM subscribers) and skip full-frame diff scans unless
+  Skydive follow-cam is active. The live viewer (`crates/unbox/src/watch/`)
+  opens a pure-Rust native Linux desktop GUI window (`winit` + `softbuffer` on
+  Wayland/X11) by default (with `--tui` Kitty/Sixel/24-bit half-block fallback),
+  blitting SHM RGBA viewports and kinetic overlays directly into the window
+  framebuffer with zero intermediate image allocations, alongside clickable
+  HUD/session picker overlays and the toggleable spring follow-cam ("Skydive
+  mode").
+- **Human-approved runtime access overlay**: `access.rs` validates runtime
+  `session {action: "request_access"}` proposals against hard-blocked
+  credential/system paths and canonicalizes symlinks before spawning
+  `unbox internal-prompt` (`crates/unbox/src/prompt.rs`) directly on the host
+  desktop (`WindowLevel::AlwaysOnTop`, 500ms arming cooldown, optional one-click
+  `Safe COW` downgrade, 128-bit nonce verification, 60s auto-deny). Approved
+  capabilities update the daemon's `SandboxPolicy` and take effect on the next
+  `exec` launch without restarting the compositor.
 - **No external binaries**: replaces `sway`, `grim`, `convert`, `import`,
   `xdotool`, `wl-copy`, `wl-paste`, and `xkbcli`.
 

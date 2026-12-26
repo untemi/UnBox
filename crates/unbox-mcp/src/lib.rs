@@ -5,6 +5,7 @@
 pub mod handlers;
 pub mod protocol;
 pub mod server;
+pub mod sessions;
 pub mod tools;
 
 pub use server::Server;

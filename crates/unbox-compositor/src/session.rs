@@ -1,25 +1,27 @@
 //! Host-side session lifecycle and daemon RPC client.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Pid, Signal, kill_process};
 use unbox_core::{
-    DaemonRequest, DaemonResponse, Error, Resolution, Result, SandboxPolicy, SessionPaths,
-    SessionState,
+    DaemonRequest, DaemonResponse, Error, RegisteredSession, Resolution, Result, SandboxPolicy,
+    SessionPaths, SessionState,
 };
 
 pub const ENV_DAEMON_CONFIG: &str = "UNBOX_DAEMON_CONFIG";
+pub const ENV_REGISTRY_DIR: &str = "UNBOX_REGISTRY_DIR";
 
 pub fn default_base() -> PathBuf {
     if let Some(custom) = std::env::var_os("UNBOX_BASE") {
@@ -29,6 +31,155 @@ pub fn default_base() -> PathBuf {
     PathBuf::from(format!("/tmp/unbox-{uid}"))
 }
 
+/// Directory storing user-private (`0700`) metadata files for every running
+/// UnBox session across the host.
+pub fn registry_dir() -> PathBuf {
+    if let Some(custom) = std::env::var_os(ENV_REGISTRY_DIR)
+        && !custom.is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() && p.is_dir() {
+            return p.join("unbox-sessions");
+        }
+    }
+    let uid = rustix::process::getuid().as_raw();
+    PathBuf::from(format!("/tmp/unbox-sessions-{uid}"))
+}
+
+/// Register a newly started session in the host-wide user-private registry.
+pub fn register_session(state: &SessionState) {
+    let dir = registry_dir();
+    let _ = register_session_in(&dir, state);
+}
+
+fn register_session_in(dir: &Path, state: &SessionState) -> Result<()> {
+    ensure_private_dir(dir)?;
+    let entry = RegisteredSession {
+        state: state.clone(),
+        started_at_ms: now_epoch_ms(),
+    };
+    let safe_id = sanitize_registry_filename(&state.session_id);
+    let path = dir.join(format!("{safe_id}.json"));
+    let tmp = dir.join(format!(".{safe_id}.{}.tmp", std::process::id()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|source| io_err(&tmp, source))?;
+    let bytes = serde_json::to_vec_pretty(&entry)
+        .map_err(|err| Error::Protocol(format!("encode registry entry: {err}")))?;
+    f.write_all(&bytes).map_err(|source| io_err(&tmp, source))?;
+    f.sync_all().map_err(|source| io_err(&tmp, source))?;
+    fs::rename(&tmp, &path).map_err(|source| io_err(&path, source))?;
+    Ok(())
+}
+
+/// Remove a session from the host-wide user-private registry.
+pub fn unregister_session(session_id: &str) {
+    let dir = registry_dir();
+    unregister_session_in(&dir, session_id);
+}
+
+fn unregister_session_in(dir: &Path, session_id: &str) {
+    let safe_id = sanitize_registry_filename(session_id);
+    let _ = fs::remove_file(dir.join(format!("{safe_id}.json")));
+}
+
+/// Discover all currently live UnBox sessions across the host, pruning any
+/// stale registry entries whose daemon PID is dead or socket is gone.
+pub fn discover_sessions(extra_bases: &[PathBuf]) -> Vec<RegisteredSession> {
+    let dir = registry_dir();
+    let mut bases = Vec::with_capacity(extra_bases.len() + 1);
+    bases.extend(extra_bases.iter().cloned());
+    bases.push(default_base());
+    discover_sessions_in(&dir, &bases)
+}
+
+fn discover_sessions_in(dir: &Path, fallback_bases: &[PathBuf]) -> Vec<RegisteredSession> {
+    let mut found: Vec<RegisteredSession> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_socks = std::collections::HashSet::new();
+
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let parsed = serde_json::from_slice::<RegisteredSession>(&bytes).or_else(|_| {
+                serde_json::from_slice::<SessionState>(&bytes).map(|state| RegisteredSession {
+                    state,
+                    started_at_ms: 0,
+                })
+            });
+            let Ok(reg) = parsed else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
+            if is_alive(&reg.state) && reg.state.paths.ctl_sock.exists() {
+                if seen_ids.insert(reg.state.session_id.clone())
+                    && seen_socks.insert(reg.state.paths.ctl_sock.clone())
+                {
+                    found.push(reg);
+                }
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    for base in fallback_bases {
+        if let Ok(Some(state)) = load(base)
+            && is_alive(&state)
+            && state.paths.ctl_sock.exists()
+            && seen_ids.insert(state.session_id.clone())
+            && seen_socks.insert(state.paths.ctl_sock.clone())
+        {
+            found.push(RegisteredSession {
+                state,
+                started_at_ms: 0,
+            });
+        }
+    }
+
+    found.sort_by(|a, b| {
+        a.started_at_ms
+            .cmp(&b.started_at_ms)
+            .then_with(|| a.state.session_id.cmp(&b.state.session_id))
+    });
+    found
+}
+
+fn sanitize_registry_filename(session_id: &str) -> String {
+    session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub struct SessionLock {
     file: File,
 }
@@ -36,6 +187,120 @@ pub struct SessionLock {
 impl Drop for SessionLock {
     fn drop(&mut self) {
         let _ = flock(&self.file, FlockOperation::Unlock);
+    }
+}
+
+/// Exclusive kernel `flock` lease held by one `unbox mcp` process for its
+/// lifetime. If another live MCP server already holds the preferred base, a
+/// fresh isolated base under `<preferred_base>/agents/mcp-<pid>` is leased so
+/// parallel agents never share, hijack, or stop each other's sessions.
+pub struct McpLease {
+    pub base: PathBuf,
+    pub isolated: bool,
+    file: File,
+}
+
+impl Drop for McpLease {
+    fn drop(&mut self) {
+        let _ = flock(&self.file, FlockOperation::Unlock);
+    }
+}
+
+fn try_lock_mcp_base(base: &Path) -> Result<Option<File>> {
+    ensure_private_dir(base)?;
+    let path = base.join("mcp-owner.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|source| io_err(&path, source))?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+        Err(err) => Err(io_err(&path, err.into())),
+    }
+}
+
+/// Acquire an exclusive MCP lease on `preferred_base`, or automatically
+/// allocate a dedicated isolated sub-base if another live MCP server currently
+/// owns `preferred_base`.
+pub fn acquire_mcp_lease(preferred_base: &Path) -> Result<McpLease> {
+    if let Some(file) = try_lock_mcp_base(preferred_base)? {
+        return Ok(McpLease {
+            base: preferred_base.to_path_buf(),
+            isolated: false,
+            file,
+        });
+    }
+    acquire_isolated_mcp_lease(preferred_base)
+}
+
+/// Always allocate and lock a dedicated isolated sub-base under
+/// `<preferred_base>/agents/mcp-<pid>[-N]` (or a short `/tmp/unbox-m-<uid>`
+/// fallback to stay below Linux `SUN_LEN`). Used both when another MCP server
+/// owns `preferred_base` and when a single shared MCP server hosts multiple
+/// concurrent agent sessions.
+pub fn acquire_isolated_mcp_lease(preferred_base: &Path) -> Result<McpLease> {
+    // Keep Unix domain socket paths (<base>/<session_id>/wayland-0) safely
+    // under Linux SUN_LEN (107 bytes + NUL). When `<preferred_base>/agents/...`
+    // would get too long, fall back to a short per-user private runtime dir.
+    const MAX_ISOLATED_BASE_LEN: usize = 72;
+    let pid = std::process::id();
+    let preferred_agents = preferred_base.join("agents");
+    let agents_dir = if preferred_agents
+        .join(format!("mcp-{pid}-999"))
+        .as_os_str()
+        .len()
+        <= MAX_ISOLATED_BASE_LEN
+    {
+        preferred_agents
+    } else {
+        let uid = rustix::process::getuid().as_raw();
+        PathBuf::from(format!("/tmp/unbox-m-{uid}"))
+    };
+    ensure_private_dir(&agents_dir)?;
+    for suffix in 0u32..1024 {
+        let name = if suffix == 0 {
+            format!("mcp-{pid}")
+        } else {
+            format!("mcp-{pid}-{suffix}")
+        };
+        let candidate = agents_dir.join(name);
+        if let Some(file) = try_lock_mcp_base(&candidate)? {
+            return Ok(McpLease {
+                base: candidate,
+                isolated: true,
+                file,
+            });
+        }
+    }
+    Err(Error::Protocol(
+        "failed to allocate isolated MCP session lease".into(),
+    ))
+}
+
+static SPAWNED_DAEMONS: OnceLock<Mutex<Vec<Child>>> = OnceLock::new();
+
+fn spawned_daemons() -> &'static Mutex<Vec<Child>> {
+    SPAWNED_DAEMONS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn track_daemon_child(child: Child) {
+    if let Ok(mut list) = spawned_daemons().lock() {
+        list.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        list.push(child);
+    }
+}
+
+/// Non-blockingly reap any exited `internal-daemon` children spawned by this
+/// process so long-lived `unbox mcp` servers never accumulate `<defunct>`
+/// zombie daemons across session restarts.
+pub fn reap_daemon_children() {
+    if let Ok(mut list) = spawned_daemons().lock() {
+        list.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
     }
 }
 
@@ -55,6 +320,29 @@ pub fn lock(base: &Path) -> Result<SessionLock> {
 }
 
 pub fn start(base: &Path, resolution: Resolution, policy: SandboxPolicy) -> Result<SessionState> {
+    start_named(base, resolution, policy, None)
+}
+
+pub fn start_named(
+    base: &Path,
+    resolution: Resolution,
+    policy: SandboxPolicy,
+    name: Option<&str>,
+) -> Result<SessionState> {
+    let clean_name = name.and_then(|raw| {
+        let s: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(32)
+            .collect();
+        let trimmed = s.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    });
     let host_home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| Error::InvalidArgument("HOME is not set".into()))?;
@@ -129,11 +417,15 @@ pub fn start(base: &Path, resolution: Resolution, policy: SandboxPolicy) -> Resu
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))
         .process_group(0);
-    let child = cmd.spawn().map_err(|source| io_err(&paths.work, source))?;
+    let mut child = cmd.spawn().map_err(|source| io_err(&paths.work, source))?;
 
     let daemon_pid = child.id();
-    let daemon_start = read_start_time(daemon_pid)
-        .ok_or_else(|| Error::Protocol("daemon exited immediately during startup".into()))?;
+    let Some(daemon_start) = read_start_time(daemon_pid) else {
+        let _ = child.wait();
+        return Err(Error::Protocol(
+            "daemon exited immediately during startup".into(),
+        ));
+    };
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -147,6 +439,7 @@ pub fn start(base: &Path, resolution: Resolution, policy: SandboxPolicy) -> Resu
             break;
         }
         if !process_alive(daemon_pid, daemon_start) {
+            let _ = child.wait();
             let log = fs::read_to_string(&paths.log_file).unwrap_or_default();
             let _ = fs::remove_dir_all(&paths.work);
             return Err(Error::Protocol(format!(
@@ -156,6 +449,7 @@ pub fn start(base: &Path, resolution: Resolution, policy: SandboxPolicy) -> Resu
         }
         if Instant::now() >= deadline {
             let _ = kill_pid(daemon_pid, Signal::KILL);
+            let _ = child.wait();
             let _ = fs::remove_dir_all(&paths.work);
             return Err(Error::Timeout(
                 "timed out waiting for compositor daemon".into(),
@@ -164,8 +458,11 @@ pub fn start(base: &Path, resolution: Resolution, policy: SandboxPolicy) -> Resu
         thread::sleep(Duration::from_millis(5));
     }
 
+    track_daemon_child(child);
+
     let state = SessionState {
         session_id,
+        name: clean_name,
         boot_id: boot_id().to_string(),
         daemon_pid,
         daemon_start,
@@ -174,6 +471,7 @@ pub fn start(base: &Path, resolution: Resolution, policy: SandboxPolicy) -> Resu
         paths,
     };
     write_state(base, &state)?;
+    register_session(&state);
     Ok(state)
 }
 
@@ -190,12 +488,14 @@ pub fn stop(base: &Path) -> Result<bool> {
         let _ = send_to_socket(&state.paths.ctl_sock, &DaemonRequest::Shutdown);
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && is_alive(&state) {
+            reap_daemon_children();
             thread::sleep(Duration::from_millis(10));
         }
         if is_alive(&state) {
             let _ = kill_pid(state.daemon_pid, Signal::TERM);
             let deadline = Instant::now() + Duration::from_secs(1);
             while Instant::now() < deadline && is_alive(&state) {
+                reap_daemon_children();
                 thread::sleep(Duration::from_millis(10));
             }
         }
@@ -203,11 +503,13 @@ pub fn stop(base: &Path) -> Result<bool> {
             let _ = kill_pid(state.daemon_pid, Signal::KILL);
             let deadline = Instant::now() + Duration::from_millis(100);
             while Instant::now() < deadline && is_alive(&state) {
+                reap_daemon_children();
                 thread::sleep(Duration::from_millis(10));
             }
         }
     }
 
+    reap_daemon_children();
     cleanup(base, &state);
     Ok(true)
 }
@@ -222,6 +524,18 @@ pub fn load(base: &Path) -> Result<Option<SessionState>> {
     let state: SessionState = serde_json::from_slice(&bytes)
         .map_err(|err| Error::Protocol(format!("invalid session state: {err}")))?;
     Ok(Some(state))
+}
+
+/// Persist an updated human-approved policy into `session.json` and refresh the
+/// host-wide session registry for a live session.
+pub fn update_policy(base: &Path, policy: &SandboxPolicy) -> Result<()> {
+    let _lock = lock(base)?;
+    if let Some(mut state) = load(base)? {
+        state.policy = policy.clone();
+        write_state(base, &state)?;
+        register_session(&state);
+    }
+    Ok(())
 }
 
 pub fn load_live(base: &Path) -> Result<SessionState> {
@@ -245,12 +559,13 @@ pub fn send(base: &Path, req: &DaemonRequest) -> Result<DaemonResponse> {
 }
 
 struct CachedRpcConn {
-    sock: PathBuf,
     reader: BufReader<UnixStream>,
 }
 
+const MAX_CACHED_RPC_CONNS: usize = 16;
+
 thread_local! {
-    static RPC_CONN: RefCell<Option<CachedRpcConn>> = const { RefCell::new(None) };
+    static RPC_CONNS: RefCell<HashMap<PathBuf, CachedRpcConn>> = RefCell::new(HashMap::new());
 }
 
 fn connect_rpc(sock: &Path) -> Result<CachedRpcConn> {
@@ -259,31 +574,82 @@ fn connect_rpc(sock: &Path) -> Result<CachedRpcConn> {
         .set_read_timeout(Some(Duration::from_secs(310)))
         .map_err(|source| io_err(sock, source))?;
     Ok(CachedRpcConn {
-        sock: sock.to_path_buf(),
         reader: BufReader::new(stream),
     })
 }
 
-fn roundtrip_rpc(conn: &mut CachedRpcConn, payload: &[u8], sock: &Path) -> Result<String> {
-    conn.reader
-        .get_mut()
-        .write_all(payload)
-        .map_err(|source| io_err(sock, source))?;
-    conn.reader
-        .get_mut()
-        .flush()
-        .map_err(|source| io_err(sock, source))?;
+enum RpcIoErr {
+    /// Safe to reconnect and retry because the daemon closed an idle keep-alive
+    /// socket before executing the request.
+    Stale(Error),
+    /// Must never be replayed automatically (e.g. read timeout after request
+    /// delivery, decode error, or error on a fresh socket).
+    Fatal(Error),
+}
+
+impl RpcIoErr {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Stale(e) | Self::Fatal(e) => e,
+        }
+    }
+}
+
+fn is_stale_write_err(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
+fn roundtrip_rpc(
+    conn: &mut CachedRpcConn,
+    payload: &[u8],
+    sock: &Path,
+) -> std::result::Result<String, RpcIoErr> {
+    if let Err(source) = conn.reader.get_mut().write_all(payload) {
+        let err = io_err(sock, source);
+        return if let Error::Io { ref source, .. } = err
+            && is_stale_write_err(source)
+        {
+            Err(RpcIoErr::Stale(err))
+        } else {
+            Err(RpcIoErr::Fatal(err))
+        };
+    }
+    if let Err(source) = conn.reader.get_mut().flush() {
+        let err = io_err(sock, source);
+        return if let Error::Io { ref source, .. } = err
+            && is_stale_write_err(source)
+        {
+            Err(RpcIoErr::Stale(err))
+        } else {
+            Err(RpcIoErr::Fatal(err))
+        };
+    }
 
     let mut line = String::new();
-    conn.reader
-        .read_line(&mut line)
-        .map_err(|source| io_err(sock, source))?;
-    if line.trim().is_empty() {
-        return Err(Error::Protocol(
+    match conn.reader.read_line(&mut line) {
+        Ok(0) => Err(RpcIoErr::Stale(Error::Protocol(
             "daemon closed connection without response".into(),
-        ));
+        ))),
+        Ok(_) => {
+            if line.trim().is_empty() {
+                Err(RpcIoErr::Fatal(Error::Protocol(
+                    "daemon returned empty response".into(),
+                )))
+            } else {
+                Ok(line)
+            }
+        }
+        Err(source) => {
+            // Never retry on read timeout or post-write read errors: the daemon
+            // may have already started executing a non-idempotent action.
+            Err(RpcIoErr::Fatal(io_err(sock, source)))
+        }
     }
-    Ok(line)
 }
 
 pub fn send_to_socket(sock: &Path, req: &DaemonRequest) -> Result<DaemonResponse> {
@@ -292,33 +658,36 @@ pub fn send_to_socket(sock: &Path, req: &DaemonRequest) -> Result<DaemonResponse
     payload.push(b'\n');
 
     let is_shutdown = matches!(req, DaemonRequest::Shutdown);
-    let cached = RPC_CONN.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        match guard.take() {
-            Some(c) if c.sock == sock => Some(c),
-            _ => None,
-        }
-    });
+    let cached = RPC_CONNS.with(|cell| cell.borrow_mut().remove(sock));
 
     let (line, conn) = if let Some(mut existing) = cached {
         match roundtrip_rpc(&mut existing, &payload, sock) {
             Ok(line) => (line, existing),
-            Err(_) => {
-                // Reconnect once transparently if the daemon closed an idle keep-alive socket.
+            Err(RpcIoErr::Stale(_)) => {
+                // Reconnect once transparently only when the daemon closed an idle
+                // keep-alive socket before processing the request.
                 let mut fresh = connect_rpc(sock)?;
-                let line = roundtrip_rpc(&mut fresh, &payload, sock)?;
+                let line =
+                    roundtrip_rpc(&mut fresh, &payload, sock).map_err(RpcIoErr::into_error)?;
                 (line, fresh)
             }
+            Err(RpcIoErr::Fatal(err)) => return Err(err),
         }
     } else {
         let mut fresh = connect_rpc(sock)?;
-        let line = roundtrip_rpc(&mut fresh, &payload, sock)?;
+        let line = roundtrip_rpc(&mut fresh, &payload, sock).map_err(RpcIoErr::into_error)?;
         (line, fresh)
     };
 
     if !is_shutdown {
-        RPC_CONN.with(|cell| {
-            *cell.borrow_mut() = Some(conn);
+        RPC_CONNS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if map.len() >= MAX_CACHED_RPC_CONNS
+                && let Some(evict) = map.keys().next().cloned()
+            {
+                map.remove(&evict);
+            }
+            map.insert(sock.to_path_buf(), conn);
         });
     }
 
@@ -345,6 +714,7 @@ fn write_state(base: &Path, state: &SessionState) -> Result<()> {
 }
 
 fn cleanup(base: &Path, state: &SessionState) {
+    unregister_session(&state.session_id);
     let _ = fs::remove_dir_all(&state.paths.work);
     let _ = fs::remove_file(base.join("session.json"));
 }
@@ -360,7 +730,10 @@ fn alloc_session_id() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("s-{nanos:x}-{}", std::process::id())
+    // 48 bits of nanosecond timestamp (~8.9 years) keeps socket paths well
+    // below Linux's 107-byte SUN_LEN limit even under nested base directories.
+    let low48 = (nanos & 0xffff_ffff_ffff) as u64;
+    format!("s-{low48:012x}-{}", std::process::id())
 }
 
 fn boot_id() -> &'static str {
@@ -396,5 +769,125 @@ fn io_err(path: &Path, source: io::Error) -> Error {
     Error::Io {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    fn temp_test_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn registry_discovers_live_and_prunes_stale_entries() {
+        let reg_dir = temp_test_dir("unbox-reg-test");
+        let work_dir = temp_test_dir("unbox-reg-work");
+
+        // Live entry pointing at our own PID + an existing ctl.sock
+        let my_pid = std::process::id();
+        let my_start = read_start_time(my_pid).unwrap();
+        let live_paths = SessionPaths::for_session(&work_dir, "s-live-1");
+        fs::create_dir_all(&live_paths.work).unwrap();
+        let _sock = UnixListener::bind(&live_paths.ctl_sock).unwrap();
+        let live_state = SessionState {
+            session_id: "s-live-1".into(),
+            name: None,
+            boot_id: boot_id().to_string(),
+            daemon_pid: my_pid,
+            daemon_start: my_start,
+            resolution: Resolution::DEFAULT,
+            policy: SandboxPolicy::default(),
+            paths: live_paths,
+        };
+        register_session_in(&reg_dir, &live_state).unwrap();
+
+        // Stale entry with wrong daemon_start and missing socket
+        let stale_paths = SessionPaths::for_session(&work_dir, "s-stale-2");
+        let stale_state = SessionState {
+            session_id: "s-stale-2".into(),
+            name: None,
+            boot_id: boot_id().to_string(),
+            daemon_pid: my_pid,
+            daemon_start: my_start.wrapping_add(999),
+            resolution: Resolution::DEFAULT,
+            policy: SandboxPolicy::default(),
+            paths: stale_paths,
+        };
+        register_session_in(&reg_dir, &stale_state).unwrap();
+        assert!(reg_dir.join("s-stale-2.json").is_file());
+
+        let found = discover_sessions_in(&reg_dir, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].state.session_id, "s-live-1");
+        // Stale entry must be pruned from disk
+        assert!(!reg_dir.join("s-stale-2.json").exists());
+
+        // Permissions on registry dir must be 0700
+        let mode = fs::metadata(&reg_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        unregister_session_in(&reg_dir, "s-live-1");
+        assert!(discover_sessions_in(&reg_dir, &[]).is_empty());
+
+        let _ = fs::remove_dir_all(&reg_dir);
+        let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn mcp_lease_isolates_concurrent_servers_and_reclaims_on_drop() {
+        let base = temp_test_dir("unbox-lease-test");
+
+        let lease1 = acquire_mcp_lease(&base).unwrap();
+        assert_eq!(lease1.base, base);
+        assert!(!lease1.isolated);
+
+        let lease2 = acquire_mcp_lease(&base).unwrap();
+        assert!(lease2.isolated);
+        assert_ne!(lease2.base, base);
+        assert!(lease2.base.as_os_str().len() <= 72);
+
+        let lease3 = acquire_mcp_lease(&base).unwrap();
+        assert!(lease3.isolated);
+        assert_ne!(lease3.base, lease2.base);
+
+        // Deep preferred_base falls back to a short runtime dir to stay under SUN_LEN.
+        let deep = base.join("very-deeply-nested-workspace-directory-for-sun-len-check");
+        let deep_primary = acquire_mcp_lease(&deep).unwrap();
+        let deep_isolated = acquire_mcp_lease(&deep).unwrap();
+        assert!(deep_isolated.isolated);
+        assert!(deep_isolated.base.as_os_str().len() <= 72);
+        let deep_iso_dir = deep_isolated.base.clone();
+        drop(deep_isolated);
+        drop(deep_primary);
+        let _ = fs::remove_dir_all(&deep_iso_dir);
+
+        // Dropping the primary lease allows the next server to reclaim the preferred base.
+        drop(lease1);
+        let reclaimed = acquire_mcp_lease(&base).unwrap();
+        assert_eq!(reclaimed.base, base);
+        assert!(!reclaimed.isolated);
+
+        // acquire_isolated_mcp_lease always allocates a distinct isolated sub-base
+        // even if preferred_base itself is unlocked.
+        drop(reclaimed);
+        let forced_iso = acquire_isolated_mcp_lease(&base).unwrap();
+        assert!(forced_iso.isolated);
+        assert_ne!(forced_iso.base, base);
+        assert_ne!(forced_iso.base, lease2.base);
+        assert_ne!(forced_iso.base, lease3.base);
+
+        drop(forced_iso);
+        drop(lease3);
+        drop(lease2);
+        let _ = fs::remove_dir_all(&base);
     }
 }

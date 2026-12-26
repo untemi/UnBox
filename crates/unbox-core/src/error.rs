@@ -21,13 +21,16 @@ pub enum Error {
     #[error("no_change: {0}")]
     NoChange(String),
 
+    #[error("assertion_failed: {0}")]
+    AssertionFailed(String),
+
     #[error("sandbox_error: {0}")]
     Sandbox(String),
 
     #[error("protocol_error: {0}")]
     Protocol(String),
 
-    #[error("io error at {path}: {source}")]
+    #[error("io_error: {path}: {source}")]
     Io {
         path: PathBuf,
         #[source]
@@ -43,6 +46,7 @@ impl Error {
             Self::WindowNotFound(_) => "window_not_found",
             Self::Timeout(_) => "timed_out",
             Self::NoChange(_) => "no_change",
+            Self::AssertionFailed(_) => "assertion_failed",
             Self::Sandbox(_) => "sandbox_error",
             Self::Protocol(_) => "protocol_error",
             Self::Io { .. } => "io_error",

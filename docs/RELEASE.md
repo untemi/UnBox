@@ -5,6 +5,84 @@
 Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
 agent runs:
 
+- **Multi-session shared-MCP isolation, concurrent dispatch, and clean daemon
+  reaping**: a single `unbox mcp` process can now host multiple concurrent,
+  fully isolated UnBox sessions simultaneously (fixing collisions on host
+  harnesses that multiplex multiple agent threads over one shared stdio MCP
+  server). Calling `session {action: "start"}` with a distinct `name` or
+  `fresh: true` while another session is live automatically leases a new
+  isolated sub-base (`acquire_isolated_mcp_lease`) instead of restarting or
+  hijacking existing sessions; all 10 MCP tools accept an optional `session`
+  (`session_id` or `name`) parameter and fail fast with a clear ambiguity error
+  if `session` is omitted while multiple sessions are active; `unbox mcp`
+  dispatches `tools/call` across worker threads with per-session locking and a
+  multi-socket RPC keep-alive pool so concurrent agents run in parallel without
+  head-of-line blocking; and exited `internal-daemon` children are reaped
+  automatically so long-lived MCP processes never accumulate `<defunct>`
+  zombies.
+- **Zero-copy shared-memory live preview & 10x lower `unbox watch` CPU**:
+  added double-buffered host-only shared-memory frame streaming (`ShmWriter` /
+  `ShmReader` in `unbox-sys`, `WatchMessage::ShmFrame`) so local `unbox watch`
+  viewers bypass CPU JPEG encoding, base64, and JPEG decoding completely;
+  replaced per-frame float bilinear resampling and 3.7 MB intermediate
+  allocations with direct single-pass `PixelCanvas::blit_viewport_rgba` and
+  in-place `BlendTarget` kinetic compositing straight into `softbuffer`;
+  dropped stale queued frames before decoding; skipped full-frame pixel diffing
+  on the daemon whenever Skydive follow-cam is off; avoided redundant
+  `softbuffer` resizes and dead-pixel clears; and refreshed the host session
+  registry on runtime policy approvals (`update_policy`).
+- **Human-approved runtime access requests (`session {action: "request_access"}`)
+  with always-on-top native approval overlay**: agents can now request outbound
+  network (`net: true`) or specific host `ro`/`cow`/`rw` mounts at runtime with
+  a stated reason, without ever being able to self-approve or weaken sandbox
+  guards. The host daemon canonicalizes all requested paths, hard-blocks
+  sensitive credential and system paths (`~/.ssh`, `~/.gnupg`, `~/.aws`,
+  `~/.kube`, `~/.docker`, keyrings, entire `$HOME`, etc., including symlink
+  targets), and opens a sleek always-on-top pure-Rust overlay popup
+  (`unbox internal-prompt`) on the user's real Wayland/X11 desktop (unreachable
+  from the sandbox) with a 500ms anti-clickjacking arming cooldown, one-click
+  `Safe COW` downgrade for `rw` requests, 128-bit nonce binding, 60s auto-deny,
+  and live ticker telemetry in `unbox watch`. Approved access takes effect
+  immediately on the next `exec` launch without restarting the session.
+- **Parallel multi-agent MCP session isolation (`McpLease`) & `fresh: true`**:
+  each live `unbox mcp` server now holds a non-blocking kernel `flock` lease
+  (`mcp-owner.lock`) on its session base; when a second concurrent MCP server
+  starts against the same `--base` / `UNBOX_BASE`, it automatically leases an
+  isolated `<base>/agents/mcp-<pid>` directory so parallel agents never hijack
+  or stop each other's sessions and each appears as its own live tab in
+  `unbox watch` / `unbox sessions`. Added `session {action: "start", fresh: true}`
+  to cleanly replace any abandoned session in the agent's leased base,
+  accepted `res: "WIDTHxHEIGHT"` shorthand on `session`, auto-inferred PNG
+  format when `screenshot {save_name: "*.png"}` omits `format`, upgraded
+  cross-panel `compat` hover approach (`40ms` dwell + 2-step motion on long
+  jumps), and added frame-fresh capture synchronization (immediate
+  `wl_surface.frame` callback flushing, post-input commit settling on
+  `screenshot`/`after`/`wait stable`, `frame_age_ms` metadata, `350ms` default
+  `settle_ms` and `450ms` `after` settle cap).
+- **Full XKB/numpad keymap, pre-type pointer targeting, and batch ergonomics**:
+  added full numpad (`KP_0`-`KP_9`, `KP_Decimal`, `KP_Enter`, `KP_Add`,
+  `KP_Subtract`, `KP_Multiply`, `KP_Divide`, `KP_Equal`), `F13`-`F24`, right
+  modifiers, and XKB punctuation aliases with helpful unknown-key errors; added
+  optional `x`/`y` pre-move targeting on `type` for pointer-routed apps; added
+  screen-aligned `grid` labels on cropped regions and `after` captures plus
+  compact `quality: 70` thumbnails; added per-step compact `trace`,
+  `continue_on_error: true`, and forgiving/clear `step.args` object validation
+  on `batch`; and surfaced `popup_count`/`popups` whenever Wayland popups are
+  open.
+- **Live preview (`unbox watch` / `unbox live`) and host-wide session
+  registry (`unbox sessions`)**: added a user-private (`0700`) session registry
+  under `$XDG_RUNTIME_DIR/unbox-sessions` (or `/tmp/unbox-sessions-<uid>`)
+  updated on start/stop with automatic stale PID pruning so human operators can
+  discover and switch between all active CLI and MCP sessions across custom
+  `--base` / `UNBOX_BASE` paths (`Tab`, `1-9`, `l` picker, `--session`,
+  `--list`). Added non-blocking `Subscribe` live streaming on `ctl.sock` with
+  frame-generation delta skipping and real-time `AgentEvent` telemetry that
+  never starves active RPCs. Opens a crisp pure-Rust native Linux desktop GUI
+  window (`winit` + `softbuffer` on Wayland/X11) by default (with `--tui`
+  Kitty / Sixel / 24-bit TrueColor half-block fallback), featuring clickable
+  session tabs and picker, fading cursor comet trails, expanding click ripples,
+  active drag vectors, a toggleable spring-damped "Skydive" follow-cam (`f`),
+  and a sleek live HUD/action ticker (`o`, `c`, `p`, `q`).
 - **Focused-window default on `windows`**: omitting `window` on `maximize`,
   `focus`, `close`, `resize`, or `move` now targets the focused (or topmost)
   window instead of failing with `invalid_args`.
@@ -60,6 +138,48 @@ agent runs:
   `delay_ms`, `screenshot {if_changed: true}` with a rolling cap of 64
   auto-saved shots, cached `boot_id`, and single-pass extension directory
   scanning with early host-path short-circuits in `flatpak.rs`.
+- **Wayland popup grabs, unconstraining, and hover/hotkey polish**: wired
+  Smithay's `PopupManager::grab_popup` with `PopupPointerGrab` and
+  `PopupKeyboardGrab` so menus, submenus, and popups dismiss cleanly on outside
+  clicks and `Escape`, unconstrain inside output bounds, receive 60Hz frame
+  callbacks, and hit-test accurately when overhanging parent windows; added
+  frame-synced pointer hover approach (`16ms` + `25ms` dwell in `compat` pace),
+  initial `wl_pointer.enter` on window focus, frame-synced hotkey modifier
+  hold (`20ms`/`30ms`), bumped `compat` default `hold_ms` to `50ms`, added
+  post-change quiet-frame settling on `after` captures, noise-tolerant diffing
+  (`4/255`) with `changed_pct`, and Wayland `popup_delta`/`popups` transition
+  hints on `click` and `type`.
+- **Live cursor & crosshair alignment overlay**: screenshots (and `after`
+  captures) now draw a high-contrast pointer arrow at the live cursor position
+  with translucent cyan full-screen alignment hairlines, a 14px clearance gap
+  around the hotspot so target UI stays readable, and compact edge coordinate
+  badges (opt out with `cursor: false`), plus `pointer: [x, y]` in metadata.
+  Drawn strictly after `sample` and framebuffer diffs so pixel checks stay
+  exact.
+- **Action + observation fusion (`after`)**: `click` and `type` now accept
+  `after: "changed_crop" | "full" | "thumbnail"` (plus `crop_pad`, default 24)
+  to return a cropped or full post-action JPEG in the same RPC round trip.
+- **Parameterized `batch` (`vars`, `repeat`, `assert`)**: raised the expanded
+  step cap to 500, added top-level `vars` with `${var}` substitution
+  (preserving native JSON types for exact placeholders), nested `repeat`
+  blocks (count or item array with `${index}`), and lightweight `assert` steps
+  (`pixel_equals`, `window_exists`, `file_exists`).
+- **Scoped `region` diffs, popup bounds, fast input pace, and binary `files`**:
+  `wait` (`stable`/`change`) and `click`/`type` diff checks now honor optional
+  `window` and `region` scoping; `windows {action: "list"}` reports live
+  `popups` bounds; `click`/`type` accept `pace: "fast"` (and `type` `auto`
+  pastes above 128 ASCII chars); `files` supports binary base64 payloads up to
+  10 MiB with auto-detection on `get`, lists `shots`, and persists
+  `/sandbox/out` under `<base>/out` across `session stop`.
+- **Reliability fixes**: restricted RPC keep-alive retries to pre-delivery
+  stale sockets (never replaying read timeouts), moved `expect_change`
+  baseline capture after hover settles on `click`/`drag`, refreshed window
+  geometry after pumping on `windows` mutations, added fast-fail stderr
+  reporting for dead `exec --bg` launches, propagated GPU-to-Pixman fallback
+  into `policy.gpu`, keyed `if_changed` on full capture parameters while
+  bypassing encode for `no_image` probes and intermediate batch shots, failed
+  cleanly on missing explicit `flatpak run` targets, and added strict numeric
+  range validation on MCP inputs.
 
 ## 2.1.0
 

@@ -12,7 +12,9 @@ pub mod session;
 pub use config::{MountMode, MountSpec, Resolution, SandboxPolicy};
 pub use error::{Error, Result};
 pub use rpc::{
-    BatchStep, DaemonRequest, DaemonResponse, ImageFormat, KeyOp, MarkSpec, PointerOp, Rect,
-    SampleColor, ScreenshotMeta, WaitKind, WindowInfo, WindowOp,
+    AccessPromptDecision, AccessPromptResult, AccessPromptSpec, AfterAction, AgentEvent,
+    AgentEventKind, AssertSpec, BatchStep, DaemonRequest, DaemonResponse, ENV_PROMPT_SPEC,
+    ImageFormat, InputPace, KeyOp, MarkSpec, PointerOp, PopupInfo, Rect, SampleColor,
+    ScreenshotMeta, WaitKind, WatchControl, WatchMessage, WindowInfo, WindowOp,
 };
-pub use session::{SessionPaths, SessionState};
+pub use session::{RegisteredSession, SessionPaths, SessionState};

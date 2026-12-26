@@ -1,14 +1,20 @@
 //! Tool dispatch handlers bridging MCP JSON arguments to `unbox-compositor`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 use unbox_compositor::session;
+use unbox_core::config::expand_tilde;
 use unbox_core::{
-    BatchStep, DaemonRequest, DaemonResponse, ImageFormat, KeyOp, MarkSpec, PointerOp, Rect,
-    Resolution, SandboxPolicy, WaitKind, WindowOp,
+    AfterAction, AssertSpec, BatchStep, DaemonRequest, DaemonResponse, ImageFormat, InputPace,
+    KeyOp, MarkSpec, MountMode, MountSpec, PointerOp, Rect, Resolution, SandboxPolicy, WaitKind,
+    WindowOp,
 };
+
+use crate::sessions::{SessionManager, StartPlan, StatusPlan, parse_session_selector};
 
 pub struct ToolOutput {
     pub text: Value,
@@ -22,7 +28,7 @@ impl ToolOutput {
 }
 
 pub struct Context<'a> {
-    pub base: &'a Path,
+    pub sessions: &'a SessionManager,
     pub default_resolution: Resolution,
     pub default_policy: &'a SandboxPolicy,
 }
@@ -66,8 +72,9 @@ fn send_daemon(base: &Path, req: &DaemonRequest) -> Result<ToolOutput, String> {
             let is_batch_report = message.starts_with('{')
                 && serde_json::from_str::<Value>(&message)
                     .ok()
-                    .and_then(|v| v.get("failed_step").cloned())
-                    .is_some();
+                    .is_some_and(|v| {
+                        v.get("failed_step").is_some() || v.get("validation_error_step").is_some()
+                    });
             if message.starts_with(&format!("{code}:")) || is_batch_report {
                 Err(message)
             } else {
@@ -82,56 +89,189 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String>
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("status");
+    let selector = parse_session_selector(args);
 
     match action {
-        "status" => match session::load(ctx.base).map_err(|e| e.to_string())? {
-            Some(state) if session::is_alive(&state) => {
-                send_daemon(ctx.base, &DaemonRequest::Status)
-            }
-            _ => Ok(ToolOutput::ok(json!({
+        "status" => match ctx.sessions.plan_status(selector) {
+            StatusPlan::Empty {
+                root_base,
+                root_isolated,
+            } => Ok(ToolOutput::ok(json!({
                 "running": false,
+                "base": root_base.display().to_string(),
+                "isolated": root_isolated,
                 "policy": ctx.default_policy,
+                "sessions": [],
             }))),
+            StatusPlan::NotFound {
+                selector,
+                summaries,
+            } => Ok(ToolOutput::ok(json!({
+                "running": false,
+                "session": selector,
+                "active_count": summaries.len(),
+                "sessions": summaries.iter().map(|s| s.to_json()).collect::<Vec<_>>(),
+            }))),
+            StatusPlan::Multiple { summaries } => Ok(ToolOutput::ok(json!({
+                "running": true,
+                "multiple": true,
+                "active_count": summaries.len(),
+                "sessions": summaries.iter().map(|s| s.to_json()).collect::<Vec<_>>(),
+                "hint": "Pass session: \"<session_id or name>\" on every tool call when multiple sessions are active.",
+            }))),
+            StatusPlan::Single {
+                target,
+                active_sessions,
+            } => {
+                let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                match session::load(&target.base).map_err(|e| e.to_string())? {
+                    Some(state) if session::is_alive(&state) => {
+                        let mut out = send_daemon(&target.base, &DaemonRequest::Status)?;
+                        if let Some(obj) = out.text.as_object_mut() {
+                            if let Some(ref name) = state.name {
+                                obj.insert("name".into(), json!(name));
+                            }
+                            obj.insert("base".into(), json!(target.base.display().to_string()));
+                            obj.insert("isolated".into(), json!(target.isolated));
+                            obj.insert("active_sessions".into(), json!(active_sessions));
+                        }
+                        Ok(out)
+                    }
+                    _ => Ok(ToolOutput::ok(json!({
+                        "running": false,
+                        "base": target.base.display().to_string(),
+                        "isolated": target.isolated,
+                        "policy": ctx.default_policy,
+                    }))),
+                }
+            }
         },
         "start" => {
-            if let Some(existing) = session::load(ctx.base).map_err(|e| e.to_string())?
-                && session::is_alive(&existing)
-            {
-                let mut out = send_daemon(ctx.base, &DaemonRequest::Status)?;
-                if let Some(obj) = out.text.as_object_mut() {
-                    obj.insert("attached".into(), json!(true));
-                }
-                return Ok(out);
-            }
-            let width = opt_u32(args, "width")?.unwrap_or(ctx.default_resolution.width);
-            let height = opt_u32(args, "height")?.unwrap_or(ctx.default_resolution.height);
+            let fresh = args.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+            let (width, height) = parse_session_dimensions(args, Some(ctx.default_resolution))?;
             let res = Resolution::new(width, height).map_err(|e| e.to_string())?;
-            let state = session::start(ctx.base, res, ctx.default_policy.clone())
-                .map_err(|e| e.to_string())?;
-            if let Ok(mut out) = send_daemon(ctx.base, &DaemonRequest::Status) {
-                if let Some(obj) = out.text.as_object_mut() {
-                    obj.insert("attached".into(), json!(false));
+            let raw_name = args.get("name").and_then(Value::as_str);
+
+            match ctx.sessions.plan_start(selector, raw_name, fresh)? {
+                StartPlan::Attach {
+                    target,
+                    active_sessions,
+                } => {
+                    let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let state = session::load(&target.base).map_err(|e| e.to_string())?;
+                    let mut out = send_daemon(&target.base, &DaemonRequest::Status)?;
+                    if let Some(obj) = out.text.as_object_mut() {
+                        obj.insert("attached".into(), json!(true));
+                        if let Some(ref name) = state.as_ref().and_then(|s| s.name.clone()) {
+                            obj.insert("name".into(), json!(name));
+                        }
+                        obj.insert("base".into(), json!(target.base.display().to_string()));
+                        obj.insert("isolated".into(), json!(target.isolated));
+                        obj.insert("active_sessions".into(), json!(active_sessions));
+                        if active_sessions > 1 {
+                            obj.insert(
+                                "multi_session_hint".into(),
+                                json!("Multiple sessions are active on this MCP server; pass session: \"<session_id or name>\" on every subsequent tool call."),
+                            );
+                        }
+                    }
+                    Ok(out)
                 }
-                return Ok(out);
+                StartPlan::Start {
+                    target,
+                    slot_id,
+                    replace_existing,
+                    name,
+                    is_new_slot,
+                } => {
+                    let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if replace_existing
+                        && let Ok(Some(existing)) = session::load(&target.base)
+                        && session::is_alive(&existing)
+                    {
+                        let _ = session::stop(&target.base);
+                    }
+                    let state = match session::start_named(
+                        &target.base,
+                        res,
+                        ctx.default_policy.clone(),
+                        name.as_deref(),
+                    ) {
+                        Ok(st) => st,
+                        Err(err) => {
+                            ctx.sessions.finish_start(slot_id, is_new_slot, None);
+                            return Err(err.to_string());
+                        }
+                    };
+                    let active_sessions =
+                        ctx.sessions
+                            .finish_start(slot_id, is_new_slot, Some(&state));
+
+                    if let Ok(mut out) = send_daemon(&target.base, &DaemonRequest::Status) {
+                        if let Some(obj) = out.text.as_object_mut() {
+                            obj.insert("attached".into(), json!(false));
+                            if let Some(ref n) = state.name {
+                                obj.insert("name".into(), json!(n));
+                            }
+                            obj.insert("base".into(), json!(target.base.display().to_string()));
+                            obj.insert("isolated".into(), json!(target.isolated));
+                            obj.insert("active_sessions".into(), json!(active_sessions));
+                            if active_sessions > 1 {
+                                obj.insert(
+                                    "multi_session_hint".into(),
+                                    json!("Multiple sessions are active on this MCP server; pass session: \"<session_id or name>\" on every subsequent tool call."),
+                                );
+                            }
+                        }
+                        return Ok(out);
+                    }
+                    let mut fallback = json!({
+                        "running": true,
+                        "attached": false,
+                        "base": target.base.display().to_string(),
+                        "isolated": target.isolated,
+                        "active_sessions": active_sessions,
+                        "session_id": state.session_id,
+                        "resolution": state.resolution.to_string(),
+                        "width": state.resolution.width,
+                        "height": state.resolution.height,
+                        "policy": state.policy,
+                    });
+                    if let Some(obj) = fallback.as_object_mut() {
+                        if let Some(ref n) = state.name {
+                            obj.insert("name".into(), json!(n));
+                        }
+                        if active_sessions > 1 {
+                            obj.insert(
+                                "multi_session_hint".into(),
+                                json!("Multiple sessions are active on this MCP server; pass session: \"<session_id or name>\" on every subsequent tool call."),
+                            );
+                        }
+                    }
+                    Ok(ToolOutput::ok(fallback))
+                }
             }
-            Ok(ToolOutput::ok(json!({
-                "running": true,
-                "attached": false,
-                "session_id": state.session_id,
-                "resolution": state.resolution.to_string(),
-                "width": state.resolution.width,
-                "height": state.resolution.height,
-                "policy": state.policy,
-            })))
         }
         "stop" => {
-            let stopped = session::stop(ctx.base).map_err(|e| e.to_string())?;
+            let Some(target) = ctx.sessions.resolve_stop(selector)? else {
+                return Ok(ToolOutput::ok(json!({"ok": true, "stopped": false})));
+            };
+            let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let stopped = session::stop(&target.base).map_err(|e| e.to_string())?;
+            ctx.sessions.remove_slot(target.slot_id);
             Ok(ToolOutput::ok(json!({"ok": true, "stopped": stopped})))
         }
         "resize" => {
-            let width = req_u32(args, "width")?;
-            let height = req_u32(args, "height")?;
-            send_daemon(ctx.base, &DaemonRequest::Resize { width, height })
+            let (width, height) = parse_session_dimensions(args, None)?;
+            let target = ctx.sessions.resolve(selector)?;
+            let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            send_daemon(&target.base, &DaemonRequest::Resize { width, height })
+        }
+        "request_access" => {
+            let req = build_request_access(args)?;
+            let target = ctx.sessions.resolve(selector)?;
+            let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            send_daemon(&target.base, &req)
         }
         other => Err(format!("invalid_args: unknown session action '{other}'")),
     }
@@ -148,14 +288,9 @@ fn build_exec_request(args: &Value) -> Result<DaemonRequest, String> {
         .get("background")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let timeout_ms = args
-        .get("timeout_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(30_000);
+    let timeout_ms = opt_u64_range(args, "timeout_ms", 100, 300_000)?.unwrap_or(30_000);
     let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_string);
-    let wait_window_ms = args
-        .get("wait_window_ms")
-        .and_then(Value::as_u64)
+    let wait_window_ms = opt_u64_range(args, "wait_window_ms", 0, 15_000)?
         .unwrap_or(if background { 3_000 } else { 0 });
 
     Ok(DaemonRequest::Exec {
@@ -167,8 +302,19 @@ fn build_exec_request(args: &Value) -> Result<DaemonRequest, String> {
     })
 }
 
+fn send_for_session(
+    ctx: &Context<'_>,
+    args: &Value,
+    req: &DaemonRequest,
+) -> Result<ToolOutput, String> {
+    let target = ctx.sessions.resolve(parse_session_selector(args))?;
+    let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+    send_daemon(&target.base, req)
+}
+
 fn handle_exec(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
-    send_daemon(ctx.base, &build_exec_request(args)?)
+    let req = build_exec_request(args)?;
+    send_for_session(ctx, args, &req)
 }
 
 fn build_windows_request(args: &Value) -> Result<DaemonRequest, String> {
@@ -195,25 +341,36 @@ fn build_windows_request(args: &Value) -> Result<DaemonRequest, String> {
 }
 
 fn handle_windows(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
-    send_daemon(ctx.base, &build_windows_request(args)?)
+    let req = build_windows_request(args)?;
+    send_for_session(ctx, args, &req)
 }
 
 fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
     let (window_id, window_query) = parse_window_selector(args.get("window"));
     let region = parse_region(args.get("region"))?;
-    let format = match args.get("format").and_then(Value::as_str).unwrap_or("jpeg") {
-        "png" => ImageFormat::Png,
-        "jpeg" | "jpg" => ImageFormat::Jpeg,
-        other => return Err(format!("invalid_args: unknown format '{other}'")),
-    };
-    let quality = args.get("quality").and_then(Value::as_u64).unwrap_or(80) as u8;
-    let scale = args.get("scale").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-    let grid = args.get("grid").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let mark = parse_mark(args.get("mark"))?;
     let save_path = match args.get("save_name").and_then(Value::as_str) {
         Some(raw) => Some(safe_filename(Some(raw))?.to_string()),
         None => None,
     };
+    let format = match args.get("format").and_then(Value::as_str) {
+        Some("png") => ImageFormat::Png,
+        Some("jpeg" | "jpg") => ImageFormat::Jpeg,
+        Some(other) => return Err(format!("invalid_args: unknown format '{other}'")),
+        None => {
+            if save_path
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().ends_with(".png"))
+            {
+                ImageFormat::Png
+            } else {
+                ImageFormat::Jpeg
+            }
+        }
+    };
+    let quality = opt_u64_range(args, "quality", 1, 100)?.unwrap_or(80) as u8;
+    let scale = opt_f32_range(args, "scale", 0.1, 4.0)?.unwrap_or(1.0);
+    let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
+    let mark = parse_mark(args.get("mark"))?;
     let sample = parse_sample_points(args.get("sample"))?;
     let no_image = args
         .get("no_image")
@@ -223,6 +380,7 @@ fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
         .get("if_changed")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let cursor = args.get("cursor").and_then(Value::as_bool).unwrap_or(true);
 
     Ok(DaemonRequest::Screenshot {
         window_id,
@@ -237,11 +395,13 @@ fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
         sample,
         no_image,
         if_changed,
+        cursor,
     })
 }
 
 fn handle_screenshot(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
-    send_daemon(ctx.base, &build_screenshot_request(args)?)
+    let req = build_screenshot_request(args)?;
+    send_for_session(ctx, args, &req)
 }
 
 fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
@@ -269,11 +429,7 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         .unwrap_or_default();
 
     let (scroll_dx, scroll_dy) = if let Some(dir) = args.get("direction").and_then(Value::as_str) {
-        let amt = args
-            .get("amount")
-            .and_then(Value::as_i64)
-            .unwrap_or(3)
-            .clamp(1, 50) as i32;
+        let amt = opt_u64_range(args, "amount", 1, 50)?.unwrap_or(3) as i32;
         match dir {
             "up" => (0, -amt),
             "down" => (0, amt),
@@ -292,6 +448,11 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         )
     };
 
+    let pace = parse_pace(args.get("pace"))?;
+    let region = parse_region(args.get("region"))?;
+    let after = parse_after(args.get("after"))?;
+    let crop_pad = opt_u64_range(args, "crop_pad", 0, 200)?.unwrap_or(24) as u32;
+    let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
     let check_change = args
         .get("check_change")
         .and_then(Value::as_bool)
@@ -300,7 +461,7 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         .get("expect_change")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let settle_ms = args.get("settle_ms").and_then(Value::as_u64).unwrap_or(200);
+    let settle_ms = opt_u64_range(args, "settle_ms", 20, 3000)?.unwrap_or(350);
 
     Ok(DaemonRequest::Pointer {
         action,
@@ -310,25 +471,28 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         to_y: opt_i32(args, "to_y")?,
         window_id,
         window_query,
-        button: args.get("button").and_then(Value::as_u64).unwrap_or(1) as u8,
-        count: args.get("count").and_then(Value::as_u64).unwrap_or(1) as u32,
-        hover_ms: args.get("hover_ms").and_then(Value::as_u64).unwrap_or(20),
-        hold_ms: args.get("hold_ms").and_then(Value::as_u64).unwrap_or(35),
-        duration_ms: args
-            .get("duration_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(150),
+        button: opt_u64_range(args, "button", 1, 5)?.unwrap_or(1) as u8,
+        count: opt_u64_range(args, "count", 1, 5)?.unwrap_or(1) as u32,
+        hover_ms: opt_u64_range(args, "hover_ms", 0, 500)?,
+        hold_ms: opt_u64_range(args, "hold_ms", 5, 500)?,
+        duration_ms: opt_u64_range(args, "duration_ms", 10, 2000)?.unwrap_or(150),
         scroll_dx,
         scroll_dy,
         modifiers,
+        pace,
+        region,
         check_change,
         expect_change,
         settle_ms,
+        after,
+        crop_pad,
+        grid,
     })
 }
 
 fn handle_click(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
-    send_daemon(ctx.base, &build_click_request(args)?)
+    let req = build_click_request(args)?;
+    send_for_session(ctx, args, &req)
 }
 
 fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
@@ -360,6 +524,18 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
             ));
         }
     };
+    let pace = parse_pace(args.get("pace"))?;
+    let region = parse_region(args.get("region"))?;
+    let after = parse_after(args.get("after"))?;
+    let crop_pad = opt_u64_range(args, "crop_pad", 0, 200)?.unwrap_or(24) as u32;
+    let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
+    let x = opt_i32(args, "x")?;
+    let y = opt_i32(args, "y")?;
+    if x.is_some() != y.is_some() {
+        return Err("invalid_args: x and y must both be provided when targeting a point".into());
+    }
+    let default_delay = if pace == InputPace::Fast { 1 } else { 4 };
+    let delay_ms = opt_u64_range(args, "delay_ms", 1, 250)?.unwrap_or(default_delay);
     let (window_id, window_query) = parse_window_selector(args.get("window"));
     let check_change = args
         .get("check_change")
@@ -369,7 +545,7 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
         .get("expect_change")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let settle_ms = args.get("settle_ms").and_then(Value::as_u64).unwrap_or(200);
+    let settle_ms = opt_u64_range(args, "settle_ms", 20, 3000)?.unwrap_or(350);
 
     Ok(DaemonRequest::Keyboard {
         action,
@@ -379,18 +555,26 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
             .get("combo")
             .and_then(Value::as_str)
             .map(str::to_string),
+        x,
+        y,
         window_id,
         window_query,
-        delay_ms: args.get("delay_ms").and_then(Value::as_u64).unwrap_or(4),
+        delay_ms,
         method,
+        pace,
+        region,
         check_change,
         expect_change,
         settle_ms,
+        after,
+        crop_pad,
+        grid,
     })
 }
 
 fn handle_type(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
-    send_daemon(ctx.base, &build_type_request(args)?)
+    let req = build_type_request(args)?;
+    send_for_session(ctx, args, &req)
 }
 
 fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
@@ -403,21 +587,92 @@ fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
         other => return Err(format!("invalid_args: unknown wait kind '{other}'")),
     };
     let (window_id, window_query) = parse_window_selector(args.get("window"));
+    let region = parse_region(args.get("region"))?;
     Ok(DaemonRequest::Wait {
         kind,
         window_id,
         window_query,
-        timeout_ms: args
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(5_000),
-        quiet_ms: args.get("quiet_ms").and_then(Value::as_u64).unwrap_or(300),
-        ms: args.get("ms").and_then(Value::as_u64).unwrap_or(500),
+        region,
+        timeout_ms: opt_u64_range(args, "timeout_ms", 50, 120_000)?.unwrap_or(5_000),
+        quiet_ms: opt_u64_range(args, "quiet_ms", 50, 10_000)?.unwrap_or(300),
+        ms: opt_u64_range(args, "ms", 0, 60_000)?.unwrap_or(500),
     })
 }
 
+fn build_assert_request(args: &Value) -> Result<DaemonRequest, String> {
+    let kind = args.get("kind").and_then(Value::as_str).ok_or_else(|| {
+        "invalid_args: assert requires kind (pixel_equals, window_exists, or file_exists)"
+            .to_string()
+    })?;
+    let negate = args.get("negate").and_then(Value::as_bool).unwrap_or(false);
+    let spec = match kind {
+        "pixel_equals" => {
+            let x = opt_i32(args, "x")?
+                .ok_or_else(|| "invalid_args: pixel_equals requires x".to_string())?;
+            let y = opt_i32(args, "y")?
+                .ok_or_else(|| "invalid_args: pixel_equals requires y".to_string())?;
+            let hex = args
+                .get("hex")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_args: pixel_equals requires hex (#RRGGBB)".to_string())?
+                .to_string();
+            let tolerance = opt_u64_range(args, "tolerance", 0, 255)?.unwrap_or(0) as u8;
+            AssertSpec::PixelEquals {
+                x,
+                y,
+                hex,
+                tolerance,
+                negate,
+            }
+        }
+        "window_exists" => {
+            let (window_id, query) = parse_window_selector(args.get("window"));
+            AssertSpec::WindowExists {
+                window_id,
+                query,
+                negate,
+            }
+        }
+        "file_exists" => {
+            let name = safe_filename(args.get("name").and_then(Value::as_str))?.to_string();
+            let raw_dir = args
+                .get("dir")
+                .or_else(|| args.get("area"))
+                .and_then(Value::as_str);
+            let dir = match raw_dir {
+                None => None,
+                Some(d @ ("out" | "in" | "shots")) => Some(d.to_string()),
+                Some(other) => {
+                    return Err(format!(
+                        "invalid_args: unknown assert file dir '{other}' (expected out, in, or shots)"
+                    ));
+                }
+            };
+            let min_bytes = match args.get("min_bytes") {
+                None | Some(Value::Null) => 0,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    "invalid_args: min_bytes must be a non-negative integer".to_string()
+                })?,
+            };
+            AssertSpec::FileExists {
+                name,
+                dir,
+                min_bytes,
+                negate,
+            }
+        }
+        other => {
+            return Err(format!(
+                "invalid_args: unknown assert kind '{other}' (expected pixel_equals, window_exists, or file_exists)"
+            ));
+        }
+    };
+    Ok(DaemonRequest::Assert(spec))
+}
+
 fn handle_wait(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
-    send_daemon(ctx.base, &build_wait_request(args)?)
+    let req = build_wait_request(args)?;
+    send_for_session(ctx, args, &req)
 }
 
 fn build_clipboard_request(args: &Value) -> Result<DaemonRequest, String> {
@@ -440,11 +695,18 @@ fn build_clipboard_request(args: &Value) -> Result<DaemonRequest, String> {
 }
 
 fn handle_clipboard(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
-    send_daemon(ctx.base, &build_clipboard_request(args)?)
+    let req = build_clipboard_request(args)?;
+    send_for_session(ctx, args, &req)
 }
 
+const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_BATCH_STEPS: usize = 500;
+const MAX_REPEAT_DEPTH: usize = 4;
+
 fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
-    let state = session::load_live(ctx.base).map_err(|e| e.to_string())?;
+    let target = ctx.sessions.resolve(parse_session_selector(args))?;
+    let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let state = session::load_live(&target.base).map_err(|e| e.to_string())?;
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -456,7 +718,7 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
                 let Ok(entries) = fs::read_dir(dir) else {
                     return Vec::new();
                 };
-                entries
+                let mut items: Vec<Value> = entries
                     .flatten()
                     .filter_map(|e| {
                         let meta = e.metadata().ok()?;
@@ -468,22 +730,49 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
                             "bytes": meta.len(),
                         }))
                     })
-                    .collect()
+                    .collect();
+                items.sort_by(|a, b| {
+                    a.get("name")
+                        .and_then(Value::as_str)
+                        .cmp(&b.get("name").and_then(Value::as_str))
+                });
+                items
             };
             Ok(ToolOutput::ok(json!({
                 "in": list_dir(&state.paths.input),
                 "out": list_dir(&state.paths.out),
+                "shots": list_dir(&state.paths.shots),
             })))
         }
         "put" => {
             let name = safe_filename(args.get("name").and_then(Value::as_str))?;
-            let text = args
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "invalid_args: text is required for put".to_string())?;
-            if text.len() > 1024 * 1024 {
-                return Err("invalid_args: put text limited to 1 MiB".into());
-            }
+            let text = args.get("text").and_then(Value::as_str);
+            let b64 = args.get("base64").and_then(Value::as_str);
+            let bytes: Vec<u8> = match (text, b64) {
+                (Some(_), Some(_)) => {
+                    return Err(
+                        "invalid_args: specify either text or base64 for put, not both".into(),
+                    );
+                }
+                (None, None) => {
+                    return Err("invalid_args: text or base64 is required for put".into());
+                }
+                (Some(t), None) => {
+                    if t.len() > MAX_FILE_BYTES {
+                        return Err("invalid_args: put payload limited to 10 MiB".into());
+                    }
+                    t.as_bytes().to_vec()
+                }
+                (None, Some(encoded)) => {
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(encoded.trim())
+                        .map_err(|e| format!("invalid_args: invalid base64 payload: {e}"))?;
+                    if decoded.len() > MAX_FILE_BYTES {
+                        return Err("invalid_args: decoded base64 payload limited to 10 MiB".into());
+                    }
+                    decoded
+                }
+            };
             let overwrite = args
                 .get("overwrite")
                 .and_then(Value::as_bool)
@@ -492,33 +781,81 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
             if dst.exists() && !overwrite {
                 return Err("invalid_args: file already exists (pass overwrite: true)".into());
             }
-            fs::write(&dst, text).map_err(|e| format!("io_error: {e}"))?;
+            fs::write(&dst, &bytes).map_err(|e| format!("io_error: {e}"))?;
             Ok(ToolOutput::ok(json!({
                 "ok": true,
                 "name": name,
-                "bytes": text.len(),
+                "bytes": bytes.len(),
                 "sandbox_path": format!("/sandbox/in/{name}"),
             })))
         }
         "get" => {
             let name = safe_filename(args.get("name").and_then(Value::as_str))?;
+            let encoding = args
+                .get("encoding")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            if !matches!(encoding, "auto" | "utf8" | "base64") {
+                return Err(format!(
+                    "invalid_args: unknown encoding '{encoding}' (expected auto, utf8, or base64)"
+                ));
+            }
             let src = state.paths.out.join(name);
             let meta = fs::symlink_metadata(&src)
                 .map_err(|_| format!("not_found: /sandbox/out/{name} does not exist"))?;
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err("invalid_args: target must be a regular file".into());
             }
-            if meta.len() > 1024 * 1024 {
-                return Err("invalid_args: file exceeds 1 MiB text read limit".into());
+            if meta.len() > MAX_FILE_BYTES as u64 {
+                return Err("invalid_args: file exceeds 10 MiB read limit".into());
             }
             let bytes = fs::read(&src).map_err(|e| format!("io_error: {e}"))?;
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            Ok(ToolOutput::ok(json!({
-                "ok": true,
-                "name": name,
-                "bytes": bytes.len(),
-                "text": text,
-            })))
+            let len = bytes.len();
+            match encoding {
+                "base64" => {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    Ok(ToolOutput::ok(json!({
+                        "ok": true,
+                        "name": name,
+                        "bytes": len,
+                        "encoding": "base64",
+                        "base64": encoded,
+                    })))
+                }
+                "utf8" => {
+                    let text = String::from_utf8(bytes).map_err(|_| {
+                        "invalid_args: file is not valid UTF-8 (pass encoding: 'base64')"
+                            .to_string()
+                    })?;
+                    Ok(ToolOutput::ok(json!({
+                        "ok": true,
+                        "name": name,
+                        "bytes": len,
+                        "encoding": "utf8",
+                        "text": text,
+                    })))
+                }
+                _ => match String::from_utf8(bytes) {
+                    Ok(text) => Ok(ToolOutput::ok(json!({
+                        "ok": true,
+                        "name": name,
+                        "bytes": len,
+                        "encoding": "utf8",
+                        "text": text,
+                    }))),
+                    Err(err) => {
+                        let encoded =
+                            base64::engine::general_purpose::STANDARD.encode(err.into_bytes());
+                        Ok(ToolOutput::ok(json!({
+                            "ok": true,
+                            "name": name,
+                            "bytes": len,
+                            "encoding": "base64",
+                            "base64": encoded,
+                        })))
+                    }
+                },
+            }
         }
         other => Err(format!("invalid_args: unknown files action '{other}'")),
     }
@@ -529,19 +866,34 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
         .get("steps")
         .and_then(Value::as_array)
         .ok_or_else(|| "invalid_args: steps array is required".to_string())?;
-    if steps.is_empty() || steps.len() > 200 {
-        return Err("invalid_args: batch requires 1 to 200 steps".into());
-    }
-    let step_delay_ms = args
-        .get("step_delay_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(2000);
+    let step_delay_ms = opt_u64_range(args, "step_delay_ms", 0, 2000)?.unwrap_or(0);
     let compact = args.get("compact").and_then(Value::as_bool).unwrap_or(true);
+    let continue_on_error = args
+        .get("continue_on_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
-    let mut batch_steps = Vec::with_capacity(steps.len());
+    let mut root_vars = BTreeMap::new();
+    if let Some(vars_val) = args.get("vars") {
+        let obj = vars_val
+            .as_object()
+            .ok_or_else(|| "invalid_args: vars must be a JSON object".to_string())?;
+        for (k, v) in obj {
+            root_vars.insert(k.clone(), v.clone());
+        }
+    }
 
-    for (idx, step) in steps.iter().enumerate() {
+    let mut expanded = Vec::new();
+    expand_batch_steps(steps, &root_vars, 0, &mut expanded)?;
+    if expanded.is_empty() || expanded.len() > MAX_BATCH_STEPS {
+        return Err(format!(
+            "invalid_args: batch requires 1 to {MAX_BATCH_STEPS} expanded steps"
+        ));
+    }
+
+    let mut batch_steps = Vec::with_capacity(expanded.len());
+
+    for (idx, step) in expanded.iter().enumerate() {
         let tool = step
             .get("tool")
             .and_then(Value::as_str)
@@ -550,7 +902,21 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
             .get("label")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let step_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+        let step_args = normalize_batch_step_args(idx, step.get("args")).map_err(|err| {
+            let mut report = json!({
+                "ok": false,
+                "validation_error_step": idx,
+                "completed_steps": 0,
+                "tool": tool,
+                "error": err,
+            });
+            if let Some(ref lbl) = label
+                && let Some(obj) = report.as_object_mut()
+            {
+                obj.insert("label".into(), json!(lbl));
+            }
+            serde_json::to_string(&report).unwrap_or(err)
+        })?;
         let request = match tool {
             "click" => build_click_request(&step_args),
             "type" => build_type_request(&step_args),
@@ -559,6 +925,7 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
             "screenshot" => build_screenshot_request(&step_args),
             "exec" => build_exec_request(&step_args),
             "clipboard" => build_clipboard_request(&step_args),
+            "assert" => build_assert_request(&step_args),
             other => {
                 return Err(format!(
                     "invalid_args: step {idx} unsupported tool '{other}'"
@@ -568,8 +935,8 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
         .map_err(|err| {
             let mut report = json!({
                 "ok": false,
-                "failed_step": idx,
-                "completed_steps": idx,
+                "validation_error_step": idx,
+                "completed_steps": 0,
                 "tool": tool,
                 "error": err,
             });
@@ -587,14 +954,304 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
         });
     }
 
-    send_daemon(
-        ctx.base,
-        &DaemonRequest::Batch {
-            steps: batch_steps,
-            step_delay_ms,
-            compact,
+    let req = DaemonRequest::Batch {
+        steps: batch_steps,
+        step_delay_ms,
+        compact,
+        continue_on_error,
+    };
+    send_for_session(ctx, args, &req)
+}
+
+fn expand_batch_steps(
+    steps: &[Value],
+    vars: &BTreeMap<String, Value>,
+    depth: usize,
+    out: &mut Vec<Value>,
+) -> Result<(), String> {
+    if depth > MAX_REPEAT_DEPTH {
+        return Err(format!(
+            "invalid_args: batch repeat nesting exceeds max depth of {MAX_REPEAT_DEPTH}"
+        ));
+    }
+    for (idx, raw_step) in steps.iter().enumerate() {
+        let Some(obj) = raw_step.as_object() else {
+            return Err(format!("invalid_args: step {idx} must be an object"));
+        };
+        if let Some(repeat_spec) = obj.get("repeat") {
+            let sub_steps = obj.get("steps").and_then(Value::as_array).ok_or_else(|| {
+                format!("invalid_args: repeat block at step {idx} requires a steps array")
+            })?;
+            let resolved_repeat = substitute_value(repeat_spec, vars);
+            match resolved_repeat {
+                Value::Number(n) => {
+                    let count = n.as_u64().ok_or_else(|| {
+                        format!("invalid_args: repeat count at step {idx} must be a non-negative integer")
+                    })?;
+                    if count as usize > MAX_BATCH_STEPS {
+                        return Err(format!(
+                            "invalid_args: repeat count {count} exceeds max {MAX_BATCH_STEPS} steps"
+                        ));
+                    }
+                    for i in 0..count {
+                        let mut scope = vars.clone();
+                        scope.insert("index".to_string(), json!(i));
+                        expand_batch_steps(sub_steps, &scope, depth + 1, out)?;
+                        if out.len() > MAX_BATCH_STEPS {
+                            return Err(format!(
+                                "invalid_args: batch exceeds max {MAX_BATCH_STEPS} expanded steps"
+                            ));
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    if items.len() > MAX_BATCH_STEPS {
+                        return Err(format!(
+                            "invalid_args: repeat array length {} exceeds max {MAX_BATCH_STEPS} steps",
+                            items.len()
+                        ));
+                    }
+                    for (i, item) in items.into_iter().enumerate() {
+                        let mut scope = vars.clone();
+                        scope.insert("index".to_string(), json!(i));
+                        match item {
+                            Value::Object(map) => {
+                                for (k, v) in map {
+                                    scope.insert(k, v);
+                                }
+                            }
+                            other => {
+                                scope.insert("item".to_string(), other);
+                            }
+                        }
+                        expand_batch_steps(sub_steps, &scope, depth + 1, out)?;
+                        if out.len() > MAX_BATCH_STEPS {
+                            return Err(format!(
+                                "invalid_args: batch exceeds max {MAX_BATCH_STEPS} expanded steps"
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "invalid_args: repeat at step {idx} must be an integer or array"
+                    ));
+                }
+            }
+        } else {
+            if out.len() >= MAX_BATCH_STEPS {
+                return Err(format!(
+                    "invalid_args: batch exceeds max {MAX_BATCH_STEPS} expanded steps"
+                ));
+            }
+            if vars.is_empty() {
+                out.push(raw_step.clone());
+            } else {
+                out.push(substitute_value(raw_step, vars));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn substitute_value(val: &Value, vars: &BTreeMap<String, Value>) -> Value {
+    if vars.is_empty() {
+        return val.clone();
+    }
+    match val {
+        Value::String(s) => substitute_string(s, vars),
+        Value::Array(arr) => Value::Array(arr.iter().map(|v| substitute_value(v, vars)).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), substitute_value(v, vars)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn substitute_string(s: &str, vars: &BTreeMap<String, Value>) -> Value {
+    // Exact "${var}" preserves native JSON types (integers, floats, booleans, arrays).
+    if let Some(inner) = s.strip_prefix("${").and_then(|t| t.strip_suffix('}'))
+        && !inner.is_empty()
+        && !inner.contains('{')
+        && !inner.contains('}')
+        && let Some(found) = vars.get(inner)
+    {
+        return found.clone();
+    }
+    if !s.contains("${") {
+        return Value::String(s.to_string());
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("${") {
+        out.push_str(&rest[..pos]);
+        let after_open = &rest[pos + 2..];
+        if let Some(end) = after_open.find('}') {
+            let key = &after_open[..end];
+            if let Some(found) = vars.get(key) {
+                match found {
+                    Value::String(vs) => out.push_str(vs),
+                    Value::Null => {}
+                    other => out.push_str(&other.to_string()),
+                }
+            } else {
+                out.push_str("${");
+                out.push_str(key);
+                out.push('}');
+            }
+            rest = &after_open[end + 1..];
+        } else {
+            out.push_str(&rest[pos..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    Value::String(out)
+}
+
+fn build_request_access(args: &Value) -> Result<DaemonRequest, String> {
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "invalid_args: reason is required to explain why access is needed".to_string()
+        })?
+        .to_string();
+    let net = args.get("net").and_then(Value::as_bool).unwrap_or(false);
+    let mut mounts = Vec::new();
+    if let Some(raw_mounts) = args.get("mounts") {
+        let arr = raw_mounts.as_array().ok_or_else(|| {
+            "invalid_args: mounts must be an array of {source, mode, target?}".to_string()
+        })?;
+        if arr.len() > 8 {
+            return Err("invalid_args: at most 8 mounts may be requested at once".into());
+        }
+        for (idx, item) in arr.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| {
+                format!("invalid_args: mounts[{idx}] must be an object with source and mode")
+            })?;
+            let raw_src = obj
+                .get("source")
+                .or_else(|| obj.get("path"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("invalid_args: mounts[{idx}].source is required"))?;
+            let mode_str = obj.get("mode").and_then(Value::as_str).unwrap_or("cow");
+            let mode: MountMode = mode_str
+                .parse()
+                .map_err(|e: unbox_core::Error| format!("invalid_args: mounts[{idx}]: {e}"))?;
+            let src_path = expand_tilde(raw_src)
+                .map_err(|e| format!("invalid_args: mounts[{idx}].source: {e}"))?;
+            let mut spec = MountSpec::new(src_path, mode)
+                .map_err(|e| format!("invalid_args: mounts[{idx}]: {e}"))?
+                .with_guards(true);
+            if let Some(raw_target) = obj.get("target").and_then(Value::as_str) {
+                let target_path = expand_tilde(raw_target)
+                    .map_err(|e| format!("invalid_args: mounts[{idx}].target: {e}"))?;
+                spec = spec
+                    .with_target(target_path)
+                    .map_err(|e| format!("invalid_args: mounts[{idx}].target: {e}"))?;
+            }
+            mounts.push(spec);
+        }
+    }
+    if !net && mounts.is_empty() {
+        return Err(
+            "invalid_args: request_access requires net=true and/or at least one mount".into(),
+        );
+    }
+    Ok(DaemonRequest::RequestAccess {
+        reason,
+        net,
+        mounts,
+    })
+}
+
+fn parse_session_dimensions(
+    args: &Value,
+    default: Option<Resolution>,
+) -> Result<(u32, u32), String> {
+    let from_res = match args.get("res") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let r: Resolution = s.parse().map_err(|e: unbox_core::Error| e.to_string())?;
+            Some((r.width, r.height))
+        }
+        Some(_) => {
+            return Err("invalid_args: res must be a 'WIDTHxHEIGHT' string".into());
+        }
+    };
+    let explicit_w = opt_u32(args, "width")?;
+    let explicit_h = opt_u32(args, "height")?;
+    let fallback = from_res.or_else(|| default.map(|r| (r.width, r.height)));
+    let width = match (explicit_w, fallback) {
+        (Some(w), _) => w,
+        (None, Some((w, _))) => w,
+        (None, None) => return Err("invalid_args: width (or res) is required".into()),
+    };
+    let height = match (explicit_h, fallback) {
+        (Some(h), _) => h,
+        (None, Some((_, h))) => h,
+        (None, None) => return Err("invalid_args: height (or res) is required".into()),
+    };
+    Ok((width, height))
+}
+
+fn normalize_batch_step_args(idx: usize, raw: Option<&Value>) -> Result<Value, String> {
+    match raw {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(v @ Value::Object(_)) => Ok(v.clone()),
+        Some(Value::String(s)) => {
+            if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(s.trim()) {
+                Ok(parsed)
+            } else {
+                Err(format!(
+                    "invalid_args: step[{idx}].args must be a JSON object, got string"
+                ))
+            }
+        }
+        Some(other) => {
+            let kind = match other {
+                Value::Array(_) => "array",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                _ => "non-object",
+            };
+            Err(format!(
+                "invalid_args: step[{idx}].args must be a JSON object, got {kind}"
+            ))
+        }
+    }
+}
+
+fn parse_pace(val: Option<&Value>) -> Result<InputPace, String> {
+    match val {
+        None | Some(Value::Null) => Ok(InputPace::Compat),
+        Some(v) => match v.as_str() {
+            Some("compat") => Ok(InputPace::Compat),
+            Some("fast") => Ok(InputPace::Fast),
+            _ => Err("invalid_args: pace must be 'compat' or 'fast'".into()),
         },
-    )
+    }
+}
+
+fn parse_after(val: Option<&Value>) -> Result<AfterAction, String> {
+    match val {
+        None | Some(Value::Null) => Ok(AfterAction::None),
+        Some(v) => match v.as_str() {
+            Some("none") => Ok(AfterAction::None),
+            Some("changed_crop") => Ok(AfterAction::ChangedCrop),
+            Some("full") => Ok(AfterAction::Full),
+            Some("thumbnail") => Ok(AfterAction::Thumbnail),
+            _ => Err(
+                "invalid_args: after must be 'none', 'changed_crop', 'full', or 'thumbnail'".into(),
+            ),
+        },
+    }
 }
 
 fn parse_window_selector(val: Option<&Value>) -> (Option<u64>, Option<String>) {
@@ -722,10 +1379,6 @@ fn opt_u32(args: &Value, key: &str) -> Result<Option<u32>, String> {
     }
 }
 
-fn req_u32(args: &Value, key: &str) -> Result<u32, String> {
-    opt_u32(args, key)?.ok_or_else(|| format!("invalid_args: {key} is required"))
-}
-
 fn opt_i32(args: &Value, key: &str) -> Result<Option<i32>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -734,5 +1387,171 @@ fn opt_i32(args: &Value, key: &str) -> Result<Option<i32>, String> {
             .and_then(|n| i32::try_from(n).ok())
             .map(Some)
             .ok_or_else(|| format!("invalid_args: {key} must be an integer")),
+    }
+}
+
+fn opt_u64_range(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+            _ => Err(format!(
+                "invalid_args: {key} must be an integer between {min} and {max}"
+            )),
+        },
+    }
+}
+
+fn opt_f32_range(args: &Value, key: &str, min: f32, max: f32) -> Result<Option<f32>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(n) if n.is_finite() && (min as f64..=max as f64).contains(&n) => {
+                Ok(Some(n as f32))
+            }
+            _ => Err(format!(
+                "invalid_args: {key} must be a number between {min} and {max}"
+            )),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_numeric_range_rejects_out_of_bounds_values() {
+        assert!(build_screenshot_request(&json!({"quality": 300})).is_err());
+        assert!(build_screenshot_request(&json!({"quality": 0})).is_err());
+        assert!(build_screenshot_request(&json!({"scale": 9.0})).is_err());
+        assert!(build_click_request(&json!({"button": 99})).is_err());
+        assert!(build_click_request(&json!({"count": 10})).is_err());
+        assert!(build_click_request(&json!({"hover_ms": 999})).is_err());
+        assert!(build_type_request(&json!({"delay_ms": 0})).is_err());
+        assert!(build_click_request(&json!({"button": 1, "hover_ms": 0, "pace": "fast"})).is_ok());
+    }
+
+    #[test]
+    fn batch_repeat_and_vars_expand_with_native_types() {
+        let raw = vec![json!({
+            "repeat": [
+                {"x": 100, "y": 200, "name": "alpha"},
+                {"x": 300, "y": 400, "name": "beta"}
+            ],
+            "steps": [
+                {
+                    "label": "click-${name}-${index}",
+                    "tool": "click",
+                    "args": {"x": "${x}", "y": "${y}", "pace": "${pace}"}
+                }
+            ]
+        })];
+        let mut vars = BTreeMap::new();
+        vars.insert("pace".to_string(), json!("fast"));
+        let mut expanded = Vec::new();
+        expand_batch_steps(&raw, &vars, 0, &mut expanded).unwrap();
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0]["label"], json!("click-alpha-0"));
+        assert_eq!(expanded[0]["args"]["x"], json!(100));
+        assert_eq!(expanded[0]["args"]["y"], json!(200));
+        assert_eq!(expanded[0]["args"]["pace"], json!("fast"));
+        assert_eq!(expanded[1]["label"], json!("click-beta-1"));
+        assert_eq!(expanded[1]["args"]["x"], json!(300));
+    }
+
+    #[test]
+    fn screenshot_infers_png_from_save_name_when_format_omitted() {
+        let format_of = |args: Value| match build_screenshot_request(&args).unwrap() {
+            DaemonRequest::Screenshot { format, .. } => format,
+            other => panic!("expected Screenshot request, got {other:?}"),
+        };
+
+        assert_eq!(
+            format_of(json!({"save_name": "duck.png"})),
+            ImageFormat::Png
+        );
+        assert_eq!(
+            format_of(json!({"save_name": "DUCK.PNG"})),
+            ImageFormat::Png
+        );
+        assert_eq!(
+            format_of(json!({"save_name": "duck.png", "format": "jpeg"})),
+            ImageFormat::Jpeg
+        );
+        assert_eq!(
+            format_of(json!({"save_name": "duck.jpg"})),
+            ImageFormat::Jpeg
+        );
+    }
+
+    #[test]
+    fn parses_session_res_batch_args_and_type_pointer_target() {
+        let def = Resolution::new(800, 600).unwrap();
+        assert_eq!(
+            parse_session_dimensions(&json!({"res": "1280x720"}), Some(def)).unwrap(),
+            (1280, 720)
+        );
+        assert_eq!(
+            parse_session_dimensions(&json!({"res": "1280x720", "width": 1024}), Some(def))
+                .unwrap(),
+            (1024, 720)
+        );
+        assert!(parse_session_dimensions(&json!({}), None).is_err());
+
+        // Stringified JSON object args are auto-parsed; invalid non-objects give a clear error.
+        let parsed = normalize_batch_step_args(2, Some(&json!("{\"text\": \"hi\"}"))).unwrap();
+        assert_eq!(parsed["text"], json!("hi"));
+        let bad = normalize_batch_step_args(2, Some(&json!("not-json"))).unwrap_err();
+        assert!(bad.contains("step[2].args must be a JSON object"));
+        let bad_arr = normalize_batch_step_args(1, Some(&json!([1, 2]))).unwrap_err();
+        assert!(bad_arr.contains("step[1].args must be a JSON object, got array"));
+
+        // type x/y requires both coordinates and threads grid cleanly.
+        assert!(build_type_request(&json!({"key": "a", "x": 100})).is_err());
+        match build_type_request(&json!({"key": "KP_Decimal", "x": 120, "y": 240, "grid": 50}))
+            .unwrap()
+        {
+            DaemonRequest::Keyboard { x, y, grid, .. } => {
+                assert_eq!((x, y, grid), (Some(120), Some(240), 50));
+            }
+            other => panic!("expected Keyboard request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn request_access_validates_reason_mounts_and_enforces_guards() {
+        // Missing reason or empty capabilities rejected
+        assert!(build_request_access(&json!({"net": true})).is_err());
+        assert!(build_request_access(&json!({"reason": "just because"})).is_err());
+        assert!(
+            build_request_access(&json!({
+                "reason": "bad path",
+                "mounts": [{"source": "/", "mode": "ro"}]
+            }))
+            .is_err()
+        );
+
+        // Valid request parses cleanly and always forces guards=true
+        match build_request_access(&json!({
+            "reason": "Need browser profile and internet",
+            "net": true,
+            "mounts": [{"source": "/tmp/profile", "mode": "rw"}]
+        }))
+        .unwrap()
+        {
+            DaemonRequest::RequestAccess {
+                reason,
+                net,
+                mounts,
+            } => {
+                assert_eq!(reason, "Need browser profile and internet");
+                assert!(net);
+                assert_eq!(mounts.len(), 1);
+                assert_eq!(mounts[0].mode, MountMode::Rw);
+                assert!(mounts[0].guards);
+            }
+            other => panic!("expected RequestAccess, got {other:?}"),
+        }
     }
 }

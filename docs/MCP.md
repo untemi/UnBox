@@ -1,7 +1,8 @@
 # MCP contract
 
-`unbox mcp` is a stdio JSON-RPC 2.0 server for one isolated headless desktop
-session.
+`unbox mcp` is a stdio JSON-RPC 2.0 server for isolated headless desktop
+sessions (supporting both single-session callers and multiple concurrent
+isolated sessions over a single shared MCP process).
 
 **Contract version:** 2.2.0
 **Tool count:** 10
@@ -14,36 +15,59 @@ session.
 - Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`,
   `tools/call`.
 - Tool success returns `content` with one JSON text block and, for screenshots
-  (unless `no_image: true`), one base64 `image` block.
+  (unless `no_image: true`) or `click`/`type` with `after` enabled, one base64
+  `image` block.
 - Tool errors return `isError: true` with a prefixed text message
   (`invalid_args:`, `no_session:`, `window_not_found:`, `timed_out:`,
-  `no_change:`, `sandbox_error:`, `protocol_error:`, `not_found:`).
+  `no_change:`, `assertion_failed:`, `sandbox_error:`, `protocol_error:`,
+  `not_found:`, `io_error:`).
 
 ## Security model
 
-The host user declares the sandbox policy when launching `unbox mcp`
+The host user declares the initial sandbox policy when launching `unbox mcp`
 (`--ro`, `--cow`, `--rw`, `--net`, `--gpu`, `--no-gpu`, `--allow-32bit`,
 `--max-procs`, `--no-sandbox`). GPU passthrough (`/dev/dri` + hardware
 GLES/dmabuf) is enabled automatically when a usable host render node is present
 and falls back to Pixman CPU rendering otherwise (or with `--no-gpu`). The MCP
-server exposes **zero tools** to widen host mounts, enable networking, or
-disable sandboxing.
+server exposes **zero tools** to self-approve host mounts, enable networking, or
+disable sandboxing. At runtime, an agent may call
+`session {action: "request_access", ...}` to display a host-side always-on-top
+native approval overlay (`unbox internal-prompt`) on the user's real desktop;
+sensitive credential paths are always hard-blocked, `Allow` is armed only after
+a 500ms anti-clickjacking cooldown, the user can downgrade `rw` requests to
+overlayfs `cow` with one click, and only explicit human approval updates the
+live session policy for subsequent `exec` launches.
 
 Sessions spawned via `session {action: "start"}` detach cleanly into their own
 process group and persist across short-lived callers until explicitly stopped
-with `session {action: "stop"}` or `unbox stop`.
+with `session {action: "stop"}` or `unbox stop` (with exited daemon children
+reaped cleanly so long-lived MCP processes never accumulate `<defunct>` zombies).
+Each live `unbox mcp` process holds an exclusive kernel `flock` lease on its
+root base directory (`mcp-owner.lock`); if another live MCP server already owns
+that base, or if multiple concurrent sessions are started on the **same** shared
+`unbox mcp` process (e.g. a host harness multiplexing multiple agent threads
+over one stdio server), each concurrent session automatically leases its own
+isolated sub-base (`<base>/agents/mcp-<pid>[-N]`) and dispatches tool calls on
+concurrent worker threads without head-of-line blocking. Every tool accepts an
+optional `session` (`session_id` or `name`) parameter; omitting `session` works
+when zero or one session is active and fails fast with an ambiguity error when
+two or more sessions are live on the same MCP server so agents can never
+accidentally collide or stop each other's sessions.
 
 ## Tool inventory (10)
 
+All 10 tools accept an optional `session` string (`session_id` or `name`,
+required whenever multiple sessions run concurrently on a shared MCP server).
+
 | Tool | Arguments and defaults | Behavior |
 |---|---|---|
-| `session` | `action`: `status` (default), `start`, `stop`, `resize`; `width`, `height` | Manage the embedded compositor session. `start` attaches if already running. |
-| `exec` | `command` (required); `background` false; `timeout_ms` 30000; `cwd`; `wait_window_ms` (default 3000 if background, else 0) | Run a shell command or launch a GUI app inside the sandbox (packaged Linux runtimes such as Flatpak work automatically without nested `bwrap`). Returns stdout/stderr/exit_code or background PID + window. |
-| `windows` | `action`: `list` (default), `focus`, `close`, `resize`, `move`, `maximize`; `window` (id or title/app_id query; optional, defaults to focused window); `x`, `y`, `width`, `height` | Inspect and control Wayland toplevel windows. |
-| `screenshot` | `window`; `region` `[x, y, w, h]`; `format` `jpeg` or `png` (default `jpeg`); `quality` 80; `scale` 1.0; `grid` 0; `mark` (`[x, y]` or `"last"`); `save_name`; `sample` (`[[x, y], ...]`, max 32); `no_image` false; `if_changed` false | Capture directly from the compositor framebuffer. Automatically saves to `<base>/shots/shot-NNNN.<ext>` (rolling cap of 64 auto-saved shots) or `<base>/shots/<save_name>` and returns `path` unless `no_image: true` without `save_name`. `if_changed: true` skips encoding, saving, and attaching an image when unchanged (`unchanged: true`, `skipped: true`). `grid >= 40` draws a faint dashed half-step sub-grid automatically. `sample` reads exact RGB hex colors before overlays. |
-| `click` | `action`: `click` (default), `move`, `drag`, `scroll`; `x`, `y`, `to_x`, `to_y`; `window`; `button` 1; `count` 1; `hover_ms` 20; `hold_ms` 35; `duration_ms` 150; `direction` (`up`/`down`/`left`/`right`); `amount` 3; `scroll_dx` 0; `scroll_dy` 0; `modifiers`; `check_change` false; `expect_change` false; `settle_ms` 200 | Send pointer input directly to the compositor. Clicks auto-hover before pressing. `direction: "up"` scrolls up (`scroll_dy = -amount`; zoom behavior is app-dependent). `check_change` returns `changed` + `changed_box`; `expect_change` fails with `no_change:` if no pixels changed within `settle_ms` (exits early on first change). |
-| `type` | `action`: `type` (default), `key`, `hotkey`, `down`, `up`, `release`; `text`; `key`; `combo`; `window`; `delay_ms` 4; `method`: `auto` (default), `keys`, `paste`; `check_change` false; `expect_change` false; `settle_ms` 200 | Send keyboard input directly to the focused or specified window. Modifiers flush cleanly before the main key press, and consecutive shifted characters coalesce Shift. `method: "auto"` uses in-process clipboard paste for long or non-ASCII text automatically (`"keys"` forces key events; `"paste"` forces paste). Supports `check_change` and `expect_change`. |
-| `wait` | `kind`: `time` (default), `window`, `window_gone`, `stable`, `change`; `window`; `ms` 500; `timeout_ms` 5000; `quiet_ms` 300 | Wait for time, a window to open/close, framebuffer pixels to change (`change`, returns `changed_box`), or framebuffer pixels to stop changing (`stable`). |
+| `session` | `session`; `action`: `status` (default), `start`, `stop`, `resize`, `request_access`; `width`, `height`, or `res` (`WIDTHxHEIGHT`); `name`; `fresh` false; for `request_access`: `reason` (required), `net` false, `mounts` (`[{source, mode?, target?}]`, max 8) | Manage embedded compositor sessions. `start` attaches if a matching session is already running unless `fresh: true` is passed; calling `start` with a distinct `name` or `fresh: true` while another live session is active on the same MCP server automatically leases a brand-new isolated base without disturbing existing sessions (returning `session_id`, `name`, `base`, `isolated`, and `active_sessions`). `status` without `session` lists all active sessions when multiple are running. `stop` requires `session` when multiple sessions are active and is idempotent when a named session is already stopped. `request_access` validates paths against a sensitive-path blocklist and opens an always-on-top native approval popup on the host user's real desktop (500ms arming cooldown, 60s auto-deny, optional one-click `Safe COW` downgrade for `rw`); approved grants take effect on the next `exec`. |
+| `exec` | `command` (required); `background` false; `timeout_ms` 30000; `cwd`; `wait_window_ms` (default 3000 if background, else 0) | Run a shell command or launch a GUI app inside the sandbox (packaged Linux runtimes such as Flatpak work automatically without nested `bwrap`; missing explicit `flatpak run` targets fail cleanly). Background launches fail fast with stderr if the process exits non-zero before opening a window. |
+| `windows` | `action`: `list` (default), `focus`, `close`, `resize`, `move`, `maximize`; `window` (id or title/app_id query; optional, defaults to focused window); `x`, `y`, `width`, `height` | Inspect and control Wayland toplevel windows. `list` also returns live `popups` bounds (menus/tooltips), and mutating actions return refreshed geometry after pumping. |
+| `screenshot` | `window`; `region` `[x, y, w, h]`; `format` `jpeg` or `png` (default `jpeg`, or `png` when `save_name` ends with `.png`); `quality` 80 (1 to 100); `scale` 1.0 (0.1 to 4.0); `grid` 0 (0 to 1000); `mark` (`[x, y]` or `"last"`); `save_name`; `sample` (`[[x, y], ...]`, max 32); `no_image` false; `if_changed` false; `cursor` true | Capture directly from the compositor framebuffer after flushing pending Wayland frame callbacks and settling recent post-input commits (reports `frame_age_ms`). Draws the live pointer cursor and translucent cyan full-screen alignment hairlines (with a 14px clearance gap around the tip and edge coordinate badges) by default after sampling and diffing (set `cursor: false` for a raw capture), and reports `pointer: [x, y]` in metadata. `grid` lines align to true screen coordinates even on cropped regions, and `grid >= 40` draws a faint dashed half-step sub-grid automatically. Automatically saves to `<base>/shots/shot-NNNN.<ext>` (rolling cap of 64 auto-saved shots) or `<base>/shots/<save_name>` and returns `path` unless `no_image: true` without `save_name` (which also bypasses PNG/JPEG encoding). `if_changed: true` skips encoding, saving, and attaching an image when unchanged for the same format/quality/region/overlays/cursor (`unchanged: true`, `skipped: true`). `sample` reads exact RGB hex colors before overlays. |
+| `click` | `action`: `click` (default), `move`, `drag`, `scroll`; `x`, `y`, `to_x`, `to_y`; `window`; `button` 1 (1 to 5); `count` 1 (1 to 5); `pace`: `compat` (default) or `fast`; `hover_ms` (40 compat, 0 fast); `hold_ms` (50 compat, 8 fast); `duration_ms` 150; `direction` (`up`/`down`/`left`/`right`); `amount` 3; `scroll_dx` 0; `scroll_dy` 0; `modifiers`; `region` `[x, y, w, h]`; `check_change` false; `expect_change` false; `settle_ms` 350; `after`: `none` (default), `changed_crop`, `full`, `thumbnail`; `crop_pad` 24; `grid` 0 | Send pointer input directly to the compositor. Clicks auto-hover with a frame-synced cross-panel approach before pressing, and the diff baseline is captured after hover settles. `pace: "fast"` reduces input pacing for rapid bursts. `region` scopes change detection to a sub-rectangle. Diff checks immediately flush pending frame callbacks, ignore sub-threshold GPU noise (`4/255`), and report `changed`, `changed_box`, `changed_pct`, `popup_count`/`popups` when popups are open, and `popup_delta` on transitions. All `after` modes (`changed_crop`, `full`, `thumbnail`) wait a brief quiet window after the first frame commit, support optional screen-aligned `grid` on `changed_crop`/`full`, report metadata, `pointer`, and `frame_age_ms`, and attach the JPEG (with live cursor overlay and `shot_path`) in the same response. |
+| `type` | `action`: `type` (default), `key`, `hotkey`, `down`, `up`, `release`; `text`; `key`; `combo`; `x`, `y`; `window`; `pace`: `compat` (default) or `fast`; `delay_ms` (4 compat, 1 fast); `method`: `auto` (default), `keys`, `paste`; `region` `[x, y, w, h]`; `check_change` false; `expect_change` false; `settle_ms` 350; `after`: `none` (default), `changed_crop`, `full`, `thumbnail`; `crop_pad` 24; `grid` 0 | Send keyboard input directly to the focused or specified window (supports XKB/numpad keys `KP_0`-`KP_9`, `KP_Decimal`, `KP_Enter`, `KP_Add`, `KP_Subtract`, `KP_Multiply`, `KP_Divide`, `F1`-`F24`, right modifiers, and punctuation aliases). Optional `x`/`y` moves the pointer into a sub-panel before sending keys for pointer-routed apps. Modifiers flush cleanly before the main key press, and consecutive shifted characters coalesce Shift. `method: "auto"` uses keystrokes up to 128 ASCII chars and in-process clipboard paste for longer or non-ASCII text (`"keys"` forces key events; `"paste"` forces paste). Supports `pace`, `region`, `check_change`, `expect_change`, `after`, and `grid`. |
+| `wait` | `kind`: `time` (default), `window`, `window_gone`, `stable`, `change`; `window`; `region` `[x, y, w, h]`; `ms` 500; `timeout_ms` 5000; `quiet_ms` 300 | Wait for time, a window to open/close, framebuffer pixels to change (`change`, returns `changed_box`), or framebuffer pixels to stop changing (`stable`, which flushes pending frame callbacks, waits briefly for an initial post-input commit when called right after input, and reports `commits_seen` and `frame_age_ms`). `stable` and `change` honor optional `window` and `region` scoping. |
 | `clipboard` | `action`: `read`, `write`; `text` | Read or write the isolated compositor clipboard (host clipboard is never touched). |
-| `files` | `action`: `list`, `put`, `get`; `name`; `text` (max 1 MiB); `overwrite` false | Exchange files strictly through `/sandbox/in` and `/sandbox/out`. Rejects path separators and symlinks. |
-| `batch` | `step_delay_ms` 0 (0 to 2000); `compact` true; `steps` (1 to 200 items of `{label?, tool, args}` where `tool` is `click`, `type`, `wait`, `windows`, `screenshot`, `exec`, or `clipboard`) | Run a multi-step sequence in one daemon-side RPC round trip (skipping image encoding for intermediate screenshots). Returns a compact summary by default (`completed_steps`, labeled/informative steps, `last_screenshot`; set `compact: false` for all steps). Stops on first error and attaches the last captured screenshot image. |
+| `files` | `action`: `list`, `put`, `get`; `name`; `text` or `base64` (max 10 MiB); `encoding`: `auto` (default), `utf8`, `base64`; `overwrite` false | Exchange UTF-8 or binary files strictly through `/sandbox/in` and `/sandbox/out` (which persists under `<base>/out` across `session stop`), and list `in`, `out`, and `shots`. `get` with `encoding: "auto"` returns `text` for valid UTF-8 and `base64` for binary files. Rejects path separators and symlinks. |
+| `batch` | `vars` (object); `step_delay_ms` 0 (0 to 2000); `compact` true; `continue_on_error` false; `steps` (1 to 500 expanded items of `{label?, tool, args}` or `{repeat, steps}` where `tool` is `click`, `type`, `wait`, `windows`, `screenshot`, `exec`, `clipboard`, or `assert`) | Run a parameterized multi-step sequence in one daemon-side RPC round trip (skipping image encoding for intermediate unsaved screenshots). Supports `${var}` substitution (preserving native JSON types for exact `"${var}"`), nested `repeat` blocks (integer count or array of objects/values binding `${index}`), lightweight `assert` steps (`pixel_equals`, `window_exists`, `file_exists`), compact per-step `trace` summaries even when `compact: true`, and optional `continue_on_error: true`. Stringified JSON object `args` are auto-parsed; non-object `args` fail fast with `step[i].args must be a JSON object`. Validation failures report `validation_error_step` and `completed_steps: 0`. Attaches the last captured image. |

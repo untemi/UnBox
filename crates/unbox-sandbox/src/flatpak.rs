@@ -394,40 +394,67 @@ fn exists_on_host_path(cmd: &str) -> bool {
     false
 }
 
+/// Outcome of checking whether a shell command invokes a Flatpak application.
+#[derive(Debug, Clone)]
+pub enum ResolveOutcome {
+    NotFlatpak,
+    Resolved(Box<FlatpakLaunch>),
+    Error(String),
+}
+
 /// Detect whether `command` invokes an installed Flatpak application via:
 /// 1. `flatpak run [options...] <app-id> [args...]`
 /// 2. `<app-id> [args...]` or `/var/lib/flatpak/exports/bin/<app-id> [args...]`
 /// 3. `<app-command> [args...]` when `<app-command>` is not on the host `PATH`
 ///    and matches an installed Flatpak app's `command=` binary.
-pub fn resolve_command(command: &str, mounts: &[MountSpec]) -> Option<FlatpakLaunch> {
+///
+/// Explicit `flatpak run ...` invocations that fail to resolve return
+/// [`ResolveOutcome::Error`] instead of falling through to host `flatpak run`
+/// (which would fail inside seccomp trying to spawn nested `bwrap`).
+pub fn resolve_command_checked(command: &str, mounts: &[MountSpec]) -> ResolveOutcome {
     if command.trim().is_empty() {
-        return None;
+        return ResolveOutcome::NotFlatpak;
     }
     let tokens = scan_leading_tokens(command);
     let mut idx = 0;
     while idx < tokens.len() && parse_env_assignment(&tokens[idx].value).is_some() {
         idx += 1;
     }
-    let first = tokens.get(idx)?.value.as_str();
-    // Short-circuit before discover_roots() when the command is an absolute path
-    // outside Flatpak exports/bin (and not /usr/bin/flatpak), or a shell builtin.
+    let Some(first_tok) = tokens.get(idx) else {
+        return ResolveOutcome::NotFlatpak;
+    };
+    let first = first_tok.value.as_str();
     if first.starts_with('/') && first != "/usr/bin/flatpak" && !first.contains("/exports/bin/") {
-        return None;
+        return ResolveOutcome::NotFlatpak;
     }
     if !first.contains('/') && !first.contains('.') && NON_FLATPAK_COMMANDS.contains(&first) {
-        return None;
+        return ResolveOutcome::NotFlatpak;
     }
     let roots = discover_roots(mounts);
-    resolve_command_in_roots(command, &roots)
+    resolve_command_checked_in_roots(command, &roots)
+}
+
+pub fn resolve_command(command: &str, mounts: &[MountSpec]) -> Option<FlatpakLaunch> {
+    match resolve_command_checked(command, mounts) {
+        ResolveOutcome::Resolved(launch) => Some(*launch),
+        _ => None,
+    }
 }
 
 pub fn resolve_command_in_roots(command: &str, roots: &[PathBuf]) -> Option<FlatpakLaunch> {
-    if command.trim().is_empty() || roots.is_empty() {
-        return None;
+    match resolve_command_checked_in_roots(command, roots) {
+        ResolveOutcome::Resolved(launch) => Some(*launch),
+        _ => None,
+    }
+}
+
+pub fn resolve_command_checked_in_roots(command: &str, roots: &[PathBuf]) -> ResolveOutcome {
+    if command.trim().is_empty() {
+        return ResolveOutcome::NotFlatpak;
     }
     let tokens = scan_leading_tokens(command);
     if tokens.is_empty() {
-        return None;
+        return ResolveOutcome::NotFlatpak;
     }
 
     let mut extra_env = Vec::new();
@@ -441,12 +468,12 @@ pub fn resolve_command_in_roots(command: &str, roots: &[PathBuf]) -> Option<Flat
         }
     }
     if idx >= tokens.len() {
-        return None;
+        return ResolveOutcome::NotFlatpak;
     }
 
     let first = &tokens[idx].value;
     if first.starts_with('/') && first != "/usr/bin/flatpak" && !first.contains("/exports/bin/") {
-        return None;
+        return ResolveOutcome::NotFlatpak;
     }
 
     // Form 1: `flatpak run [flags...] <app-id> [args...]`
@@ -457,13 +484,24 @@ pub fn resolve_command_in_roots(command: &str, roots: &[PathBuf]) -> Option<Flat
         return parse_flatpak_run(command, &tokens, idx + 2, extra_env, roots);
     }
 
+    if roots.is_empty() {
+        return ResolveOutcome::NotFlatpak;
+    }
+
     // Form 2: `<app-id>` or `<root>/exports/bin/<app-id>`
     let candidate_id = extract_exported_app_id(first, roots);
     if let Some(app_id) = candidate_id
         && let Some(resolved) = find_installed_app(roots, &app_id, None, None)
     {
         let tail = &command[tokens[idx].end..];
-        return build_launch(resolved, None, tail, extra_env, Vec::new(), None, roots);
+        if let Some(launch) = build_launch(resolved, None, tail, extra_env, Vec::new(), None, roots)
+        {
+            return ResolveOutcome::Resolved(Box::new(launch));
+        }
+        return ResolveOutcome::Error(format!(
+            "flatpak app '{app_id}' is installed, but its required runtime was not found in {}",
+            format_roots(roots)
+        ));
     }
 
     // Form 3: bare command name (e.g., `my-app`) not found on host PATH
@@ -473,10 +511,24 @@ pub fn resolve_command_in_roots(command: &str, roots: &[PathBuf]) -> Option<Flat
         && let Some(resolved) = find_app_by_command(roots, first)
     {
         let tail = &command[tokens[idx].end..];
-        return build_launch(resolved, None, tail, extra_env, Vec::new(), None, roots);
+        if let Some(launch) = build_launch(resolved, None, tail, extra_env, Vec::new(), None, roots)
+        {
+            return ResolveOutcome::Resolved(Box::new(launch));
+        }
     }
 
-    None
+    ResolveOutcome::NotFlatpak
+}
+
+fn format_roots(roots: &[PathBuf]) -> String {
+    if roots.is_empty() {
+        return "(no flatpak installations found)".to_string();
+    }
+    roots
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn extract_exported_app_id(token: &str, roots: &[PathBuf]) -> Option<String> {
@@ -506,7 +558,7 @@ fn parse_flatpak_run(
     start: usize,
     mut extra_env: Vec<(String, String)>,
     roots: &[PathBuf],
-) -> Option<FlatpakLaunch> {
+) -> ResolveOutcome {
     const VALUE_FLAGS: &[&str] = &[
         "--branch",
         "--arch",
@@ -593,16 +645,30 @@ fn parse_flatpak_run(
     }
 
     if i >= tokens.len() {
-        return None;
+        return ResolveOutcome::Error("flatpak run: missing application ID".into());
     }
     let raw_ref = &tokens[i].value;
-    let (app_id, ref_arch, ref_branch) = parse_app_ref(raw_ref)?;
+    let Some((app_id, ref_arch, ref_branch)) = parse_app_ref(raw_ref) else {
+        return ResolveOutcome::Error(format!("flatpak run: invalid application ref '{raw_ref}'"));
+    };
     let eff_arch = arch.as_deref().or(ref_arch.as_deref());
     let eff_branch = branch.as_deref().or(ref_branch.as_deref());
 
-    let resolved = find_installed_app(roots, &app_id, eff_arch, eff_branch)?;
+    let Some(resolved) = find_installed_app(roots, &app_id, eff_arch, eff_branch) else {
+        return ResolveOutcome::Error(format!(
+            "flatpak app '{app_id}' (arch={}, branch={}) not found in {}",
+            eff_arch.unwrap_or(native_arch()),
+            eff_branch.unwrap_or("current"),
+            format_roots(roots)
+        ));
+    };
+    let rt_ref = resolved
+        .meta
+        .get("Application", "runtime")
+        .unwrap_or("<unspecified>")
+        .to_string();
     let tail = &command[tokens[i].end..];
-    build_launch(
+    match build_launch(
         resolved,
         cmd_override,
         tail,
@@ -610,7 +676,13 @@ fn parse_flatpak_run(
         unset_env,
         cwd_override,
         roots,
-    )
+    ) {
+        Some(launch) => ResolveOutcome::Resolved(Box::new(launch)),
+        None => ResolveOutcome::Error(format!(
+            "flatpak app '{app_id}' requires runtime '{rt_ref}', which was not found in {}",
+            format_roots(roots)
+        )),
+    }
 }
 
 fn parse_app_ref(raw: &str) -> Option<(String, Option<String>, Option<String>)> {
@@ -1514,6 +1586,12 @@ mod tests {
         assert!(resolve_command_in_roots("/usr/bin/demoapp --version", &roots).is_none());
         assert!(resolve_command("/usr/bin/demoapp --version", &[]).is_none());
         assert!(resolve_command("", &[]).is_none());
+
+        // Explicit `flatpak run` for an uninstalled app returns Error instead of NotFlatpak
+        match resolve_command_checked_in_roots("flatpak run org.example.Missing", &roots) {
+            ResolveOutcome::Error(msg) => assert!(msg.contains("org.example.Missing")),
+            other => panic!("expected ResolveOutcome::Error, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

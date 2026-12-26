@@ -1,0 +1,400 @@
+//! Host-side validation, sensitive-path blocking, and policy merging for
+//! human-approved runtime access requests (`session {action: "request_access"}`).
+//!
+//! An agent can ONLY request capabilities; the host daemon validates every path
+//! against hard-blocked security boundaries and spawns `unbox internal-prompt`
+//! on the host user's real desktop display. Policy only widens after the human
+//! explicitly clicks Allow (or Allow Safe COW) in the always-on-top overlay.
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use unbox_core::config::validate_mount_path;
+use unbox_core::{Error, MountMode, MountSpec, Result, SandboxPolicy, SessionPaths};
+
+pub const MAX_REQUEST_MOUNTS: usize = 8;
+pub const MAX_REASON_CHARS: usize = 280;
+pub const PROMPT_TIMEOUT_SECS: u64 = 60;
+pub const DENIAL_COOLDOWN_SECS: u64 = 5;
+
+/// Sensitive subdirectories/files under `$HOME` that may NEVER be requested via
+/// MCP runtime prompts (protects credentials even against social engineering).
+const BLOCKED_HOME_REL: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".config/gcloud",
+    ".config/gh",
+    ".password-store",
+    ".local/share/keyrings",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".git-credentials",
+];
+
+/// Sensitive system paths that may NEVER be mounted via MCP runtime prompts.
+const BLOCKED_SYSTEM_PATHS: &[&str] = &[
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/root",
+];
+
+/// Reserved sandbox target prefixes that runtime mounts cannot overwrite.
+const RESERVED_TARGET_PREFIXES: &[&str] = &[
+    "/proc", "/sys", "/dev", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/sandbox", "/run",
+];
+
+pub fn has_host_display() -> bool {
+    let has_wl = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    has_wl || has_x11
+}
+
+/// Generate a 128-bit random hex nonce from `/dev/urandom` to bind each prompt
+/// invocation to its stdout result.
+pub fn generate_request_nonce() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    let mut f = File::open("/dev/urandom").map_err(|source| Error::Io {
+        path: PathBuf::from("/dev/urandom"),
+        source,
+    })?;
+    f.read_exact(&mut bytes).map_err(|source| Error::Io {
+        path: PathBuf::from("/dev/urandom"),
+        source,
+    })?;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Sanitize the agent's untrusted reason string: strip control characters,
+/// collapse whitespace, enforce non-empty and length bounds.
+pub fn sanitize_reason(raw: &str) -> Result<String> {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_REASON_CHARS));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(mapped);
+            prev_space = false;
+        }
+        if cleaned.chars().count() >= MAX_REASON_CHARS {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidArgument(
+            "reason is required and must explain why access is needed".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn mode_rank(mode: MountMode) -> u8 {
+    match mode {
+        MountMode::Ro => 1,
+        MountMode::Cow => 2,
+        MountMode::Rw => 3,
+    }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn check_not_sensitive(
+    canonical_source: &Path,
+    host_home: &Path,
+    session_paths: &SessionPaths,
+) -> Result<()> {
+    if canonical_source == Path::new("/") || host_home.starts_with(canonical_source) {
+        return Err(Error::InvalidArgument(format!(
+            "refusing to expose '{}' (must request a specific subdirectory, never '/' or entire $HOME)",
+            canonical_source.display()
+        )));
+    }
+    for sys_blocked in BLOCKED_SYSTEM_PATHS {
+        let blocked = Path::new(sys_blocked);
+        if paths_overlap(canonical_source, blocked) {
+            return Err(Error::InvalidArgument(format!(
+                "refusing access to sensitive system path '{}'",
+                canonical_source.display()
+            )));
+        }
+    }
+    for rel in BLOCKED_HOME_REL {
+        let blocked = host_home.join(rel);
+        // Check both literal path and canonical path (if it exists on host).
+        if paths_overlap(canonical_source, &blocked) {
+            return Err(Error::InvalidArgument(format!(
+                "refusing access to sensitive credential path '~/{rel}'"
+            )));
+        }
+        if let Ok(canon_blocked) = fs::canonicalize(&blocked)
+            && paths_overlap(canonical_source, &canon_blocked)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "refusing access to sensitive credential path '~/{rel}'"
+            )));
+        }
+    }
+    if let Some(base_dir) = session_paths.work.parent()
+        && let Ok(canon_base) = fs::canonicalize(base_dir)
+        && paths_overlap(canonical_source, &canon_base)
+    {
+        return Err(Error::InvalidArgument(
+            "refusing access to UnBox's own session directory".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate and canonicalize every mount requested at runtime before showing
+/// any approval popup to the host user.
+pub fn validate_requested_mounts(
+    host_home: &Path,
+    session_paths: &SessionPaths,
+    requested: &[MountSpec],
+) -> Result<Vec<MountSpec>> {
+    if requested.len() > MAX_REQUEST_MOUNTS {
+        return Err(Error::InvalidArgument(format!(
+            "at most {MAX_REQUEST_MOUNTS} mounts may be requested at once"
+        )));
+    }
+
+    let mut out: Vec<MountSpec> = Vec::with_capacity(requested.len());
+    for raw in requested {
+        validate_mount_path(&raw.source)?;
+        let canonical_source = fs::canonicalize(&raw.source).map_err(|source| Error::Io {
+            path: raw.source.clone(),
+            source,
+        })?;
+        check_not_sensitive(&canonical_source, host_home, session_paths)?;
+
+        if raw.mode == MountMode::Cow && !canonical_source.is_dir() {
+            return Err(Error::InvalidArgument(format!(
+                "cow mode requires a directory (got file '{}'); request ro or rw instead",
+                canonical_source.display()
+            )));
+        }
+
+        let target = if raw.target == raw.source {
+            canonical_source.clone()
+        } else {
+            validate_mount_path(&raw.target)?;
+            if raw.target == host_home || host_home.starts_with(&raw.target) {
+                return Err(Error::InvalidArgument(
+                    "mount target cannot overwrite '/' or entire $HOME".into(),
+                ));
+            }
+            for prefix in RESERVED_TARGET_PREFIXES {
+                if raw.target.starts_with(Path::new(prefix)) {
+                    return Err(Error::InvalidArgument(format!(
+                        "mount target '{}' cannot overlap reserved sandbox path '{prefix}'",
+                        raw.target.display()
+                    )));
+                }
+            }
+            raw.target.clone()
+        };
+
+        let spec = MountSpec {
+            source: canonical_source,
+            target,
+            mode: raw.mode,
+            // Runtime requests can never disable write guards on --rw mounts.
+            guards: true,
+        };
+
+        if let Some(existing) = out.iter_mut().find(|m| m.target == spec.target) {
+            if mode_rank(spec.mode) > mode_rank(existing.mode) {
+                *existing = spec;
+            }
+        } else {
+            out.push(spec);
+        }
+    }
+
+    Ok(out)
+}
+
+/// Filter a validated request down to only capabilities not already granted by
+/// `current_policy`.
+pub fn filter_new_capabilities(
+    current_policy: &SandboxPolicy,
+    requested_net: bool,
+    validated_mounts: Vec<MountSpec>,
+) -> (bool, Vec<MountSpec>) {
+    let need_net = requested_net && !current_policy.net;
+    let new_mounts = validated_mounts
+        .into_iter()
+        .filter(|req| {
+            !current_policy.mounts.iter().any(|cur| {
+                cur.source == req.source
+                    && cur.target == req.target
+                    && mode_rank(cur.mode) >= mode_rank(req.mode)
+            })
+        })
+        .collect();
+    (need_net, new_mounts)
+}
+
+/// Merge human-approved capabilities into the live daemon `SandboxPolicy`.
+/// When `downgrade_rw_to_cow` is true, every `Rw` directory mount is downgraded
+/// to `Cow` (and single-file `Rw` mounts to `Ro`) so writes stay off the host.
+pub fn apply_approved_access(
+    policy: &mut SandboxPolicy,
+    net: bool,
+    mounts: &[MountSpec],
+    downgrade_rw_to_cow: bool,
+) -> Vec<MountSpec> {
+    if net {
+        policy.net = true;
+    }
+    let mut effective_mounts = Vec::with_capacity(mounts.len());
+    for m in mounts {
+        let mut eff = m.clone();
+        eff.guards = true;
+        if downgrade_rw_to_cow && eff.mode == MountMode::Rw {
+            eff.mode = if eff.source.is_dir() {
+                MountMode::Cow
+            } else {
+                MountMode::Ro
+            };
+        }
+        if let Some(existing) = policy.mounts.iter_mut().find(|c| c.target == eff.target) {
+            *existing = eff.clone();
+        } else {
+            policy.mounts.push(eff.clone());
+        }
+        effective_mounts.push(eff);
+    }
+    effective_mounts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_test_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sanitize_reason_strips_controls_and_rejects_blank() {
+        assert!(sanitize_reason("   \n\t  ").is_err());
+        assert_eq!(
+            sanitize_reason("Open\x1b[31m\nChromium\tprofile").unwrap(),
+            "Open [31m Chromium profile"
+        );
+    }
+
+    #[test]
+    fn blocks_sensitive_paths_symlinks_and_home_root() {
+        let root = temp_test_dir("unbox-access-sec");
+        let fake_home = root.join("home");
+        let ssh_dir = fake_home.join(".ssh");
+        let browser_dir = fake_home.join(".config/browser");
+        let evil_link = fake_home.join("harmless-link");
+        let work_base = root.join("session-base");
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&browser_dir).unwrap();
+        fs::create_dir_all(&work_base).unwrap();
+        std::os::unix::fs::symlink(&ssh_dir, &evil_link).unwrap();
+
+        let paths = SessionPaths::for_session(&work_base, "s-test");
+        fs::create_dir_all(&paths.work).unwrap();
+
+        // Entire $HOME rejected
+        assert!(
+            validate_requested_mounts(
+                &fake_home,
+                &paths,
+                &[MountSpec::new(&fake_home, MountMode::Ro).unwrap()]
+            )
+            .is_err()
+        );
+        // ~/.ssh rejected directly
+        assert!(
+            validate_requested_mounts(
+                &fake_home,
+                &paths,
+                &[MountSpec::new(&ssh_dir, MountMode::Ro).unwrap()]
+            )
+            .is_err()
+        );
+        // Symlink pointing to ~/.ssh rejected via canonicalization
+        assert!(
+            validate_requested_mounts(
+                &fake_home,
+                &paths,
+                &[MountSpec::new(&evil_link, MountMode::Ro).unwrap()]
+            )
+            .is_err()
+        );
+        // UnBox session dir rejected
+        assert!(
+            validate_requested_mounts(
+                &fake_home,
+                &paths,
+                &[MountSpec::new(&work_base, MountMode::Ro).unwrap()]
+            )
+            .is_err()
+        );
+
+        // Legitimate app subdir succeeds and enforces guards=true
+        let req = MountSpec::new(&browser_dir, MountMode::Rw)
+            .unwrap()
+            .with_guards(false);
+        let validated = validate_requested_mounts(&fake_home, &paths, &[req]).unwrap();
+        assert_eq!(validated.len(), 1);
+        assert!(validated[0].guards);
+        assert_eq!(validated[0].mode, MountMode::Rw);
+
+        // Downgrading RW to COW works cleanly on directories
+        let mut policy = SandboxPolicy::default();
+        let eff = apply_approved_access(&mut policy, true, &validated, true);
+        assert!(policy.net);
+        assert_eq!(eff[0].mode, MountMode::Cow);
+        assert_eq!(policy.mounts[0].mode, MountMode::Cow);
+
+        // Requesting already-granted RO or COW on the same path needs no new prompt
+        let (need_net, need_mounts) = filter_new_capabilities(
+            &policy,
+            true,
+            vec![MountSpec::new(fs::canonicalize(&browser_dir).unwrap(), MountMode::Ro).unwrap()],
+        );
+        assert!(!need_net);
+        assert!(need_mounts.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

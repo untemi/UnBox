@@ -37,20 +37,33 @@ model cannot damage the host system or read private host data.
      (`ctl.sock`, mode `0600`) is never mounted into the sandbox.
    - Only `wayland-0` is exposed via a single-file bind mount so sandbox apps
      cannot replace the socket or reach host desktop windows or clipboard.
-6. **Declarative human-only policy**:
+6. **Declarative human-only policy & interactive host approval**:
    - Host paths are only exposed when the human passes `--ro`, `--cow`, or
-     `--rw` at launch.
+     `--rw` at launch, or explicitly approves a runtime
+     `session {action: "request_access"}` prompt on the host desktop.
    - `--cow` uses kernel overlayfs so writes never touch host files.
    - `--rw` mounts protect common VCS, environment, and editor config paths
      (`.git/hooks`, `.git/config`, `.envrc`, `.vscode`, and `.idea`) read-only
-     by default (write guards).
-   - Mounting entire `$HOME` as `--rw` is rejected.
-   - The MCP server has no tool to request, approve, or modify mounts or
-     network flags.
+     by default (write guards), and runtime requests can never disable write
+     guards or disable the sandbox.
+   - Mounting `/` or entire `$HOME` is rejected. Runtime requests also
+     hard-block sensitive credential/system paths (including symlink targets
+     resolving to `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`,
+     `~/.config/gcloud`, `~/.config/gh`, `~/.password-store`,
+     `~/.local/share/keyrings`, `~/.netrc`, `/etc/shadow`, `/etc/sudoers`,
+     `/proc`, `/sys`, `/dev`, and UnBox's own session directory) before any
+     popup is shown.
+   - The approval overlay (`unbox internal-prompt`) runs strictly on the host's
+     real Wayland/X11 display (outside UnBox's headless compositor so sandboxed
+     apps and MCP input tools cannot see or click it), enforces a 500ms arming
+     cooldown before `Allow` activates, quarantines the agent's stated reason
+     as untrusted text, allows one-click `Safe COW` downgrade on `rw` requests,
+     binds responses with a 128-bit random nonce, rate-limits retries after
+     denial, and fails closed (auto-deny) on timeout, window close, or error.
    - Flatpak manifest permissions and `flatpak run` permission-widening flags
      (`--filesystem`, `--share`, `--device`, `--socket`) are ignored; UnBox's
-     immutable `SandboxPolicy`, Landlock allowlist, and seccomp filter always
-     govern access.
+     human-approved `SandboxPolicy`, Landlock allowlist, and seccomp filter
+     always govern access.
 
 ## Unsafe code policy
 

@@ -15,21 +15,43 @@ pub const TOOL_NAMES: &[&str] = &[
     "batch",
 ];
 
+const SESSION_PROP_DESC: &str = "Target session_id or name returned by session start. Required when multiple sessions run concurrently on a shared MCP server; optional when only one session is active.";
+
 pub fn list_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "session",
-            "description": "Manage the isolated headless sandbox session (status, start, stop, resize). Security policy (mounts, network, GPU) is fixed by the host user and cannot be modified here. Sessions detach cleanly and persist until explicitly stopped.",
+            "description": "Manage isolated headless sandbox sessions (status, start, stop, resize, request_access). Policy can never be self-widened by the agent: action='request_access' displays a host-side always-on-top security approval overlay to the human (showing canonical host paths, mode badges, and stated reason), and only human approval grants network or ro/cow/rw mounts (taking effect on the next exec; sensitive credential paths are always blocked). Supports multiple concurrent isolated sessions even on a single shared MCP server: calling start with a distinct name or fresh=true while another session is live automatically leases a new isolated base instead of disturbing other sessions; pass the returned session_id or name as 'session' on subsequent calls.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "session": { "type": "string", "description": SESSION_PROP_DESC },
                     "action": {
                         "type": "string",
-                        "enum": ["status", "start", "stop", "resize"],
+                        "enum": ["status", "start", "stop", "resize", "request_access"],
                         "default": "status"
                     },
                     "width": { "type": "integer", "minimum": 320, "maximum": 3840 },
-                    "height": { "type": "integer", "minimum": 240, "maximum": 2160 }
+                    "height": { "type": "integer", "minimum": 240, "maximum": 2160 },
+                    "res": { "type": "string", "description": "Optional WIDTHxHEIGHT shorthand (e.g. '1280x720'); overridden by explicit width/height." },
+                    "name": { "type": "string", "description": "Optional human-readable session label (max 32 chars) shown in `unbox watch` tabs and `unbox sessions`." },
+                    "fresh": { "type": "boolean", "default": false, "description": "When action='start', stop any abandoned session in this base first and start a clean desktop." },
+                    "reason": { "type": "string", "description": "Required for action='request_access': concise explanation shown to the human in the always-on-top approval overlay." },
+                    "net": { "type": "boolean", "default": false, "description": "For action='request_access': request outbound network access." },
+                    "mounts": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "description": "For action='request_access': host files/directories to request (prefer 'cow' over 'rw' when writes do not need to persist to host).",
+                        "items": {
+                            "type": "object",
+                            "required": ["source"],
+                            "properties": {
+                                "source": { "type": "string", "description": "Absolute host path or ~/... subdirectory." },
+                                "mode": { "type": "string", "enum": ["ro", "cow", "rw"], "default": "cow" },
+                                "target": { "type": "string", "description": "Optional mount destination inside the sandbox (defaults to canonical source)." }
+                            }
+                        }
+                    }
                 }
             }
         }),
@@ -40,6 +62,7 @@ pub fn list_tools() -> Vec<Value> {
                 "type": "object",
                 "required": ["command"],
                 "properties": {
+                    "session": { "type": "string", "description": SESSION_PROP_DESC },
                     "command": { "type": "string" },
                     "background": { "type": "boolean", "default": false },
                     "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000, "default": 30000 },
@@ -50,10 +73,11 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "windows",
-            "description": "List open GUI windows in the embedded compositor, or focus, close, resize, move, or maximize a window. When window is omitted on focus/close/resize/move/maximize, acts on the focused (or topmost) window.",
+            "description": "List open GUI windows and live popup menus/tooltips in the embedded compositor, or focus, close, resize, move, or maximize a window. When window is omitted on focus/close/resize/move/maximize, acts on the focused (or topmost) window.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "session": { "type": "string", "description": SESSION_PROP_DESC },
                     "action": {
                         "type": "string",
                         "enum": ["list", "focus", "close", "resize", "move", "maximize"],
@@ -81,6 +105,7 @@ pub fn list_tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "session": { "type": "string", "description": SESSION_PROP_DESC },
                     "window": { "type": ["integer", "string"], "description": "Optional window id or title/app_id substring." },
                     "region": {
                         "type": "array",
@@ -100,7 +125,7 @@ pub fn list_tools() -> Vec<Value> {
                         ],
                         "description": "Draw a crosshair at [x, y] or 'last' (last clicked position). Requires scale=1."
                     },
-                    "save_name": { "type": "string", "description": "Optional single filename (no slashes) to save under the session shots directory; returned in meta.path." },
+                    "save_name": { "type": "string", "description": "Optional single filename (no slashes) to save under the session shots directory; returned in meta.path. Ending in .png auto-selects PNG when format is omitted." },
                     "sample": {
                         "type": "array",
                         "maxItems": 32,
@@ -113,16 +138,18 @@ pub fn list_tools() -> Vec<Value> {
                         "description": "Sample exact RGB hex colors at [[x, y], ...] before overlays are drawn."
                     },
                     "no_image": { "type": "boolean", "default": false, "description": "Return only metadata/samples/hash without attaching a base64 image." },
-                    "if_changed": { "type": "boolean", "default": false, "description": "Skip encoding and disk write if the frame is unchanged since the last screenshot." }
+                    "if_changed": { "type": "boolean", "default": false, "description": "Skip encoding and disk write if the frame is unchanged since the last screenshot." },
+                    "cursor": { "type": "boolean", "default": true, "description": "Draw the live pointer cursor and translucent cyan full-screen alignment hairlines with edge coordinate badges (drawn after sampling/diffing; set false for a raw capture)." }
                 }
             }
         }),
         json!({
             "name": "click",
-            "description": "Send pointer input (click, move, drag, scroll) directly to the embedded compositor. Clicks auto-hover (default hover_ms=20) and hold (default hold_ms=35) for hover-sensitive UIs. Scroll supports direction ('up'|'down'|'left'|'right') + amount (positive integer) or raw scroll_dx/scroll_dy (negative scroll_dy scrolls up). Set check_change=true to report pixel diff bbox or expect_change=true to fail fast on a no-op click.",
+            "description": "Send pointer input (click, move, drag, scroll) directly to the embedded compositor. Clicks auto-hover (default hover_ms=40 with cross-panel approach) and hold (default hold_ms=50) in compat pace; set pace='fast' for low-latency bursts (0ms hover, 8ms hold). Scroll supports direction ('up'|'down'|'left'|'right') + amount or raw scroll_dx/scroll_dy. Set check_change=true to report noise-tolerant pixel diff bbox and changed_pct (optionally scoped to region), expect_change=true to fail fast on a no-op, or after='changed_crop'|'full'|'thumbnail' to fuse settled post-action observation (with changed/changed_box/changed_pct/pointer and popup_delta metadata) into one round trip.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "session": { "type": "string", "description": SESSION_PROP_DESC },
                     "action": { "type": "string", "enum": ["click", "move", "drag", "scroll"], "default": "click" },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
@@ -131,42 +158,67 @@ pub fn list_tools() -> Vec<Value> {
                     "window": { "type": ["integer", "string"] },
                     "button": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1 },
                     "count": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1 },
-                    "hover_ms": { "type": "integer", "minimum": 0, "maximum": 500, "default": 20 },
-                    "hold_ms": { "type": "integer", "minimum": 5, "maximum": 500, "default": 35 },
+                    "pace": { "type": "string", "enum": ["compat", "fast"], "default": "compat", "description": "Input timing profile: 'compat' for hover-sensitive UIs, 'fast' for rapid bursts." },
+                    "hover_ms": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Hover dwell before click/drag (defaults to 40 in compat, 0 in fast)." },
+                    "hold_ms": { "type": "integer", "minimum": 5, "maximum": 500, "description": "Button hold duration (defaults to 50 in compat, 8 in fast)." },
                     "duration_ms": { "type": "integer", "minimum": 10, "maximum": 2000, "default": 150 },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction (preferred over raw scroll_dx/scroll_dy)." },
                     "amount": { "type": "integer", "minimum": 1, "maximum": 50, "default": 3, "description": "Scroll steps when direction is set." },
                     "scroll_dx": { "type": "integer", "default": 0, "description": "Raw horizontal scroll (+right, -left)." },
                     "scroll_dy": { "type": "integer", "default": 0, "description": "Raw vertical scroll (+down, -up)." },
                     "modifiers": { "type": "array", "items": { "type": "string" } },
+                    "region": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional [x, y, width, height] screen region to scope change detection."
+                    },
                     "check_change": { "type": "boolean", "default": false, "description": "Return whether pixels changed and changed_box [x, y, w, h]." },
                     "expect_change": { "type": "boolean", "default": false, "description": "Fail with no_change: if the action produces no visible screen change within settle_ms." },
-                    "settle_ms": { "type": "integer", "minimum": 20, "maximum": 3000, "default": 200, "description": "Max wait for screen diff when check_change or expect_change is true (returns early on first change)." }
+                    "settle_ms": { "type": "integer", "minimum": 20, "maximum": 3000, "default": 350, "description": "Max wait for screen diff when check_change, expect_change, or after='changed_crop' is set." },
+                    "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none", "description": "Attach a post-action observation image in the same response: 'changed_crop' crops around changed_box padded by crop_pad; 'thumbnail' returns a compact 0.5x JPEG." },
+                    "crop_pad": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24, "description": "Padding in pixels around changed_box when after='changed_crop'." },
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after='changed_crop' or after='full' captures." }
                 }
             }
         }),
         json!({
             "name": "type",
-            "description": "Send keyboard input directly to the focused (or specified) window: type text, tap/hold/release a key, send a hotkey combo (e.g. ctrl+c), or release all held keys. Supports check_change and expect_change.",
+            "description": "Send keyboard input directly to the focused (or specified) window: type text, tap/hold/release a key (supports XKB/numpad names like KP_0-KP_9, KP_Decimal, KP_Enter, F1-F24, and standard aliases), send a hotkey combo (e.g. ctrl+c), or release all held keys. Optionally pass x and y to move the pointer into a target sub-panel first for pointer-routed apps. Supports pace='fast', scoped region diff, check_change/expect_change, and fused post-action capture via after.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "session": { "type": "string", "description": SESSION_PROP_DESC },
                     "action": { "type": "string", "enum": ["type", "key", "hotkey", "down", "up", "release"], "default": "type" },
                     "text": { "type": "string" },
                     "key": { "type": "string" },
                     "combo": { "type": "string" },
+                    "x": { "type": "integer", "description": "Optional target X (paired with y) to move the pointer before dispatching keyboard input." },
+                    "y": { "type": "integer", "description": "Optional target Y (paired with x) to move the pointer before dispatching keyboard input." },
                     "window": { "type": ["integer", "string"] },
-                    "delay_ms": { "type": "integer", "minimum": 1, "maximum": 250, "default": 4 },
-                    "method": { "type": "string", "enum": ["auto", "keys", "paste"], "default": "auto", "description": "Typing method: 'auto' chooses keys or paste, 'keys' sends keystrokes, 'paste' uses clipboard paste." },
+                    "pace": { "type": "string", "enum": ["compat", "fast"], "default": "compat", "description": "Input timing profile: 'compat' or 'fast'." },
+                    "delay_ms": { "type": "integer", "minimum": 1, "maximum": 250, "description": "Per-keystroke press/release delay (defaults to 4 in compat, 1 in fast)." },
+                    "method": { "type": "string", "enum": ["auto", "keys", "paste"], "default": "auto", "description": "Typing method: 'auto' chooses keys (<=128 ASCII chars) or clipboard paste (>128 chars or non-ASCII)." },
+                    "region": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional [x, y, width, height] screen region to scope change detection."
+                    },
                     "check_change": { "type": "boolean", "default": false },
                     "expect_change": { "type": "boolean", "default": false },
-                    "settle_ms": { "type": "integer", "minimum": 20, "maximum": 3000, "default": 200 }
+                    "settle_ms": { "type": "integer", "minimum": 20, "maximum": 3000, "default": 350 },
+                    "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none" },
+                    "crop_pad": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24 },
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after='changed_crop' or after='full' captures." }
                 }
             }
         }),
         json!({
             "name": "wait",
-            "description": "Wait for a duration ('time'), a window to open/close ('window'/'window_gone'), pixels to change ('change', returns changed_box), or pixels to stop changing ('stable').",
+            "description": "Wait for a duration ('time'), a window to open/close ('window'/'window_gone'), pixels to change ('change', returns changed_box), or pixels to stop changing ('stable'). Supports optional window and region scoping on 'stable' and 'change'.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -175,8 +227,16 @@ pub fn list_tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "session": { "type": "string", "description": SESSION_PROP_DESC },
                     "kind": { "type": "string", "enum": ["time", "window", "window_gone", "stable", "change"], "default": "time" },
                     "window": { "type": ["integer", "string"] },
+                    "region": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional [x, y, width, height] region to scope 'stable' or 'change' waits."
+                    },
                     "ms": { "type": "integer", "minimum": 0, "maximum": 60000, "default": 500 },
                     "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 120000, "default": 5000 },
                     "quiet_ms": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 300 }
@@ -190,6 +250,7 @@ pub fn list_tools() -> Vec<Value> {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
+                    "session": { "type": "string", "description": SESSION_PROP_DESC },
                     "action": { "type": "string", "enum": ["read", "write"] },
                     "text": { "type": "string" }
                 }
@@ -197,38 +258,54 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "files",
-            "description": "Exchange files through the sandbox staging directories (/sandbox/in for put, /sandbox/out for get/list). Never accesses arbitrary host paths.",
+            "description": "Exchange text or binary files through the sandbox staging directories (/sandbox/in for put, /sandbox/out for get/list, plus shots listing). Outputs in /sandbox/out persist across session stop. Never accesses arbitrary host paths.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
+                    "session": { "type": "string", "description": SESSION_PROP_DESC },
                     "action": { "type": "string", "enum": ["list", "put", "get"] },
                     "name": { "type": "string", "description": "Single filename without path separators." },
-                    "text": { "type": "string", "description": "UTF-8 file content for put (max 1 MiB)." },
+                    "text": { "type": "string", "description": "UTF-8 file content for put (max 10 MiB; mutually exclusive with base64)." },
+                    "base64": { "type": "string", "description": "Base64-encoded binary content for put (max 10 MiB decoded; mutually exclusive with text)." },
+                    "encoding": { "type": "string", "enum": ["auto", "utf8", "base64"], "default": "auto", "description": "Output encoding for get ('auto' returns text for UTF-8 files and base64 for binary files)." },
                     "overwrite": { "type": "boolean", "default": false }
                 }
             }
         }),
         json!({
             "name": "batch",
-            "description": "Run up to 200 click/type/wait/windows/screenshot/exec/clipboard steps in a single round trip. Optional step_delay_ms paces modal UI sequences and optional per-step label marks key milestones. Returns a compact summary by default (set compact: false for every step's raw result). Stops on first error (including no_change when expect_change=true) and attaches the last screenshot image if any step captured one.",
+            "description": "Run up to 500 expanded click/type/wait/windows/screenshot/exec/clipboard/assert steps in a single round trip. Supports top-level vars, ${var} substitution, and nested repeat blocks (count or array of objects). Stops on first error (including no_change and assertion_failed) and attaches the last captured image (screenshot or after crop).",
             "inputSchema": {
                 "type": "object",
                 "required": ["steps"],
                 "properties": {
+                    "session": { "type": "string", "description": SESSION_PROP_DESC },
+                    "vars": { "type": "object", "description": "Optional key-value variables substituted into ${name} placeholders across steps." },
                     "step_delay_ms": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 0, "description": "Optional pause pumped between steps." },
-                    "compact": { "type": "boolean", "default": true, "description": "Keep response small by returning only labeled/informative steps and last screenshot metadata (set false for full per-step output)." },
+                    "compact": { "type": "boolean", "default": true, "description": "Keep response small with a per-step compact trace array plus labeled/informative step payloads and last screenshot metadata (set false for full per-step output)." },
+                    "continue_on_error": { "type": "boolean", "default": false, "description": "When true, record failed steps in results/trace and continue running remaining steps instead of aborting on the first error." },
                     "steps": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": 200,
+                        "maxItems": 500,
                         "items": {
                             "type": "object",
-                            "required": ["tool"],
                             "properties": {
                                 "label": { "type": "string", "description": "Optional human-readable label echoed in results and errors." },
-                                "tool": { "type": "string", "enum": ["click", "type", "wait", "windows", "screenshot", "exec", "clipboard"] },
-                                "args": { "type": "object" }
+                                "tool": { "type": "string", "enum": ["click", "type", "wait", "windows", "screenshot", "exec", "clipboard", "assert"] },
+                                "args": { "type": "object" },
+                                "repeat": {
+                                    "oneOf": [
+                                        { "type": "integer", "minimum": 0, "maximum": 500 },
+                                        { "type": "array" }
+                                    ],
+                                    "description": "Repeat nested steps N times (binding ${index}) or once per array item (binding object keys or ${item} + ${index})."
+                                },
+                                "steps": {
+                                    "type": "array",
+                                    "description": "Nested steps array when repeat is set."
+                                }
                             }
                         }
                     }

@@ -11,6 +11,101 @@ use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use sha2::{Digest, Sha256};
 use unbox_core::{Error, ImageFormat, Rect, Result, SampleColor};
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiffStats {
+    pub bbox: [u32; 4],
+    pub changed_pixels: u64,
+    pub changed_pct: f64,
+}
+
+/// Compute tight bounding box, changed pixel count, and changed percentage
+/// between two RGBA8 frames, ignoring sub-threshold per-channel noise
+/// (`<= channel_tol`, useful for GPU dithering/AA jitter).
+pub fn diff_rgba_stats(
+    before: &[u8],
+    after: &[u8],
+    width: u32,
+    height: u32,
+    channel_tol: u8,
+) -> Option<DiffStats> {
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.checked_mul(4)?;
+    let total_bytes = row_bytes.checked_mul(h)?;
+    if before.len() != after.len() || before.len() < total_bytes || w == 0 || h == 0 {
+        return None;
+    }
+    let before = &before[..total_bytes];
+    let after = &after[..total_bytes];
+    if before == after {
+        return None;
+    }
+
+    let mut min_x = w;
+    let mut max_x = 0usize;
+    let mut min_y = h;
+    let mut max_y = 0usize;
+    let mut changed_pixels = 0u64;
+
+    for y in 0..h {
+        let s = y * row_bytes;
+        let b_row = &before[s..s + row_bytes];
+        let a_row = &after[s..s + row_bytes];
+        if b_row == a_row {
+            continue;
+        }
+        let mut row_hit = false;
+        for (x, (bp, ap)) in b_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(a_row.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            let diff = if channel_tol == 0 {
+                bp != ap
+            } else {
+                bp[0].abs_diff(ap[0]) > channel_tol
+                    || bp[1].abs_diff(ap[1]) > channel_tol
+                    || bp[2].abs_diff(ap[2]) > channel_tol
+                    || bp[3].abs_diff(ap[3]) > channel_tol
+            };
+            if diff {
+                changed_pixels += 1;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                row_hit = true;
+            }
+        }
+        if row_hit {
+            if y < min_y {
+                min_y = y;
+            }
+            max_y = y;
+        }
+    }
+
+    if changed_pixels == 0 {
+        return None;
+    }
+    let total_pixels = (w as u64) * (h as u64);
+    let pct = ((changed_pixels as f64 * 100.0 / total_pixels as f64) * 100.0).round() / 100.0;
+    Some(DiffStats {
+        bbox: [
+            min_x as u32,
+            min_y as u32,
+            (max_x - min_x + 1) as u32,
+            (max_y - min_y + 1) as u32,
+        ],
+        changed_pixels,
+        changed_pct: pct,
+    })
+}
+
 /// Compute the tight bounding box `[x, y, width, height]` of differing pixels
 /// between two RGBA8 frames of the same dimensions, or `None` if identical.
 pub fn diff_rgba_bbox(before: &[u8], after: &[u8], width: u32, height: u32) -> Option<[u32; 4]> {
@@ -153,8 +248,18 @@ pub struct EncodedImage {
     pub sha256: String,
 }
 
-/// Crop, optionally scale, optionally draw coordinate grid/crosshair, and encode
-/// RGBA framebuffer bytes to PNG or JPEG in pure Rust.
+#[derive(Debug, Clone, Copy)]
+pub struct CursorOverlay {
+    /// Cursor position in the cropped (pre-scale) image coordinate space.
+    pub x: i32,
+    pub y: i32,
+    /// True screen-space coordinate displayed on edge guide badges.
+    pub label_x: i32,
+    pub label_y: i32,
+}
+
+/// Crop, optionally scale, optionally draw coordinate grid, cursor crosshair,
+/// and mark overlays, and encode RGBA framebuffer bytes to PNG or JPEG.
 #[allow(clippy::too_many_arguments)]
 pub fn process_rgba(
     rgba: Vec<u8>,
@@ -166,6 +271,7 @@ pub fn process_rgba(
     quality: u8,
     grid: u32,
     mark: Option<[i32; 2]>,
+    cursor: Option<CursorOverlay>,
 ) -> Result<EncodedImage> {
     if !(0.1..=4.0).contains(&scale) || !scale.is_finite() {
         return Err(Error::InvalidArgument(
@@ -209,7 +315,15 @@ pub fn process_rgba(
     }
 
     if grid > 0 {
-        draw_grid(&mut img, grid.max(20));
+        let (ox, oy) = region.map(|r| (r.x, r.y)).unwrap_or((0, 0));
+        draw_grid(&mut img, grid.max(20), ox, oy);
+    }
+    if let Some(cur) = cursor {
+        let px = ((cur.x as f32) * scale).round() as i32;
+        let py = ((cur.y as f32) * scale).round() as i32;
+        if px >= 0 && py >= 0 && px < img.width() as i32 && py < img.height() as i32 {
+            draw_cursor(&mut img, px, py, cur.label_x, cur.label_y);
+        }
     }
     if let Some([mx, my]) = mark {
         if mx < 0 || my < 0 || mx >= img.width() as i32 || my >= img.height() as i32 {
@@ -277,52 +391,165 @@ fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>) {
     dst[3] = 255;
 }
 
-fn draw_grid(img: &mut RgbaImage, step: u32) {
+fn draw_grid(img: &mut RgbaImage, step: u32, origin_x: i32, origin_y: i32) {
     let w = img.width() as i32;
     let h = img.height() as i32;
+    let step_i = step as i32;
     let line = Rgba([255, 59, 48, 155]);
     let sub_line = Rgba([255, 255, 255, 70]);
     let label_bg = Rgba([0, 0, 0, 185]);
     let label_fg = Rgba([255, 214, 10, 255]);
 
+    // Align grid lines to exact multiples of `step` in screen coordinates so
+    // cropped regions and `after: "changed_crop"` shots show directly clickable
+    // coordinates without manual origin math.
+    let first_multiple = |start: i32, stride: i32| -> i32 {
+        let rem = start.rem_euclid(stride);
+        if rem == 0 {
+            start
+        } else {
+            start + (stride - rem)
+        }
+    };
+
     // Draw a subtle dashed half-step sub-grid when step >= 40 so dense UI
     // controls are easy to measure without cluttering the image.
     if step >= 40 {
         let half = (step / 2) as i32;
-        let step_i = step as i32;
-        for x in (half..w).step_by(half as usize) {
-            if x % step_i == 0 {
-                continue;
-            }
-            for y in 0..h {
-                if (y / 4) % 2 == 0 {
-                    blend_pixel(img, x, y, sub_line);
+        let mut wx = first_multiple(origin_x, half);
+        while wx < origin_x + w {
+            if wx.rem_euclid(step_i) != 0 {
+                let x = wx - origin_x;
+                for y in 0..h {
+                    if (y / 4) % 2 == 0 {
+                        blend_pixel(img, x, y, sub_line);
+                    }
                 }
             }
+            wx += half;
         }
-        for y in (half..h).step_by(half as usize) {
-            if y % step_i == 0 {
-                continue;
-            }
-            for x in 0..w {
-                if (x / 4) % 2 == 0 {
-                    blend_pixel(img, x, y, sub_line);
+        let mut wy = first_multiple(origin_y, half);
+        while wy < origin_y + h {
+            if wy.rem_euclid(step_i) != 0 {
+                let y = wy - origin_y;
+                for x in 0..w {
+                    if (x / 4) % 2 == 0 {
+                        blend_pixel(img, x, y, sub_line);
+                    }
                 }
             }
+            wy += half;
         }
     }
 
-    for x in (step as i32..w).step_by(step as usize) {
+    let mut wx = first_multiple(origin_x, step_i);
+    if wx == 0 {
+        wx = step_i;
+    }
+    while wx < origin_x + w {
+        let x = wx - origin_x;
         for y in 0..h {
             blend_pixel(img, x, y, line);
         }
-        draw_label(img, x + 2, 2, &x.to_string(), label_fg, label_bg);
+        draw_label(img, x + 2, 2, &wx.to_string(), label_fg, label_bg);
+        wx += step_i;
     }
-    for y in (step as i32..h).step_by(step as usize) {
+
+    let mut wy = first_multiple(origin_y, step_i);
+    if wy == 0 {
+        wy = step_i;
+    }
+    while wy < origin_y + h {
+        let y = wy - origin_y;
         for x in 0..w {
             blend_pixel(img, x, y, line);
         }
-        draw_label(img, 2, y + 2, &y.to_string(), label_fg, label_bg);
+        draw_label(img, 2, y + 2, &wy.to_string(), label_fg, label_bg);
+        wy += step_i;
+    }
+}
+
+/// Classic pointer arrow bitmap anchored at hotspot (0, 0):
+/// 0 = transparent, 1 = black outline, 2 = crisp white fill, 3 = red hotspot tip.
+const CURSOR_ARROW: &[&[u8]] = &[
+    &[3, 1],
+    &[1, 2, 1],
+    &[1, 2, 2, 1],
+    &[1, 2, 2, 2, 1],
+    &[1, 2, 2, 2, 2, 1],
+    &[1, 2, 2, 2, 2, 2, 1],
+    &[1, 2, 2, 2, 2, 2, 2, 1],
+    &[1, 2, 2, 2, 2, 2, 2, 2, 1],
+    &[1, 2, 2, 2, 2, 2, 2, 2, 2, 1],
+    &[1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1],
+    &[1, 2, 2, 1, 2, 2, 1],
+    &[1, 2, 1, 0, 1, 2, 2, 1],
+    &[1, 1, 0, 0, 1, 2, 2, 1],
+    &[1, 0, 0, 0, 0, 1, 2, 2, 1],
+    &[0, 0, 0, 0, 0, 1, 2, 2, 1],
+    &[0, 0, 0, 0, 0, 0, 1, 1],
+];
+
+/// Draw a high-contrast pointer cursor at `(px, py)` with translucent cyan
+/// full-screen alignment hairlines (leaving a 14px clearance gap around the
+/// target so UI text and icons under the tip stay completely readable) and
+/// compact coordinate badges on the top/left edges.
+fn draw_cursor(img: &mut RgbaImage, px: i32, py: i32, label_x: i32, label_y: i32) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    let guide = Rgba([0, 229, 255, 130]);
+    let shadow = Rgba([0, 0, 0, 50]);
+    let gap = 14;
+
+    // Horizontal alignment hairline with open gap around the hotspot.
+    for x in 0..w {
+        if (x - px).abs() <= gap {
+            continue;
+        }
+        blend_pixel(img, x, py, guide);
+        blend_pixel(img, x, py + 1, shadow);
+    }
+    // Vertical alignment hairline with open gap around the hotspot.
+    for y in 0..h {
+        if (y - py).abs() <= gap {
+            continue;
+        }
+        blend_pixel(img, px, y, guide);
+        blend_pixel(img, px + 1, y, shadow);
+    }
+
+    // Compact edge coordinate badges when the image is large enough.
+    if w >= 80 && h >= 60 {
+        let fg = Rgba([0, 229, 255, 255]);
+        let bg = Rgba([0, 0, 0, 195]);
+        let x_txt = label_x.to_string();
+        let x_badge_w = (x_txt.len() as i32) * 4 + 2;
+        let x_badge_x = if px + 2 + x_badge_w < w {
+            px + 2
+        } else {
+            (px - x_badge_w - 2).max(2)
+        };
+        draw_label(img, x_badge_x, 2, &x_txt, fg, bg);
+
+        let y_txt = label_y.to_string();
+        let y_badge_y = if py + 9 < h { py + 2 } else { (py - 9).max(2) };
+        draw_label(img, 2, y_badge_y, &y_txt, fg, bg);
+    }
+
+    // Crisp classic pointer arrow anchored at (px, py).
+    let black = Rgba([0, 0, 0, 255]);
+    let white = Rgba([255, 255, 255, 255]);
+    let tip = Rgba([255, 59, 48, 255]);
+    for (dy, row) in CURSOR_ARROW.iter().enumerate() {
+        for (dx, &px_kind) in row.iter().enumerate() {
+            let color = match px_kind {
+                1 => black,
+                2 => white,
+                3 => tip,
+                _ => continue,
+            };
+            blend_pixel(img, px + dx as i32, py + dy as i32, color);
+        }
     }
 }
 
@@ -465,5 +692,41 @@ mod tests {
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].hex, "#FFCC08");
         assert_eq!(res[0].rgb, [255, 204, 8]);
+    }
+
+    #[test]
+    fn cursor_overlay_draws_hotspot_hairlines_and_preserves_clearance_gap() {
+        let mut img = RgbaImage::from_pixel(120, 100, Rgba([20, 20, 20, 255]));
+        draw_cursor(&mut img, 60, 50, 60, 50);
+        // Hotspot tip at (60, 50) is bright red
+        assert_eq!(img.get_pixel(60, 50), &Rgba([255, 59, 48, 255]));
+        // White interior pixel inside the arrow body at (62, 54)
+        assert_eq!(img.get_pixel(62, 54), &Rgba([255, 255, 255, 255]));
+        // Clearance gap 6px left of hotspot stays untouched dark background
+        assert_eq!(img.get_pixel(54, 50), &Rgba([20, 20, 20, 255]));
+        // Horizontal hairline well outside the 14px clearance gap is tinted cyan
+        let line_px = img.get_pixel(20, 50);
+        assert!(line_px[2] > 100 && line_px[1] > 100 && line_px[0] < 30);
+    }
+
+    #[test]
+    fn diff_stats_ignores_subthreshold_noise_and_computes_pct() {
+        let a = vec![100u8; 4 * 10 * 10];
+        let mut b = a.clone();
+        // +/- 3 noise in corners is ignored at tol=4
+        b[0] = 103;
+        b[(9 * 10 + 9) * 4] = 97;
+        assert_eq!(diff_rgba_stats(&a, &b, 10, 10, 4), None);
+
+        // Real 2x2 block change at (3, 4)..=(4, 5) = 4 pixels out of 100 = 4.0%
+        for y in 4..=5 {
+            for x in 3..=4 {
+                b[(y * 10 + x) * 4] = 180;
+            }
+        }
+        let stats = diff_rgba_stats(&a, &b, 10, 10, 4).unwrap();
+        assert_eq!(stats.bbox, [3, 4, 2, 2]);
+        assert_eq!(stats.changed_pixels, 4);
+        assert!((stats.changed_pct - 4.0).abs() < f64::EPSILON);
     }
 }

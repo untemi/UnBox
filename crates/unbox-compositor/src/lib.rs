@@ -14,11 +14,13 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
+pub mod access;
 pub mod capture;
 pub mod daemon;
 pub mod keys;
 pub mod session;
 pub mod state;
+pub mod watch;
 
 /// Probe whether the host has a usable DRM GPU device node under `/dev/dri`.
 pub fn gpu_available() -> bool {

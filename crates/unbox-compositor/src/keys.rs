@@ -18,17 +18,27 @@ impl KeyPress {
 }
 
 pub const EVDEV_LEFTCTRL: u32 = 29;
+pub const EVDEV_RIGHTCTRL: u32 = 97;
 pub const EVDEV_LEFTSHIFT: u32 = 42;
+pub const EVDEV_RIGHTSHIFT: u32 = 54;
 pub const EVDEV_LEFTALT: u32 = 56;
+pub const EVDEV_RIGHTALT: u32 = 100;
 pub const EVDEV_LEFTMETA: u32 = 125;
+pub const EVDEV_RIGHTMETA: u32 = 126;
 
 pub fn modifier_evdev(name: &str) -> Result<u32> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "ctrl" | "control" | "control_l" => Ok(EVDEV_LEFTCTRL),
-        "shift" | "shift_l" => Ok(EVDEV_LEFTSHIFT),
-        "alt" | "alt_l" => Ok(EVDEV_LEFTALT),
-        "super" | "meta" | "logo" | "win" | "super_l" => Ok(EVDEV_LEFTMETA),
-        other => Err(Error::InvalidArgument(format!("unknown modifier: {other}"))),
+        "ctrl" | "control" | "control_l" | "ctrl_l" | "leftctrl" => Ok(EVDEV_LEFTCTRL),
+        "control_r" | "ctrl_r" | "rightctrl" => Ok(EVDEV_RIGHTCTRL),
+        "shift" | "shift_l" | "leftshift" => Ok(EVDEV_LEFTSHIFT),
+        "shift_r" | "rightshift" => Ok(EVDEV_RIGHTSHIFT),
+        "alt" | "alt_l" | "leftalt" => Ok(EVDEV_LEFTALT),
+        "alt_r" | "altgr" | "rightalt" | "iso_level3_shift" => Ok(EVDEV_RIGHTALT),
+        "super" | "meta" | "logo" | "win" | "super_l" | "meta_l" => Ok(EVDEV_LEFTMETA),
+        "super_r" | "meta_r" => Ok(EVDEV_RIGHTMETA),
+        other => Err(Error::InvalidArgument(format!(
+            "unknown modifier: {other} (valid: ctrl, shift, alt, super, control_r, shift_r, alt_r, super_r)"
+        ))),
     }
 }
 
@@ -124,7 +134,50 @@ pub fn lookup_key(name: &str) -> Result<KeyPress> {
         return Ok(kp);
     }
 
-    let evdev = match trimmed.to_ascii_lowercase().as_str() {
+    let lower = trimmed.to_ascii_lowercase();
+    // Common X11/XKB punctuation symbol names mapped to ASCII characters.
+    let xkb_char = match lower.as_str() {
+        "period" | "dot" => Some('.'),
+        "comma" => Some(','),
+        "minus" | "hyphen" => Some('-'),
+        "plus" => Some('+'),
+        "equal" | "equals" => Some('='),
+        "slash" => Some('/'),
+        "backslash" => Some('\\'),
+        "grave" | "backtick" => Some('`'),
+        "asciitilde" | "tilde" => Some('~'),
+        "semicolon" => Some(';'),
+        "colon" => Some(':'),
+        "apostrophe" | "quoteright" | "singlequote" => Some('\''),
+        "quotedbl" | "doublequote" => Some('"'),
+        "bracketleft" | "lbracket" => Some('['),
+        "bracketright" | "rbracket" => Some(']'),
+        "braceleft" | "lbrace" => Some('{'),
+        "braceright" | "rbrace" => Some('}'),
+        "bar" | "pipe" => Some('|'),
+        "underscore" => Some('_'),
+        "less" => Some('<'),
+        "greater" => Some('>'),
+        "question" => Some('?'),
+        "exclam" => Some('!'),
+        "at" => Some('@'),
+        "numbersign" | "hash" => Some('#'),
+        "dollar" => Some('$'),
+        "percent" => Some('%'),
+        "asciicircum" | "caret" => Some('^'),
+        "ampersand" => Some('&'),
+        "asterisk" => Some('*'),
+        "parenleft" => Some('('),
+        "parenright" => Some(')'),
+        _ => None,
+    };
+    if let Some(ch) = xkb_char
+        && let Some(kp) = lookup_char(ch)
+    {
+        return Ok(kp);
+    }
+
+    let evdev = match lower.as_str() {
         "return" | "enter" => 28,
         "escape" | "esc" => 1,
         "backspace" => 14,
@@ -141,6 +194,12 @@ pub fn lookup_key(name: &str) -> Result<KeyPress> {
         "down" => 108,
         "insert" | "ins" => 110,
         "capslock" | "caps_lock" => 58,
+        "numlock" | "num_lock" => 69,
+        "scrolllock" | "scroll_lock" => 70,
+        "print" | "printscreen" | "sysrq" | "sys_req" => 99,
+        "pause" | "break" => 119,
+        "menu" | "compose" => 127,
+        // Function keys
         "f1" => 59,
         "f2" => 60,
         "f3" => 61,
@@ -153,11 +212,51 @@ pub fn lookup_key(name: &str) -> Result<KeyPress> {
         "f10" => 68,
         "f11" => 87,
         "f12" => 88,
-        "ctrl" | "control" | "control_l" => EVDEV_LEFTCTRL,
-        "shift" | "shift_l" => EVDEV_LEFTSHIFT,
-        "alt" | "alt_l" => EVDEV_LEFTALT,
-        "super" | "meta" | "logo" | "win" | "super_l" => EVDEV_LEFTMETA,
-        other => return Err(Error::InvalidArgument(format!("unknown key: {other}"))),
+        "f13" => 183,
+        "f14" => 184,
+        "f15" => 185,
+        "f16" => 186,
+        "f17" => 187,
+        "f18" => 188,
+        "f19" => 189,
+        "f20" => 190,
+        "f21" => 191,
+        "f22" => 192,
+        "f23" => 193,
+        "f24" => 194,
+        // Numpad / Keypad (XKB KP_* and numpad* aliases)
+        "kp_0" | "kp0" | "numpad0" | "numpad_0" | "kp_insert" => 82,
+        "kp_1" | "kp1" | "numpad1" | "numpad_1" | "kp_end" => 79,
+        "kp_2" | "kp2" | "numpad2" | "numpad_2" | "kp_down" => 80,
+        "kp_3" | "kp3" | "numpad3" | "numpad_3" | "kp_next" | "kp_page_down" => 81,
+        "kp_4" | "kp4" | "numpad4" | "numpad_4" | "kp_left" => 75,
+        "kp_5" | "kp5" | "numpad5" | "numpad_5" | "kp_begin" => 76,
+        "kp_6" | "kp6" | "numpad6" | "numpad_6" | "kp_right" => 77,
+        "kp_7" | "kp7" | "numpad7" | "numpad_7" | "kp_home" => 71,
+        "kp_8" | "kp8" | "numpad8" | "numpad_8" | "kp_up" => 72,
+        "kp_9" | "kp9" | "numpad9" | "numpad_9" | "kp_prior" | "kp_page_up" => 73,
+        "kp_decimal" | "kp_period" | "kp_dot" | "kp_delete" | "numpad_decimal" | "numpad_dot" => 83,
+        "kp_enter" | "kp_return" | "numpad_enter" => 96,
+        "kp_add" | "kp_plus" | "numpad_add" | "numpad_plus" => 78,
+        "kp_subtract" | "kp_minus" | "numpad_subtract" | "numpad_minus" => 74,
+        "kp_multiply" | "kp_asterisk" | "numpad_multiply" => 55,
+        "kp_divide" | "kp_slash" | "numpad_divide" => 98,
+        "kp_equal" | "numpad_equal" => 117,
+        "kp_comma" | "kp_separator" => 121,
+        // Modifiers
+        "ctrl" | "control" | "control_l" | "ctrl_l" | "leftctrl" => EVDEV_LEFTCTRL,
+        "control_r" | "ctrl_r" | "rightctrl" => EVDEV_RIGHTCTRL,
+        "shift" | "shift_l" | "leftshift" => EVDEV_LEFTSHIFT,
+        "shift_r" | "rightshift" => EVDEV_RIGHTSHIFT,
+        "alt" | "alt_l" | "leftalt" => EVDEV_LEFTALT,
+        "alt_r" | "altgr" | "rightalt" | "iso_level3_shift" => EVDEV_RIGHTALT,
+        "super" | "meta" | "logo" | "win" | "super_l" | "meta_l" => EVDEV_LEFTMETA,
+        "super_r" | "meta_r" => EVDEV_RIGHTMETA,
+        other => {
+            return Err(Error::InvalidArgument(format!(
+                "unknown key: {other} (examples: Return, Escape, Tab, Space, BackSpace, Delete, Home, End, Page_Up, Page_Down, Up/Down/Left/Right, F1-F24, KP_0-KP_9, KP_Decimal, KP_Enter, KP_Add, KP_Subtract, KP_Multiply, KP_Divide, or single ASCII characters)"
+            )));
+        }
     };
     Ok(KeyPress {
         evdev,
@@ -214,5 +313,23 @@ mod tests {
         let (mods, key) = parse_combo("ctrl+shift+v").unwrap();
         assert_eq!(mods, vec![EVDEV_LEFTCTRL, EVDEV_LEFTSHIFT]);
         assert_eq!(key.evdev, 47);
+    }
+
+    #[test]
+    fn supports_numpad_xkb_aliases_and_helpful_errors() {
+        assert_eq!(lookup_key("KP_Decimal").unwrap().evdev, 83);
+        assert_eq!(lookup_key("kp_0").unwrap().evdev, 82);
+        assert_eq!(lookup_key("numpad7").unwrap().evdev, 71);
+        assert_eq!(lookup_key("KP_Enter").unwrap().evdev, 96);
+        assert_eq!(lookup_key("KP_Add").unwrap().evdev, 78);
+        assert_eq!(lookup_key("KP_Subtract").unwrap().evdev, 74);
+        assert_eq!(lookup_key("KP_Multiply").unwrap().evdev, 55);
+        assert_eq!(lookup_key("KP_Divide").unwrap().evdev, 98);
+        assert_eq!(lookup_key("Control_R").unwrap().evdev, EVDEV_RIGHTCTRL);
+        assert_eq!(lookup_key("period").unwrap().evdev, 52);
+        assert_eq!(lookup_key("F13").unwrap().evdev, 183);
+
+        let err = lookup_key("NotARealKey").unwrap_err().to_string();
+        assert!(err.contains("KP_Decimal") && err.contains("Return"));
     }
 }

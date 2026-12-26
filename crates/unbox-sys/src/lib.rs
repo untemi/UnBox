@@ -10,7 +10,10 @@
 use std::ffi::CStr;
 use std::fs;
 use std::io;
-use std::os::raw::{c_int, c_long, c_uint, c_ulong};
+use std::os::fd::AsRawFd;
+use std::os::raw::{c_int, c_long, c_uint, c_ulong, c_void};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 
 /// Result of [`fork_single_threaded`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +242,201 @@ pub fn decode_wait_status(status: c_int) -> i32 {
 /// Check whether `TIOCSTI` is a valid constant (for tests / seccomp parity).
 pub const TIOCSTI_IOCTL: c_uint = 0x5412;
 
+/// Read-write memory-mapped shared memory region (`MAP_SHARED`) for host-only
+/// double-buffered compositor frame streaming.
+///
+/// Uses relaxed atomic loads/stores with acquire/release fences so concurrent
+/// cross-process slot reads and writes are sound under Rust's memory model
+/// while running at full memory bandwidth.
+pub struct ShmWriter {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+impl ShmWriter {
+    /// Map `file` read-write for `len` bytes (`len` must be > 0 and within file size).
+    pub fn map(file: &fs::File, len: usize) -> io::Result<Self> {
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shm mapping length must be > 0",
+            ));
+        }
+        // SAFETY: `file` is a valid open file descriptor sized to at least `len`
+        // bytes by the caller; `mmap` returns either a valid page-aligned pointer
+        // or `MAP_FAILED`.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+        Ok(Self { ptr, len })
+    }
+
+    /// Total mapped size in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if the mapping length is zero.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Atomically write `src` into `[offset..offset + src.len()]` with a
+    /// trailing `Release` fence so readers see all pixel bytes before the
+    /// Unix-socket frame notification arrives.
+    pub fn write_bytes(&self, offset: usize, src: &[u8]) -> bool {
+        let Some(end) = offset.checked_add(src.len()) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        let base = self.ptr.as_ptr();
+        let mut i = 0usize;
+        if offset.is_multiple_of(8) {
+            let n8 = src.len() / 8;
+            // SAFETY: `base + offset` is 8-byte aligned (`mmap` is page-aligned
+            // and `offset % 8 == 0`) and `end <= self.len`.
+            let dst64 = unsafe { base.add(offset).cast::<AtomicU64>() };
+            for idx in 0..n8 {
+                let s = idx * 8;
+                let word = u64::from_ne_bytes([
+                    src[s],
+                    src[s + 1],
+                    src[s + 2],
+                    src[s + 3],
+                    src[s + 4],
+                    src[s + 5],
+                    src[s + 6],
+                    src[s + 7],
+                ]);
+                // SAFETY: `idx < n8` is within the mapped slice.
+                unsafe { (*dst64.add(idx)).store(word, Ordering::Relaxed) };
+            }
+            i = n8 * 8;
+        }
+        // SAFETY: `offset + i..end` is within the mapped slice.
+        let dst8 = unsafe { base.add(offset).cast::<AtomicU8>() };
+        while i < src.len() {
+            // SAFETY: `i < src.len()` is within the mapped slice.
+            unsafe { (*dst8.add(i)).store(src[i], Ordering::Relaxed) };
+            i += 1;
+        }
+        fence(Ordering::Release);
+        true
+    }
+}
+
+impl Drop for ShmWriter {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` came from a successful `mmap` call.
+        unsafe {
+            let _ = libc::munmap(self.ptr.as_ptr().cast::<c_void>(), self.len);
+        }
+    }
+}
+
+/// Read-only memory-mapped shared memory region (`MAP_SHARED`) for `unbox watch`.
+pub struct ShmReader {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+impl ShmReader {
+    /// Map `file` read-only for `len` bytes.
+    pub fn map(file: &fs::File, len: usize) -> io::Result<Self> {
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shm mapping length must be > 0",
+            ));
+        }
+        // SAFETY: `file` is a valid open file descriptor of at least `len` bytes.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+        Ok(Self { ptr, len })
+    }
+
+    /// Total mapped size in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if the mapping length is zero.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Atomically copy `[offset..offset + byte_len]` into `dst` (reusing `dst`'s
+    /// allocation) with a leading `Acquire` fence.
+    pub fn read_into(&self, offset: usize, byte_len: usize, dst: &mut Vec<u8>) -> bool {
+        let Some(end) = offset.checked_add(byte_len) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        fence(Ordering::Acquire);
+        dst.resize(byte_len, 0);
+        let base = self.ptr.as_ptr();
+        let mut i = 0usize;
+        if offset.is_multiple_of(8) {
+            let n8 = byte_len / 8;
+            // SAFETY: `base + offset` is 8-byte aligned and `end <= self.len`.
+            let src64 = unsafe { base.add(offset).cast::<AtomicU64>() };
+            for idx in 0..n8 {
+                // SAFETY: `idx < n8` is within the mapped slice.
+                let word = unsafe { (*src64.add(idx)).load(Ordering::Relaxed) };
+                let s = idx * 8;
+                dst[s..s + 8].copy_from_slice(&word.to_ne_bytes());
+            }
+            i = n8 * 8;
+        }
+        // SAFETY: `offset + i..end` is within the mapped slice.
+        let src8 = unsafe { base.add(offset).cast::<AtomicU8>() };
+        while i < byte_len {
+            // SAFETY: `i < byte_len` is within the mapped slice.
+            dst[i] = unsafe { (*src8.add(i)).load(Ordering::Relaxed) };
+            i += 1;
+        }
+        true
+    }
+}
+
+impl Drop for ShmReader {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` and `self.len` came from a successful `mmap` call.
+        unsafe {
+            let _ = libc::munmap(self.ptr.as_ptr().cast::<c_void>(), self.len);
+        }
+    }
+}
+
 /// Headless hardware GLES renderer and optional DRM render node path.
 #[cfg(feature = "gles")]
 pub struct HeadlessGles {
@@ -332,5 +530,39 @@ mod tests {
     fn seccomp_rejects_unaligned_or_empty_filter() {
         assert!(seccomp_load(&[]).is_err());
         assert!(seccomp_load(&[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn shm_writer_and_reader_roundtrip_atomically() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "unbox-sys-shm-test-{}-{nanos}.shm",
+            std::process::id()
+        ));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(8192).unwrap();
+
+        let writer = ShmWriter::map(&file, 8192).unwrap();
+        let reader = ShmReader::map(&file, 8192).unwrap();
+        let payload: Vec<u8> = (0..1027u32).map(|i| (i % 251) as u8).collect();
+        assert!(writer.write_bytes(4096, &payload));
+
+        let mut out = Vec::new();
+        assert!(reader.read_into(4096, payload.len(), &mut out));
+        assert_eq!(out, payload);
+        assert!(!reader.read_into(8000, 1024, &mut out));
+
+        drop(reader);
+        drop(writer);
+        let _ = fs::remove_file(&path);
     }
 }

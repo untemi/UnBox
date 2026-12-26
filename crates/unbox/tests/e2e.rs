@@ -693,3 +693,853 @@ fn flatpak_native_execution_and_isolation() {
 
     run_unbox(&base, &["stop"]);
 }
+
+#[test]
+fn v22_productivity_and_reliability_upgrades() {
+    use std::time::Instant;
+
+    let base = temp_dir("unbox-e2e-v22");
+    let _guard = SessionGuard { base: base.clone() };
+    let mut mcp = McpClient::spawn(&base);
+
+    let (started, _) = mcp.call("session", json!({"action": "start"}));
+    assert_eq!(started["running"], true);
+
+    // 1. Strict numeric range validation rejects out-of-range values cleanly
+    let bad_q = mcp.rpc(
+        "tools/call",
+        json!({"name": "screenshot", "arguments": {"quality": 300}}),
+    );
+    assert_eq!(bad_q["result"]["isError"], true);
+    assert!(
+        bad_q["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("invalid_args:")
+    );
+
+    let bad_btn = mcp.rpc(
+        "tools/call",
+        json!({"name": "click", "arguments": {"button": 99}}),
+    );
+    assert_eq!(bad_btn["result"]["isError"], true);
+
+    // 2. Batch validation error reports validation_error_step and completed_steps: 0
+    let bad_batch = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "batch",
+            "arguments": {
+                "steps": [
+                    {"tool": "wait", "args": {"kind": "time", "ms": 10}},
+                    {"label": "bad-shot", "tool": "screenshot", "args": {"quality": 999}}
+                ]
+            }
+        }),
+    );
+    assert_eq!(bad_batch["result"]["isError"], true);
+    let bad_report: Value =
+        serde_json::from_str(bad_batch["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(bad_report["validation_error_step"], 1);
+    assert_eq!(bad_report["completed_steps"], 0);
+    assert_eq!(bad_report["label"], "bad-shot");
+
+    // 3. Binary-safe files put/get + shots list + persistence across session stop
+    let raw_b64 = "AP+JUE5HDQoaCg=="; // includes non-UTF-8 0xFF and PNG header bytes
+    let (put_res, _) = mcp.call(
+        "files",
+        json!({"action": "put", "name": "bin.dat", "base64": raw_b64}),
+    );
+    assert_eq!(put_res["bytes"], 10);
+    let (cp_res, _) = mcp.call(
+        "exec",
+        json!({"command": "cp /sandbox/in/bin.dat /sandbox/out/out.bin"}),
+    );
+    assert_eq!(cp_res["ok"], true);
+    let (get_auto, _) = mcp.call("files", json!({"action": "get", "name": "out.bin"}));
+    assert_eq!(get_auto["encoding"], "base64");
+    assert_eq!(get_auto["base64"], raw_b64);
+    let bad_utf8 = mcp.rpc(
+        "tools/call",
+        json!({"name": "files", "arguments": {"action": "get", "name": "out.bin", "encoding": "utf8"}}),
+    );
+    assert_eq!(bad_utf8["result"]["isError"], true);
+
+    let (listed, _) = mcp.call("files", json!({"action": "list"}));
+    assert!(listed["shots"].is_array());
+    assert!(
+        listed["out"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "out.bin")
+    );
+
+    // 4. exec --bg fails fast on immediate non-zero exit instead of timing out
+    let t0 = Instant::now();
+    let dead_bg = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "exec",
+            "arguments": {
+                "command": "sh -c 'echo boom-bg >&2; exit 42'",
+                "background": true,
+                "wait_window_ms": 5000
+            }
+        }),
+    );
+    assert!(
+        t0.elapsed().as_millis() < 2500,
+        "dead background process should fail fast, took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(dead_bg["result"]["isError"], true);
+    let dead_msg = dead_bg["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        dead_msg.contains("42") && dead_msg.contains("boom-bg"),
+        "expected exit code and stderr in error, got: {dead_msg}"
+    );
+
+    // 5. Explicit `flatpak run` for a missing app returns a clean error (no host bwrap fallback)
+    let bad_fp = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "exec",
+            "arguments": {"command": "flatpak run org.unbox.DefinitelyMissingApp"}
+        }),
+    );
+    assert_eq!(bad_fp["result"]["isError"], false);
+    let bad_fp_json: Value =
+        serde_json::from_str(bad_fp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(bad_fp_json["ok"], false);
+    assert!(
+        bad_fp_json["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("org.unbox.DefinitelyMissingApp"),
+        "expected missing flatpak error in stderr, got: {bad_fp_json}"
+    );
+
+    // 6. if_changed cache key distinguishes format & cursor changes; no_image+sample bypasses encoding
+    let (jpg_meta, jpg_img) = mcp.call("screenshot", json!({"format": "jpeg", "quality": 80}));
+    assert_eq!(jpg_meta["format"], "jpeg");
+    assert_eq!(jpg_meta["pointer"].as_array().unwrap().len(), 2);
+    assert!(jpg_img.is_some());
+    let (png_meta, png_img) = mcp.call("screenshot", json!({"format": "png", "if_changed": true}));
+    assert_eq!(png_meta["format"], "png");
+    assert!(
+        png_img.is_some(),
+        "if_changed must not skip when format changes from jpeg to png"
+    );
+    let (png_skip, png_skip_img) =
+        mcp.call("screenshot", json!({"format": "png", "if_changed": true}));
+    assert_eq!(png_skip["skipped"], true);
+    assert!(png_skip_img.is_none());
+    let (no_cur_meta, no_cur_img) = mcp.call(
+        "screenshot",
+        json!({"format": "png", "if_changed": true, "cursor": false}),
+    );
+    assert_eq!(no_cur_meta["format"], "png");
+    assert!(
+        no_cur_img.is_some(),
+        "if_changed must not skip when cursor overlay flag changes"
+    );
+
+    let (sample_only, sample_img) = mcp.call(
+        "screenshot",
+        json!({"no_image": true, "sample": [[10, 10]]}),
+    );
+    assert!(sample_img.is_none());
+    assert_eq!(sample_only["bytes"], 0);
+    let bg_hex = sample_only["samples"][0]["hex"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 7. Parameterized batch: vars + repeat + assert
+    let (param_batch, _) = mcp.call(
+        "batch",
+        json!({
+            "vars": {"out_name": "out.bin", "bg": bg_hex},
+            "steps": [
+                {
+                    "repeat": [{"x": 10, "y": 20}, {"x": 30, "y": 40}],
+                    "steps": [
+                        {"label": "mv-${index}", "tool": "click", "args": {"action": "move", "x": "${x}", "y": "${y}", "pace": "fast"}}
+                    ]
+                },
+                {
+                    "repeat": 2,
+                    "steps": [
+                        {"tool": "wait", "args": {"kind": "time", "ms": 5}}
+                    ]
+                },
+                {
+                    "label": "check-file",
+                    "tool": "assert",
+                    "args": {"kind": "file_exists", "name": "${out_name}", "min_bytes": 10}
+                },
+                {
+                    "label": "check-no-win",
+                    "tool": "assert",
+                    "args": {"kind": "window_exists", "negate": true}
+                },
+                {
+                    "label": "check-bg",
+                    "tool": "assert",
+                    "args": {"kind": "pixel_equals", "x": 10, "y": 10, "hex": "${bg}"}
+                }
+            ]
+        }),
+    );
+    assert_eq!(param_batch["ok"], true);
+    assert_eq!(param_batch["completed_steps"], 7);
+
+    // Failing assertion stops batch with assertion_failed:
+    let fail_assert = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "batch",
+            "arguments": {
+                "steps": [
+                    {"label": "must-fail", "tool": "assert", "args": {"kind": "file_exists", "name": "nope.txt"}}
+                ]
+            }
+        }),
+    );
+    assert_eq!(fail_assert["result"]["isError"], true);
+    let fail_json: Value = serde_json::from_str(
+        fail_assert["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        fail_json["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("assertion_failed:"),
+        "expected assertion_failed:, got: {fail_json}"
+    );
+
+    // 8. windows list includes popups, move returns fresh geometry, after='changed_crop' returns crop
+    let (win_list, _) = mcp.call("windows", json!({"action": "list"}));
+    assert!(win_list["popups"].is_array());
+
+    let has_foot = Command::new("which")
+        .arg("foot")
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if has_foot {
+        let (launched, _) = mcp.call(
+            "exec",
+            json!({"command": "foot", "background": true, "wait_window_ms": 5000}),
+        );
+        let win_id = launched["window"]["id"].as_u64().unwrap();
+        mcp.call("wait", json!({"kind": "time", "ms": 250}));
+
+        let (moved, _) = mcp.call(
+            "windows",
+            json!({"action": "move", "window": win_id, "x": 40, "y": 30}),
+        );
+        assert_eq!(moved["window"]["x"], 40);
+        assert_eq!(moved["window"]["y"], 30);
+
+        let (typed_crop, crop_img) = mcp.call(
+            "type",
+            json!({
+                "window": win_id,
+                "text": "echo CROP_OK\n",
+                "pace": "fast",
+                "after": "changed_crop",
+                "crop_pad": 16,
+                "settle_ms": 600
+            }),
+        );
+        assert_eq!(typed_crop["changed"], true);
+        assert!(typed_crop["changed_pct"].as_f64().unwrap() > 0.0);
+        assert_eq!(typed_crop["pointer"].as_array().unwrap().len(), 2);
+        assert!(typed_crop["crop_rect"].as_array().unwrap().len() == 4);
+        assert!(typed_crop["shot_width"].as_u64().unwrap() < 800);
+        assert!(Path::new(typed_crop["shot_path"].as_str().unwrap()).is_file());
+        assert_eq!(
+            crop_img.expect("crop image attached")["mimeType"],
+            "image/jpeg"
+        );
+
+        // after: "full" also reports changed + pointer metadata cleanly
+        let (after_full, full_img) = mcp.call(
+            "click",
+            json!({"action": "move", "x": 120, "y": 120, "hover_ms": 0, "after": "full"}),
+        );
+        assert!(after_full.get("changed").is_some());
+        assert_eq!(after_full["pointer"], json!([120, 120]));
+        assert_eq!(
+            full_img.expect("full image attached")["mimeType"],
+            "image/jpeg"
+        );
+
+        // Region- and window-scoped wait stable
+        let (stable, _) = mcp.call(
+            "wait",
+            json!({
+                "kind": "stable",
+                "window": win_id,
+                "region": [0, 0, 120, 80],
+                "quiet_ms": 80,
+                "timeout_ms": 3000
+            }),
+        );
+        assert_eq!(stable["stable"], true);
+    }
+
+    // Stop session and confirm /sandbox/out artifacts persist on host
+    mcp.call("session", json!({"action": "stop"}));
+    assert!(
+        base.join("out").join("out.bin").is_file(),
+        "exported /sandbox/out files must persist across session stop"
+    );
+}
+
+#[test]
+fn live_watch_registry_discovers_multi_base_and_prunes_dead() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let reg_dir = temp_dir("unbox-e2e-reg");
+    let default_base = temp_dir("unbox-e2e-defbase");
+    let base_a = temp_dir("unbox-e2e-watch-a");
+    let base_b = temp_dir("unbox-e2e-watch-b");
+    let _ga = SessionGuard {
+        base: base_a.clone(),
+    };
+    let _gb = SessionGuard {
+        base: base_b.clone(),
+    };
+
+    let run_with_reg = |base: &Path, args: &[&str]| -> Value {
+        let output = Command::new(bin())
+            .env("UNBOX_REGISTRY_DIR", &reg_dir)
+            .env("UNBOX_BASE", &default_base)
+            .arg("--base")
+            .arg(base)
+            .args(args)
+            .output()
+            .expect("run unbox with registry");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "unbox {:?} failed:\nstdout: {stdout}\nstderr: {stderr}",
+            args
+        );
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("invalid json: {e}\n{stdout}"))
+    };
+
+    let start_a = run_with_reg(&base_a, &["start", "--res", "640x480"]);
+    let start_b = run_with_reg(&base_b, &["start", "--res", "800x600"]);
+    let id_a = start_a["session_id"].as_str().unwrap().to_string();
+    let id_b = start_b["session_id"].as_str().unwrap().to_string();
+    let pid_b = start_b["daemon_pid"].as_u64().unwrap() as i32;
+
+    // `unbox watch --list --json` discovers both sessions across custom --base dirs
+    let listed = {
+        let output = Command::new(bin())
+            .env("UNBOX_REGISTRY_DIR", &reg_dir)
+            .env("UNBOX_BASE", &default_base)
+            .args(["watch", "--list", "--json"])
+            .output()
+            .expect("unbox watch --list --json");
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let arr = listed.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "expected 2 active sessions, got {listed}");
+    let ids: Vec<&str> = arr
+        .iter()
+        .map(|v| v["session_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&id_a.as_str()));
+    assert!(ids.contains(&id_b.as_str()));
+
+    // `unbox live --list` and `unbox sessions --json` work as aliases
+    let live_table = Command::new(bin())
+        .env("UNBOX_REGISTRY_DIR", &reg_dir)
+        .env("UNBOX_BASE", &default_base)
+        .args(["live", "--list"])
+        .output()
+        .expect("unbox live --list");
+    assert!(live_table.status.success());
+    let table_str = String::from_utf8_lossy(&live_table.stdout);
+    assert!(table_str.contains(&id_a) && table_str.contains(&id_b));
+
+    // Stopping session A cleanly unregisters it
+    run_with_reg(&base_a, &["stop"]);
+    let after_stop = {
+        let output = Command::new(bin())
+            .env("UNBOX_REGISTRY_DIR", &reg_dir)
+            .env("UNBOX_BASE", &default_base)
+            .args(["sessions", "--json"])
+            .output()
+            .expect("unbox sessions --json");
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let arr = after_stop.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["session_id"], id_b);
+
+    // Abruptly killing daemon B simulates a crash; discovery must prune stale entry
+    if let Some(p) = Pid::from_raw(pid_b) {
+        let _ = kill_process(p, Signal::KILL);
+    }
+    for _ in 0..40 {
+        if !Path::new(&format!("/proc/{pid_b}")).exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let after_kill = {
+        let output = Command::new(bin())
+            .env("UNBOX_REGISTRY_DIR", &reg_dir)
+            .env("UNBOX_BASE", &default_base)
+            .args(["watch", "--list", "--json"])
+            .output()
+            .expect("unbox watch --list after kill");
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(after_kill.as_array().unwrap().len(), 0);
+    assert!(
+        fs::read_dir(&reg_dir).unwrap().next().is_none(),
+        "stale registry files must be pruned"
+    );
+
+    let _ = fs::remove_dir_all(&reg_dir);
+    let _ = fs::remove_dir_all(&default_base);
+}
+
+#[test]
+fn live_watch_stream_delivers_frames_and_events_without_starving_rpcs() {
+    use std::time::{Duration, Instant};
+    use unbox_compositor::watch::WatchClient;
+    use unbox_core::{AgentEventKind, WatchControl, WatchMessage};
+
+    let base = temp_dir("unbox-e2e-watch-stream");
+    let _guard = SessionGuard { base: base.clone() };
+    let mut mcp = McpClient::spawn(&base);
+
+    let (started, _) = mcp.call("session", json!({"action": "start"}));
+    assert_eq!(started["running"], true);
+    let session_id = started["session_id"].as_str().unwrap().to_string();
+    let ctl_sock = base.join(&session_id).join("ctl.sock");
+
+    // Subscribe two concurrent non-blocking watchers (one active, one paused)
+    let mut active_watch = WatchClient::connect(&ctl_sock, 30, 640, 480, 75).unwrap();
+    let mut paused_watch = WatchClient::connect(&ctl_sock, 30, 640, 480, 75).unwrap();
+    paused_watch
+        .send_control(&WatchControl {
+            paused: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Wait briefly for initial Hello + initial Frame
+    let mut saw_hello = false;
+    let mut initial_frames = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && (!saw_hello || initial_frames == 0) {
+        for msg in active_watch.drain_messages().unwrap() {
+            match msg {
+                WatchMessage::Hello {
+                    session_id: sid, ..
+                } => {
+                    assert_eq!(sid, session_id);
+                    saw_hello = true;
+                }
+                WatchMessage::Frame {
+                    width,
+                    height,
+                    data_base64,
+                    ..
+                } => {
+                    assert!(width > 0 && height > 0);
+                    assert!(data_base64.len() > 100);
+                    initial_frames += 1;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_hello, "watcher must receive Hello handshake");
+    assert_eq!(initial_frames, 1, "watcher must receive initial Frame");
+
+    // Idle check: frame-generation delta skipping must NOT send redundant frames
+    std::thread::sleep(Duration::from_millis(180));
+    let idle_frames = active_watch
+        .drain_messages()
+        .unwrap()
+        .into_iter()
+        .filter(|m| matches!(m, WatchMessage::Frame { .. }))
+        .count();
+    assert_eq!(
+        idle_frames, 0,
+        "idle compositor must skip redundant frame encodes"
+    );
+
+    // Run MCP actions while both watchers are subscribed; verify zero RPC starvation
+    let t0 = Instant::now();
+    let (batch_res, _) = mcp.call(
+        "batch",
+        json!({
+            "steps": [
+                {"label": "tap-btn", "tool": "click", "args": {"x": 140, "y": 120, "pace": "fast"}},
+                {"label": "drag-box", "tool": "click", "args": {"action": "drag", "x": 140, "y": 120, "to_x": 300, "to_y": 220, "duration_ms": 60, "pace": "fast"}},
+                {"label": "hotkey-save", "tool": "type", "args": {"action": "hotkey", "combo": "ctrl+s", "pace": "fast"}},
+                {"label": "probe-shot", "tool": "screenshot", "args": {"format": "jpeg", "quality": 70}}
+            ]
+        }),
+    );
+    assert_eq!(batch_res["ok"], true);
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "RPC batch must not be starved by active watchers"
+    );
+
+    // Collect live events streamed during the batch
+    let mut events = Vec::new();
+    let collect_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < collect_deadline {
+        for msg in active_watch.drain_messages().unwrap() {
+            if let WatchMessage::Event { event, .. } = msg {
+                events.push(event.event);
+            }
+        }
+        if events
+            .iter()
+            .any(|e| matches!(e, AgentEventKind::Screenshot { .. }))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEventKind::BatchStep {
+                step: 1,
+                total: 4,
+                ..
+            }
+        )),
+        "expected BatchStep 1/4 event, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEventKind::Click { x: 140, y: 120, .. })),
+        "expected Click event, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEventKind::DragStart { .. })),
+        "expected DragStart event, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEventKind::DragEnd { .. })),
+        "expected DragEnd event, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEventKind::PointerMove { .. })),
+        "expected PointerMove trail events, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEventKind::Hotkey { combo } if combo == "ctrl+s")),
+        "expected Hotkey event, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEventKind::Screenshot { .. })),
+        "expected Screenshot event, got {events:?}"
+    );
+
+    // Verify clean Shutdown notification on session stop
+    mcp.call("session", json!({"action": "stop"}));
+    let mut saw_shutdown = false;
+    let stop_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < stop_deadline && !saw_shutdown {
+        match active_watch.drain_messages() {
+            Ok(msgs) => {
+                if msgs.iter().any(|m| matches!(m, WatchMessage::Shutdown)) {
+                    saw_shutdown = true;
+                }
+            }
+            Err(_) => {
+                saw_shutdown = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_shutdown,
+        "watcher should observe shutdown or disconnect cleanly"
+    );
+}
+
+#[test]
+fn parallel_mcp_agents_isolate_sessions_and_support_fresh_start() {
+    let base = temp_dir("unbox-par");
+    let _primary_guard = SessionGuard { base: base.clone() };
+
+    let mut mcp1 = McpClient::spawn(&base);
+    // Ensure mcp1 acquires the primary lease before mcp2 starts.
+    assert!(mcp1.rpc("initialize", json!({}))["result"].is_object());
+    let mut mcp2 = McpClient::spawn(&base);
+    assert!(mcp2.rpc("initialize", json!({}))["result"].is_object());
+
+    let (start1, _) = mcp1.call("session", json!({"action": "start", "res": "640x480"}));
+    let (start2, _) = mcp2.call("session", json!({"action": "start", "res": "640x480"}));
+
+    assert_eq!(start1["width"], 640);
+    assert_eq!(start1["height"], 480);
+    assert_eq!(start2["width"], 640);
+    assert_eq!(start2["height"], 480);
+
+    let base1 = PathBuf::from(start1["base"].as_str().expect("base1 string"));
+    let base2 = PathBuf::from(start2["base"].as_str().expect("base2 string"));
+    let _guard2 = SessionGuard {
+        base: base2.clone(),
+    };
+
+    assert_eq!(start1["running"], true);
+    assert_eq!(start2["running"], true);
+    assert_eq!(start1["isolated"], false);
+    assert_eq!(start2["isolated"], true);
+    assert_eq!(base1, base);
+    assert_ne!(base2, base);
+    assert!(
+        base2.as_os_str().len() <= 72,
+        "isolated base must stay short enough for Unix socket SUN_LEN: {}",
+        base2.display()
+    );
+
+    let sid1 = start1["session_id"].as_str().unwrap().to_string();
+    let sid2 = start2["session_id"].as_str().unwrap().to_string();
+    assert_ne!(sid1, sid2, "parallel MCP agents must get distinct sessions");
+
+    // Both isolated parallel sessions must be discoverable via `unbox sessions --json`
+    let listed = run_unbox(&base, &["sessions", "--json"]);
+    let sessions = listed.as_array().expect("sessions json array");
+    assert!(
+        sessions.iter().any(|s| s["session_id"] == sid1),
+        "primary session {sid1} missing from unbox sessions: {listed}"
+    );
+    assert!(
+        sessions.iter().any(|s| s["session_id"] == sid2),
+        "isolated session {sid2} missing from unbox sessions: {listed}"
+    );
+
+    // Stopping agent 2 must NOT disturb agent 1's live session
+    let (stop2, _) = mcp2.call("session", json!({"action": "stop"}));
+    assert_eq!(stop2["stopped"], true);
+
+    let (status1, _) = mcp1.call("session", json!({"action": "status"}));
+    assert_eq!(status1["running"], true);
+    assert_eq!(status1["session_id"], sid1);
+
+    // Omitting `format` with a `.png` save_name must write genuine PNG bytes and report frame_age_ms
+    let (shot_meta, shot_img) = mcp1.call("screenshot", json!({"save_name": "inferred.png"}));
+    assert_eq!(shot_meta["format"], "png");
+    assert!(shot_meta["frame_age_ms"].is_u64());
+    assert_eq!(
+        shot_img.expect("png image attached")["mimeType"],
+        "image/png"
+    );
+    let shot_bytes = fs::read(shot_meta["path"].as_str().unwrap()).expect("read inferred.png");
+    assert!(
+        shot_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "expected valid PNG signature in inferred.png"
+    );
+
+    // Batch: compact per-step trace, stringified JSON args tolerance, type x/y + KP_Decimal,
+    // and continue_on_error: true
+    let (batch_res, _) = mcp1.call(
+        "batch",
+        json!({
+            "continue_on_error": true,
+            "steps": [
+                {"tool": "type", "args": "{\"action\":\"key\",\"key\":\"KP_Decimal\",\"x\":120,\"y\":140,\"pace\":\"fast\"}"},
+                {"label": "soft-fail", "tool": "assert", "args": {"kind": "file_exists", "name": "missing.txt"}},
+                {"tool": "wait", "args": {"kind": "time", "ms": 5}}
+            ]
+        }),
+    );
+    assert_eq!(batch_res["ok"], false);
+    assert_eq!(batch_res["completed_steps"], 2);
+    assert_eq!(batch_res["failed_steps"], 1);
+    let trace = batch_res["trace"].as_array().expect("compact trace array");
+    assert_eq!(trace.len(), 3);
+    assert!(trace[1].as_str().unwrap().contains("err:assertion_failed"));
+    let (status_after_type, _) = mcp1.call("session", json!({"action": "status"}));
+    assert_eq!(status_after_type["pointer"], json!([120, 140]));
+
+    // Runtime request_access hard-blocks sensitive paths (before any popup)
+    let blocked_home = mcp1.rpc(
+        "tools/call",
+        json!({
+            "name": "session",
+            "arguments": {
+                "action": "request_access",
+                "reason": "try to read whole home",
+                "mounts": [{"source": "~", "mode": "ro"}]
+            }
+        }),
+    );
+    assert_eq!(blocked_home["result"]["isError"], true);
+    let blocked_sys = mcp1.rpc(
+        "tools/call",
+        json!({
+            "name": "session",
+            "arguments": {
+                "action": "request_access",
+                "reason": "try to read /etc/shadow",
+                "mounts": [{"source": "/etc/shadow", "mode": "ro"}]
+            }
+        }),
+    );
+    assert_eq!(blocked_sys["result"]["isError"], true);
+
+    // `fresh: true` targeting `sid1` replaces that session cleanly with a brand-new session_id
+    let (fresh1, _) = mcp1.call(
+        "session",
+        json!({"action": "start", "session": sid1, "res": "640x480", "fresh": true}),
+    );
+    assert_eq!(fresh1["running"], true);
+    assert_eq!(fresh1["attached"], false);
+    assert_ne!(fresh1["session_id"].as_str().unwrap(), sid1);
+
+    mcp1.call("session", json!({"action": "stop"}));
+}
+
+#[test]
+fn shared_mcp_server_isolates_multiple_concurrent_named_sessions() {
+    let base = temp_dir("unbox-shared-mcp");
+    let _root_guard = SessionGuard { base: base.clone() };
+
+    // Single `unbox mcp` process shared across multiple concurrent agents
+    // (the exact topology used by shared-MCP harnesses like OpenCode).
+    let mut mcp = McpClient::spawn(&base);
+    assert!(mcp.rpc("initialize", json!({}))["result"].is_object());
+
+    let (s1, _) = mcp.call(
+        "session",
+        json!({"action": "start", "res": "640x480", "fresh": true, "name": "agent-alpha"}),
+    );
+    let (s2, _) = mcp.call(
+        "session",
+        json!({"action": "start", "res": "640x480", "fresh": true, "name": "agent-beta"}),
+    );
+    let (s3, _) = mcp.call(
+        "session",
+        json!({"action": "start", "res": "640x480", "fresh": true, "name": "agent-gamma"}),
+    );
+
+    let base1 = PathBuf::from(s1["base"].as_str().unwrap());
+    let base2 = PathBuf::from(s2["base"].as_str().unwrap());
+    let base3 = PathBuf::from(s3["base"].as_str().unwrap());
+    let _g2 = SessionGuard {
+        base: base2.clone(),
+    };
+    let _g3 = SessionGuard {
+        base: base3.clone(),
+    };
+
+    assert_ne!(base1, base2);
+    assert_ne!(base1, base3);
+    assert_ne!(base2, base3);
+    assert_eq!(s1["name"], "agent-alpha");
+    assert_eq!(s2["name"], "agent-beta");
+    assert_eq!(s3["name"], "agent-gamma");
+    assert_eq!(s3["active_sessions"], 3);
+
+    let sid1 = s1["session_id"].as_str().unwrap().to_string();
+    let sid2 = s2["session_id"].as_str().unwrap().to_string();
+    let sid3 = s3["session_id"].as_str().unwrap().to_string();
+    assert_ne!(sid1, sid2);
+    assert_ne!(sid2, sid3);
+
+    // Omitting `session` while multiple sessions are live must fail fast (never hijack).
+    let ambig_exec = mcp.rpc(
+        "tools/call",
+        json!({"name": "exec", "arguments": {"command": "echo hi"}}),
+    );
+    assert_eq!(ambig_exec["result"]["isError"], true);
+    assert!(
+        ambig_exec["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("multiple active sessions")
+    );
+    let ambig_stop = mcp.rpc(
+        "tools/call",
+        json!({"name": "session", "arguments": {"action": "stop"}}),
+    );
+    assert_eq!(ambig_stop["result"]["isError"], true);
+
+    // `session {action: "status"}` without `session` lists all 3 active sessions.
+    let (multi_status, _) = mcp.call("session", json!({"action": "status"}));
+    assert_eq!(multi_status["multiple"], true);
+    assert_eq!(multi_status["active_count"], 3);
+
+    // Route tool calls strictly to each session by name and by session_id with zero cross-talk.
+    mcp.call(
+        "clipboard",
+        json!({"session": "agent-alpha", "action": "write", "text": "alpha-secret"}),
+    );
+    mcp.call(
+        "clipboard",
+        json!({"session": sid2, "action": "write", "text": "beta-secret"}),
+    );
+    let (c1, _) = mcp.call(
+        "clipboard",
+        json!({"session": "agent-alpha", "action": "read"}),
+    );
+    let (c2, _) = mcp.call(
+        "clipboard",
+        json!({"session": "agent-beta", "action": "read"}),
+    );
+    let (c3, _) = mcp.call(
+        "clipboard",
+        json!({"session": "agent-gamma", "action": "read"}),
+    );
+    assert_eq!(c1["text"], "alpha-secret");
+    assert_eq!(c2["text"], "beta-secret");
+    assert_eq!(c3["text"], "");
+
+    // Stop each session independently; stopping one never disturbs the others.
+    let (stop1, _) = mcp.call(
+        "session",
+        json!({"action": "stop", "session": "agent-alpha"}),
+    );
+    assert_eq!(stop1["stopped"], true);
+
+    let (st2_alive, _) = mcp.call("session", json!({"action": "status", "session": sid2}));
+    assert_eq!(st2_alive["running"], true);
+
+    let (stop2, _) = mcp.call("session", json!({"action": "stop", "session": sid2}));
+    assert_eq!(stop2["stopped"], true);
+
+    // With only agent-gamma left, omitting `session` works unambiguously again.
+    let (stop3, _) = mcp.call("session", json!({"action": "stop"}));
+    assert_eq!(stop3["stopped"], true);
+}

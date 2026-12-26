@@ -2,6 +2,9 @@
 
 //! UnBox single-binary CLI and MCP server.
 
+mod prompt;
+mod watch;
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -9,11 +12,12 @@ use clap::{Args, Parser, Subcommand};
 use unbox_compositor::daemon::{self, DaemonConfig};
 use unbox_compositor::session;
 use unbox_core::{
-    DaemonRequest, DaemonResponse, ImageFormat, MountMode, MountSpec, Resolution, SandboxPolicy,
-    WindowOp,
+    AccessPromptSpec, DaemonRequest, DaemonResponse, ENV_PROMPT_SPEC, ImageFormat, MountMode,
+    MountSpec, Resolution, SandboxPolicy, WindowOp,
 };
 use unbox_mcp::Server;
 use unbox_sandbox::{ENV_SPEC, LaunchSpec, landlock_policy, ns, seccomp};
+use watch::{WatchOptions, render::GraphicsProtocol};
 
 #[derive(Parser)]
 #[command(
@@ -156,6 +160,57 @@ enum Command {
         grid: u32,
     },
 
+    /// List all running UnBox sessions across the host.
+    Sessions {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Watch running UnBox sessions live in a native GUI window (or --tui) with kinetic overlays.
+    #[command(visible_alias = "live")]
+    Watch {
+        /// List all active sessions across the host and exit.
+        #[arg(long, short)]
+        list: bool,
+
+        /// Output machine-readable JSON (with --list).
+        #[arg(long)]
+        json: bool,
+
+        /// Attach to a specific session by index (1-9), session ID prefix, or base path.
+        #[arg(long, short)]
+        session: Option<String>,
+
+        /// Target live stream frame rate (1-60).
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+
+        /// Start with kinetic Skydive follow-cam enabled (toggle with 'f').
+        #[arg(long)]
+        follow: bool,
+
+        /// Render inside the terminal instead of opening a native GUI window.
+        #[arg(long)]
+        tui: bool,
+
+        /// Terminal graphics protocol when using --tui (auto, kitty, sixel, or halfblock).
+        #[arg(long, value_enum, default_value_t = GraphicsProtocol::Auto)]
+        renderer: GraphicsProtocol,
+
+        /// Start with the HUD and action ticker hidden (toggle with 'o').
+        #[arg(long)]
+        no_hud: bool,
+
+        /// Start with cursor trails and click ripples hidden (toggle with 'c').
+        #[arg(long)]
+        no_trails: bool,
+
+        /// Open the interactive session picker on startup (toggle with 'l').
+        #[arg(long)]
+        picker: bool,
+    },
+
     /// Run kernel and renderer readiness checks (zero external binaries required).
     Doctor,
 
@@ -170,10 +225,14 @@ enum Command {
 
     #[command(hide = true, name = "internal-probe-userns")]
     InternalProbeUserns,
+
+    #[command(hide = true, name = "internal-prompt")]
+    InternalPrompt,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let explicit_base = cli.base.clone();
     let base = cli.base.unwrap_or_else(session::default_base);
 
     match cli.command {
@@ -253,6 +312,7 @@ fn main() -> Result<()> {
                     sample: Vec::new(),
                     no_image: false,
                     if_changed: false,
+                    cursor: true,
                 },
             )?;
             match resp {
@@ -261,6 +321,35 @@ fn main() -> Result<()> {
                 }
                 other => print_response(other)?,
             }
+        }
+        Command::Sessions { json } => {
+            watch::list_sessions(explicit_base.as_deref(), json)?;
+        }
+        Command::Watch {
+            list,
+            json,
+            session: session_selector,
+            fps,
+            follow,
+            tui,
+            renderer,
+            no_hud,
+            no_trails,
+            picker,
+        } => {
+            watch::run_watch(WatchOptions {
+                extra_base: explicit_base,
+                list,
+                json,
+                session_selector,
+                fps: fps.clamp(1, 60),
+                follow,
+                renderer,
+                tui,
+                hud: !no_hud,
+                trails: !no_trails,
+                picker,
+            })?;
         }
         Command::Doctor => run_doctor()?,
         Command::Mcp(args) => {
@@ -286,6 +375,12 @@ fn main() -> Result<()> {
             } else {
                 std::process::exit(1);
             }
+        }
+        Command::InternalPrompt => {
+            let raw = std::env::var(ENV_PROMPT_SPEC).context("missing UNBOX_PROMPT_SPEC")?;
+            let spec: AccessPromptSpec = serde_json::from_str(&raw)?;
+            let result = prompt::run_prompt(spec)?;
+            println!("{}", serde_json::to_string(&result)?);
         }
     }
     Ok(())
