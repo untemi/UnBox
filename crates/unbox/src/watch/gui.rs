@@ -1025,13 +1025,16 @@ impl GuiWatchApp {
                                 .font(FontId::monospace(RETRO_FONT_PX))
                                 .color(ren_col),
                         );
-                        ui.label(
-                            RichText::new(format!(
-                                "| {:>4.1}fps | W:{} | ({},{})",
-                                fps, self.windows, self.pointer[0], self.pointer[1]
-                            ))
-                            .font(FontId::monospace(RETRO_FONT_PX))
-                            .color(TEXT_BODY),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "| {:>4.1}fps | W:{} | ({},{})",
+                                    fps, self.windows, self.pointer[0], self.pointer[1]
+                                ))
+                                .font(FontId::monospace(RETRO_FONT_PX))
+                                .color(TEXT_BODY),
+                            )
+                            .truncate(),
                         );
                     }
 
@@ -1102,11 +1105,6 @@ impl GuiWatchApp {
                         "[f] follow:{f_state}   [c] trails:{c_state}   [o] hud   [p] {p_state}   [Tab/1-9] session ({})   [l] picker   [q/Esc] quit",
                         self.sessions.len()
                     );
-                    ui.label(
-                        RichText::new(legend)
-                            .font(FontId::monospace(RETRO_FONT_PX))
-                            .color(TEXT_MUTED),
-                    );
                     if !self.ticker.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let clear_resp = ui.add(
@@ -1123,7 +1121,26 @@ impl GuiWatchApp {
                             if clear_resp.clicked() {
                                 self.ticker.clear();
                             }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&legend)
+                                            .font(FontId::monospace(RETRO_FONT_PX))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .truncate(),
+                                );
+                            });
                         });
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&legend)
+                                    .font(FontId::monospace(RETRO_FONT_PX))
+                                    .color(TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
                     }
                 });
             });
@@ -1177,10 +1194,13 @@ impl GuiWatchApp {
                                                 entry.color[2],
                                             )),
                                     );
-                                    ui.label(
-                                        RichText::new(&entry.detail)
-                                            .font(FontId::monospace(RETRO_FONT_PX))
-                                            .color(Color32::from_rgb(226, 232, 240)),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&entry.detail)
+                                                .font(FontId::monospace(RETRO_FONT_PX))
+                                                .color(Color32::from_rgb(226, 232, 240)),
+                                        )
+                                        .truncate(),
                                     );
                                 });
                             }
@@ -1264,6 +1284,7 @@ impl GuiWatchApp {
         let mut chosen_idx: Option<usize> = None;
         let mut close_requested = false;
 
+        let modal_w = (ctx.content_rect().width() - 80.0).clamp(480.0, 960.0);
         let modal_frame = Frame::NONE
             .fill(BG_MODAL)
             .corner_radius(RETRO_RADIUS)
@@ -1274,8 +1295,7 @@ impl GuiWatchApp {
             .backdrop_color(Color32::from_rgba_unmultiplied(4, 7, 12, 185))
             .frame(modal_frame)
             .show(ctx, |ui| {
-                ui.set_min_width(540.0);
-                ui.set_max_width(860.0);
+                ui.set_width(modal_w);
 
                 ui.horizontal(|ui| {
                     ui.label(
@@ -1309,18 +1329,19 @@ impl GuiWatchApp {
                                 let is_sel = i == self.picker_cursor;
                                 let is_act = active_idx == Some(i);
                                 let gpu = if reg.state.policy.gpu { "GPU" } else { "CPU" };
-                                let line = format!(
-                                    "[{}] {}  {}  {}  pid:{}  {}",
+                                let prefix = format!(
+                                    "[{}] {}  {}  {}  pid:{}  ",
                                     i + 1,
                                     short_session_label(reg.state.display_name()),
                                     reg.state.resolution,
                                     gpu,
                                     reg.state.daemon_pid,
-                                    reg.state.paths.base.display()
                                 );
+                                let full_base = reg.state.paths.base.display().to_string();
 
                                 let desired = vec2(ui.available_width(), 28.0);
                                 let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+                                let row_painter = ui.painter().with_clip_rect(rect);
                                 let bg = if is_sel {
                                     BG_ROW_SELECTED
                                 } else if resp.hovered() {
@@ -1329,10 +1350,10 @@ impl GuiWatchApp {
                                     Color32::TRANSPARENT
                                 };
                                 if bg != Color32::TRANSPARENT {
-                                    ui.painter().rect_filled(rect, RETRO_RADIUS, bg);
+                                    row_painter.rect_filled(rect, RETRO_RADIUS, bg);
                                 }
                                 if is_act {
-                                    ui.painter().circle_filled(
+                                    row_painter.circle_filled(
                                         pos2(rect.min.x + 12.0, rect.center().y),
                                         4.0,
                                         ACCENT_CYAN,
@@ -1343,17 +1364,46 @@ impl GuiWatchApp {
                                 } else {
                                     TEXT_BODY
                                 };
-                                ui.painter().text(
-                                    pos2(rect.min.x + 24.0, rect.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    line,
-                                    FontId::monospace(RETRO_FONT_PX),
-                                    fg,
-                                );
+                                let text_left = rect.min.x + 24.0;
+                                let avail_px = (rect.max.x - text_left - 10.0).max(0.0);
+                                let max_chars = (avail_px / 12.0).floor() as usize;
+                                let prefix_chars = prefix.chars().count();
+                                let line = if prefix_chars + full_base.chars().count() <= max_chars
+                                {
+                                    format!("{prefix}{full_base}")
+                                } else if max_chars > prefix_chars + 6 {
+                                    let path_budget = max_chars - prefix_chars;
+                                    format!("{prefix}{}", truncate_middle(&full_base, path_budget))
+                                } else {
+                                    truncate_end(&format!("{prefix}{full_base}"), max_chars)
+                                };
+                                row_painter
+                                    .with_clip_rect(Rect::from_min_max(
+                                        pos2(text_left, rect.min.y),
+                                        pos2((rect.max.x - 8.0).max(text_left), rect.max.y),
+                                    ))
+                                    .text(
+                                        pos2(text_left, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        line,
+                                        FontId::monospace(RETRO_FONT_PX),
+                                        fg,
+                                    );
                                 if resp.hovered() {
                                     self.picker_cursor = i;
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                if resp.clicked() {
+                                if resp
+                                    .on_hover_text(format!(
+                                        "{}\n{}\n{} ({}) pid:{}",
+                                        reg.state.display_name(),
+                                        full_base,
+                                        reg.state.resolution,
+                                        gpu,
+                                        reg.state.daemon_pid
+                                    ))
+                                    .clicked()
+                                {
                                     chosen_idx = Some(i);
                                 }
                             }
@@ -1363,12 +1413,15 @@ impl GuiWatchApp {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "[Up/Down] select   [Click/Enter/1-9] switch   [Esc/l] close   [q] quit",
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "[Up/Down] select   [Click/Enter/1-9] switch   [Esc/l] close   [q] quit",
+                        )
+                        .font(FontId::monospace(RETRO_FONT_PX))
+                        .color(TEXT_DIM),
                     )
-                    .font(FontId::monospace(RETRO_FONT_PX))
-                    .color(TEXT_DIM),
+                    .truncate(),
                 );
             });
 
@@ -1561,6 +1614,35 @@ fn toggle_pill(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui:
         text_col,
     );
     resp
+}
+
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 4 {
+        return truncate_end(s, max_chars);
+    }
+    let keep = max_chars - 3;
+    let head_len = keep / 3;
+    let tail_len = keep - head_len;
+    let head: String = s.chars().take(head_len).collect();
+    let tail: String = s.chars().skip(count - tail_len).collect();
+    format!("{head}...{tail}")
+}
+
+fn truncate_end(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 1 {
+        return s.chars().take(max_chars).collect();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }
 
 fn fit_aspect_rect(avail: Rect, src_w: f32, src_h: f32) -> Rect {
