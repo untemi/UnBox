@@ -53,8 +53,10 @@ Host
   `zxdg_decoration_manager_v1` (server-side decorations), `wl_seat` (pointer +
   XKB keyboard), `zwp_relative_pointer_manager_v1`,
   `zwp_pointer_constraints_v1` (locked and confined pointer surfaces),
-  `zwp_virtual_keyboard_manager_v1`, `wl_data_device_manager` (in-process
-  clipboard), `wl_output`, `wp_viewporter`.
+  `zwp_virtual_keyboard_manager_v1`, `xwayland_shell_v1` + optional `XWayland`
+  and `X11Wm` (when `--xwayland` or MCP `xwayland: true` is enabled),
+  `wl_data_device_manager` (in-process clipboard bridged with X11 clipboard),
+  `wl_output`, `wp_viewporter`.
 - **Rendering & capture**: uses headless Smithay `GlesRenderer` (via
   `EGL_EXT_platform_device`) when a usable `/dev/dri` GPU is present (enabled by
   default, disable with `--no-gpu`), and automatically falls back to
@@ -113,8 +115,14 @@ Host
   one-click `Safe COW` downgrade, 128-bit nonce verification, 60s auto-deny).
   Approved capabilities update the daemon's `SandboxPolicy` and take effect on
   the next `exec` launch without restarting the compositor.
-- **No external binaries**: replaces `sway`, `grim`, `convert`, `import`,
-  `xdotool`, `wl-copy`, `wl-paste`, and `xkbcli`.
+- **No external binaries required by default**: replaces `sway`, `grim`,
+  `convert`, `import`, `xdotool`, `wl-copy`, `wl-paste`, and `xkbcli`. When
+  `--xwayland` (or MCP `session {action: "start", xwayland: true}`) is
+  explicitly enabled for X11-only applications, UnBox spawns the host's
+  `Xwayland` binary rootless with abstract sockets disabled, manages its windows
+  via Smithay's `X11Wm`, single-file bind-mounts only `/tmp/.X11-unix/X<N>` into
+  the sandbox's private `/tmp`, and sets `DISPLAY=:<N>`, `GDK_BACKEND=wayland,x11`,
+  and `QT_QPA_PLATFORM=wayland;xcb`.
 
 ## Built-in sandbox (`unbox-sandbox`)
 

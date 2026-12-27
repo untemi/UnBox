@@ -148,6 +148,7 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String>
         },
         "start" => {
             let fresh = args.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+            let xwayland_override = args.get("xwayland").and_then(Value::as_bool);
             let (width, height) = parse_session_dimensions(args, Some(ctx.default_resolution))?;
             let res = Resolution::new(width, height).map_err(|e| e.to_string())?;
             let raw_name = args.get("name").and_then(Value::as_str);
@@ -191,10 +192,14 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String>
                     {
                         let _ = session::stop(&target.base);
                     }
+                    let mut start_policy = ctx.default_policy.clone();
+                    if let Some(xwl) = xwayland_override {
+                        start_policy.xwayland = xwl;
+                    }
                     let state = match session::start_named(
                         &target.base,
                         res,
-                        ctx.default_policy.clone(),
+                        start_policy,
                         name.as_deref(),
                     ) {
                         Ok(st) => st,

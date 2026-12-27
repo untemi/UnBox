@@ -36,6 +36,7 @@ pub fn list_tools() -> Vec<Value> {
                     "res": { "type": "string", "description": "Optional WIDTHxHEIGHT shorthand (e.g. '1280x720'); overridden by explicit width/height." },
                     "name": { "type": "string", "description": "Optional human-readable session label (max 32 chars) shown in `unbox watch` tabs and `unbox sessions`." },
                     "fresh": { "type": "boolean", "default": false, "description": "When action='start', stop any abandoned session in this base first and start a clean desktop." },
+                    "xwayland": { "type": "boolean", "description": "When action='start', start an isolated headless Xwayland server + X11 window manager inside UnBox's compositor for X11-only GUI/CEF/Electron/Flatpak apps (requires host Xwayland binary; never exposes host X11)." },
                     "reason": { "type": "string", "description": "Required for action='request_access': concise explanation shown to the human in the always-on-top approval overlay." },
                     "net": { "type": "boolean", "default": false, "description": "For action='request_access': request outbound network access." },
                     "mounts": {

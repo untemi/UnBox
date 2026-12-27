@@ -1786,3 +1786,120 @@ fn headless_start_succeeds_without_xdg_runtime_dir() {
         .expect("run unbox stop without XDG_RUNTIME_DIR");
     assert!(stop.status.success());
 }
+
+#[test]
+fn xwayland_isolated_x11_window_render_input_and_cleanup() {
+    let has_xwayland = std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|dir| dir.join("Xwayland").is_file()));
+    if !has_xwayland {
+        eprintln!("skipping xwayland e2e: Xwayland binary not installed");
+        return;
+    }
+    let has_zenity = Path::new("/usr/bin/zenity").is_file();
+    if !has_zenity {
+        eprintln!("skipping xwayland e2e: zenity not installed");
+        return;
+    }
+
+    let base = temp_dir("unbox-e2e-xwayland");
+    let _guard = SessionGuard { base: base.clone() };
+    let mut mcp = McpClient::spawn(&base);
+
+    let (started, _) = mcp.call(
+        "session",
+        json!({"action": "start", "res": "800x600", "xwayland": true}),
+    );
+    assert_eq!(started["running"], true);
+    let xwl_display = started["xwayland"]
+        .as_str()
+        .expect("expected xwayland display string in status")
+        .to_string();
+    assert!(xwl_display.starts_with(':'), "got: {xwl_display}");
+    let display_num = xwl_display.trim_start_matches(':');
+    let host_sock = PathBuf::from(format!("/tmp/.X11-unix/X{display_num}"));
+    assert!(host_sock.exists(), "Xwayland socket should exist on host");
+
+    // Verify sandbox sees ONLY our isolated X11 socket and matching DISPLAY.
+    let (env_check, _) = mcp.call(
+        "exec",
+        json!({"command": "printf '%s|%s' \"$DISPLAY\" \"$(ls /tmp/.X11-unix | tr '\\n' ',')\""}),
+    );
+    assert_eq!(env_check["ok"], true);
+    assert_eq!(
+        env_check["stdout"].as_str().unwrap(),
+        format!("{xwl_display}|X{display_num},")
+    );
+
+    // Launch a GUI app forced strictly onto X11 (WAYLAND_DISPLAY unset, GDK_BACKEND=x11).
+    let launch_cmd = "env -u WAYLAND_DISPLAY GDK_BACKEND=x11 zenity --entry --title=unbox-x11-test --text=Type > /sandbox/out/x11-typed.txt";
+    let (launched, _) = mcp.call(
+        "exec",
+        json!({"command": launch_cmd, "background": true, "wait_window_ms": 8000}),
+    );
+    assert_eq!(launched["ok"], true, "launch failed: {launched}");
+    let win = &launched["window"];
+    assert!(
+        win["width"].as_u64().unwrap_or(0) > 0 && win["height"].as_u64().unwrap_or(0) > 0,
+        "expected non-zero X11 window geometry, got full launch response: {launched}"
+    );
+    let win_id = win["id"].as_u64().unwrap();
+
+    // Resize, maximize, and capture a real X11 framebuffer screenshot.
+    let (resized, _) = mcp.call(
+        "windows",
+        json!({"action": "resize", "window": win_id, "width": 600, "height": 400}),
+    );
+    assert_eq!(resized["ok"], true);
+    let (maxed, _) = mcp.call("windows", json!({"action": "maximize", "window": win_id}));
+    assert_eq!(maxed["ok"], true);
+
+    let (shot, shot_img) = mcp.call("screenshot", json!({"format": "png"}));
+    assert_eq!(shot["width"], 800);
+    assert_eq!(shot["height"], 600);
+    assert!(shot_img.is_some());
+
+    // Type text + Enter into the focused X11 window and verify the X11 app received it.
+    mcp.call(
+        "type",
+        json!({"action": "type", "text": "hello-x11", "method": "keys"}),
+    );
+    mcp.call("type", json!({"action": "key", "key": "Return"}));
+    mcp.call(
+        "wait",
+        json!({"kind": "window_gone", "window": win_id, "timeout_ms": 5000}),
+    );
+
+    let out_file = PathBuf::from(started["base"].as_str().unwrap())
+        .join("out")
+        .join("x11-typed.txt");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut typed = String::new();
+    while std::time::Instant::now() < deadline {
+        if let Ok(contents) = fs::read_to_string(&out_file)
+            && !contents.trim().is_empty()
+        {
+            typed = contents;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(
+        typed.trim(),
+        "hello-x11",
+        "X11 window did not receive typed keyboard input"
+    );
+
+    // Stop the session and verify Xwayland socket cleanup.
+    mcp.call("session", json!({"action": "stop"}));
+
+    // Verify Xwayland socket is cleaned up on stop.
+    let clean_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < clean_deadline && host_sock.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        !host_sock.exists(),
+        "Xwayland socket {} was not cleaned up after session stop",
+        host_sock.display()
+    );
+}

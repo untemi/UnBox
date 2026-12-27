@@ -5,6 +5,20 @@
 Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
 agent runs:
 
+- **Optional built-in Xwayland + `X11Wm` support (`--xwayland` / MCP
+  `xwayland: true`)**:
+  - Enabled Smithay's `xwayland` module (`XWayland`, `X11Wm`,
+    `XWaylandShellState`, and unified `KeyboardFocusTarget` handling X11
+    `set_input_focus` + `WM_TAKE_FOCUS`, window sizing/maximize/move/close,
+    override-redirect popups, and X11/Wayland clipboard bridging).
+  - Added opt-in `--xwayland` on `unbox start` / `unbox mcp`, per-session
+    `xwayland: true` on MCP `session {action: "start"}`, `xwayland` display
+    reporting in `status`, and optional `Xwayland` binary probing in
+    `unbox doctor`.
+  - Runs Xwayland rootless with abstract sockets disabled and single-file
+    bind-mounts only `/tmp/.X11-unix/X<N>` into the sandbox's private `/tmp`,
+    setting `DISPLAY=:<N>`, `GDK_BACKEND=wayland,x11`, and
+    `QT_QPA_PLATFORM=wayland;xcb` while keeping host X11 completely isolated.
 - **Pointer-lock input safety, relative drags, longer key holds, Flatpak
   `persistent=` support, and redacted `text_file` typing**:
   - Extended `click` with relative `dx`/`dy` on `action: "drag"`, plus explicit

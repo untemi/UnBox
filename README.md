@@ -46,7 +46,10 @@ Zero external runtime binaries are required. (See
 - **Native and packaged app compatibility**: runs standard Linux binaries and
   GUI apps directly inside UnBox's kernel sandbox. Installed packaged runtimes
   such as Flatpak are mounted directly without nested sandboxes while still
-  enforcing UnBox's immutable security policy.
+  enforcing UnBox's immutable security policy. For X11-only GUI, CEF, Electron,
+  or Flatpak apps, opt-in `--xwayland` (or MCP `session {action: "start", xwayland: true}`)
+  spawns an isolated headless Xwayland + `X11Wm` instance inside UnBox's
+  compositor (requires `Xwayland` on the host; never exposes host X11).
 
 ## Build and install
 

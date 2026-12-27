@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use base64::Engine as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::json;
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
+use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::selection::data_device::request_data_device_client_selection;
 use unbox_core::{
     AccessPromptDecision, AccessPromptSpec, AfterAction, AgentEventKind, AssertSpec, BatchStep,
@@ -85,6 +87,39 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
         config.policy.gpu = false;
     }
     let mut last_frame_tick = Instant::now();
+
+    if config.policy.xwayland {
+        state.start_xwayland(&config.paths.work)?;
+        let xwl_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < xwl_deadline && !state.xwayland_ready && !state.xwayland_failed {
+            pump_wayland(&mut display, &wl_listener, &mut state, &mut last_frame_tick);
+            if state.xwayland_ready || state.xwayland_failed {
+                break;
+            }
+            let rem = xwl_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(25));
+            wait_wayland_or_timeout(
+                &mut display,
+                &wl_listener,
+                None,
+                state.xwayland_poll_fd(),
+                rem,
+                &last_frame_tick,
+                false,
+            );
+        }
+        if !state.xwayland_ready {
+            state.shutdown_xwayland();
+            let _ = fs::remove_file(&config.paths.ctl_sock);
+            let _ = fs::remove_file(&config.paths.wayland_sock);
+            return Err(Error::Protocol(
+                "Xwayland did not become ready within 3s (is Xwayland installed and working?)"
+                    .into(),
+            ));
+        }
+    }
+
     let mut running = true;
 
     while running {
@@ -120,6 +155,7 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
                     &mut display,
                     &wl_listener,
                     Some(&ctl_listener),
+                    state.xwayland_poll_fd(),
                     idle_wait,
                     &last_frame_tick,
                     !state.windows.is_empty(),
@@ -133,6 +169,7 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
 
     state.watch.broadcast_shutdown();
     state.kill_all_children();
+    state.shutdown_xwayland();
     crate::session::unregister_session(&config.session_id);
     let _ = fs::remove_file(&config.paths.ctl_sock);
     let _ = fs::remove_file(&config.paths.wayland_sock);
@@ -150,6 +187,7 @@ fn wait_wayland_or_timeout(
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     ctl_listener: Option<&UnixListener>,
+    xwayland_fd: Option<BorrowedFd<'_>>,
     max_wait: Duration,
     last_frame_tick: &Instant,
     cap_to_frame_tick: bool,
@@ -163,20 +201,16 @@ fn wait_wayland_or_timeout(
     };
     let ts = poll_timeout(wait);
     let backend_fd = display.backend().poll_fd();
+    let mut fds = Vec::with_capacity(4);
     if let Some(ctl) = ctl_listener {
-        let mut fds = [
-            PollFd::new(ctl, PollFlags::IN),
-            PollFd::new(wl_listener, PollFlags::IN),
-            PollFd::new(&backend_fd, PollFlags::IN),
-        ];
-        let _ = poll(&mut fds, Some(&ts));
-    } else {
-        let mut fds = [
-            PollFd::new(wl_listener, PollFlags::IN),
-            PollFd::new(&backend_fd, PollFlags::IN),
-        ];
-        let _ = poll(&mut fds, Some(&ts));
+        fds.push(PollFd::new(ctl, PollFlags::IN));
     }
+    fds.push(PollFd::new(wl_listener, PollFlags::IN));
+    fds.push(PollFd::new(&backend_fd, PollFlags::IN));
+    if let Some(ref xwl) = xwayland_fd {
+        fds.push(PollFd::new(xwl, PollFlags::IN));
+    }
+    let _ = poll(&mut fds, Some(&ts));
 }
 
 fn pump_wayland(
@@ -188,6 +222,8 @@ fn pump_wayland(
     while let Ok(Some(stream)) = wl_listener.accept() {
         let _ = display.handle().insert_client(stream, new_client_data());
     }
+    let _ = display.dispatch_clients(state);
+    state.dispatch_xwayland();
     let _ = display.dispatch_clients(state);
     if last_frame_tick.elapsed() >= Duration::from_millis(16) {
         state.send_frames();
@@ -206,6 +242,8 @@ fn flush_frame_callbacks_now(
     while let Ok(Some(stream)) = wl_listener.accept() {
         let _ = display.handle().insert_client(stream, new_client_data());
     }
+    let _ = display.dispatch_clients(state);
+    state.dispatch_xwayland();
     let _ = display.dispatch_clients(state);
     state.send_frames();
     *last_frame_tick = Instant::now();
@@ -262,7 +300,15 @@ fn flush_and_settle_frame(
         let rem = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(16));
-        wait_wayland_or_timeout(display, wl_listener, None, rem, last_frame_tick, true);
+        wait_wayland_or_timeout(
+            display,
+            wl_listener,
+            None,
+            state.xwayland_poll_fd(),
+            rem,
+            last_frame_tick,
+            true,
+        );
     }
 
     if saw_commit {
@@ -284,7 +330,15 @@ fn flush_and_settle_frame(
                 .saturating_duration_since(Instant::now())
                 .min(quiet_target.saturating_sub(quiet_since.elapsed()))
                 .min(Duration::from_millis(16));
-            wait_wayland_or_timeout(display, wl_listener, None, rem, last_frame_tick, true);
+            wait_wayland_or_timeout(
+                display,
+                wl_listener,
+                None,
+                state.xwayland_poll_fd(),
+                rem,
+                last_frame_tick,
+                true,
+            );
         }
     }
 }
@@ -307,6 +361,7 @@ fn pump_for(
             display,
             wl_listener,
             None,
+            state.xwayland_poll_fd(),
             deadline.saturating_duration_since(now),
             last_frame_tick,
             !state.windows.is_empty(),
@@ -354,12 +409,15 @@ fn handle_rpc_connection(
                 let ts = poll_timeout(base_wait);
                 let _ = display.flush_clients();
                 let backend_fd = display.backend().poll_fd();
-                let mut fds = [
-                    PollFd::new(reader.get_ref(), PollFlags::IN),
-                    PollFd::new(ctl_listener, PollFlags::IN),
-                    PollFd::new(wl_listener, PollFlags::IN),
-                    PollFd::new(&backend_fd, PollFlags::IN),
-                ];
+                let xwl_fd = state.xwayland_poll_fd();
+                let mut fds = Vec::with_capacity(5);
+                fds.push(PollFd::new(reader.get_ref(), PollFlags::IN));
+                fds.push(PollFd::new(ctl_listener, PollFlags::IN));
+                fds.push(PollFd::new(wl_listener, PollFlags::IN));
+                fds.push(PollFd::new(&backend_fd, PollFlags::IN));
+                if let Some(ref xwl) = xwl_fd {
+                    fds.push(PollFd::new(xwl, PollFlags::IN));
+                }
                 let _ = poll(&mut fds, Some(&ts));
                 let client_ready = !fds[0].revents().is_empty();
                 let other_ctl_ready = fds[1].revents().contains(PollFlags::IN);
@@ -543,6 +601,9 @@ fn dispatch_rpc_inner(
                 }
                 if let Some(constraint) = pointer_constraint {
                     obj.insert("pointer_constraint".into(), json!(constraint));
+                }
+                if let Some(d) = state.xwayland_display {
+                    obj.insert("xwayland".into(), json!(format!(":{d}")));
                 }
             }
             DaemonResponse::Ok { data }
@@ -2328,6 +2389,7 @@ fn finish_with_change_check(
                 display,
                 wl_listener,
                 None,
+                state.xwayland_poll_fd(),
                 deadline
                     .saturating_duration_since(now)
                     .min(Duration::from_millis(16)),
@@ -2361,6 +2423,7 @@ fn finish_with_change_check(
                     display,
                     wl_listener,
                     None,
+                    state.xwayland_poll_fd(),
                     rem,
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -3125,19 +3188,38 @@ fn read_clipboard(
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) -> Result<String> {
-    if !state.client_owns_clipboard {
+    if !state.client_owns_clipboard && !state.x11_owns_clipboard {
         return Ok(state.clipboard_text.clone());
     }
     let (read_fd, write_fd) = rustix::pipe::pipe()
         .map_err(|err| Error::Protocol(format!("clipboard pipe failed: {err}")))?;
-    let seat = state.seat.clone();
-    let req_res = request_data_device_client_selection(
-        &seat,
-        "text/plain;charset=utf-8".to_string(),
-        write_fd,
-    );
-    if req_res.is_err() {
-        return Ok(state.clipboard_text.clone());
+    if state.x11_owns_clipboard {
+        let sent = if let (Some(wm), Some(xloop)) =
+            (state.x11_wm.as_mut(), state.xwayland_loop.as_ref())
+        {
+            wm.send_selection(
+                SelectionTarget::Clipboard,
+                "UTF8_STRING".to_string(),
+                write_fd,
+                xloop.handle(),
+            )
+            .is_ok()
+        } else {
+            false
+        };
+        if !sent {
+            return Ok(state.clipboard_text.clone());
+        }
+    } else {
+        let seat = state.seat.clone();
+        let req_res = request_data_device_client_selection(
+            &seat,
+            "text/plain;charset=utf-8".to_string(),
+            write_fd,
+        );
+        if req_res.is_err() {
+            return Ok(state.clipboard_text.clone());
+        }
     }
 
     const MAX_CLIP: usize = 1024 * 1024;
@@ -3159,11 +3241,14 @@ fn read_clipboard(
         let _ = display.flush_clients();
         let backend_fd = display.backend().poll_fd();
         let pipe_ready = {
-            let mut fds = [
-                PollFd::new(&reader, PollFlags::IN),
-                PollFd::new(wl_listener, PollFlags::IN),
-                PollFd::new(&backend_fd, PollFlags::IN),
-            ];
+            let xwl_fd = state.xwayland_poll_fd();
+            let mut fds = Vec::with_capacity(4);
+            fds.push(PollFd::new(&reader, PollFlags::IN));
+            fds.push(PollFd::new(wl_listener, PollFlags::IN));
+            fds.push(PollFd::new(&backend_fd, PollFlags::IN));
+            if let Some(ref xwl) = xwl_fd {
+                fds.push(PollFd::new(xwl, PollFlags::IN));
+            }
             let _ = poll(&mut fds, Some(&ts));
             fds[0].revents()
         };
@@ -3217,6 +3302,8 @@ fn handle_exec(
         host_home: config.host_home.clone(),
         paths: config.paths.clone(),
         policy: config.policy.clone(),
+        x11_display: state.xwayland_display,
+        x11_socket: state.xwayland_socket_path(),
     };
     let spec_json = match serde_json::to_string(&spec) {
         Ok(s) => s,
@@ -3299,6 +3386,7 @@ fn handle_exec(
                             display,
                             wl_listener,
                             None,
+                            state.xwayland_poll_fd(),
                             rem,
                             last_frame_tick,
                             !state.windows.is_empty(),
@@ -3363,6 +3451,7 @@ fn handle_exec(
                     display,
                     wl_listener,
                     None,
+                    state.xwayland_poll_fd(),
                     rem,
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -3446,6 +3535,7 @@ fn handle_exec(
                     display,
                     wl_listener,
                     None,
+                    state.xwayland_poll_fd(),
                     Duration::from_millis(8),
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -3677,6 +3767,7 @@ fn handle_wait(
                     display,
                     wl_listener,
                     None,
+                    state.xwayland_poll_fd(),
                     rem,
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -3705,6 +3796,7 @@ fn handle_wait(
                     display,
                     wl_listener,
                     None,
+                    state.xwayland_poll_fd(),
                     rem,
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -3744,7 +3836,15 @@ fn handle_wait(
                     let rem = first_commit_deadline
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_millis(16));
-                    wait_wayland_or_timeout(display, wl_listener, None, rem, last_frame_tick, true);
+                    wait_wayland_or_timeout(
+                        display,
+                        wl_listener,
+                        None,
+                        state.xwayland_poll_fd(),
+                        rem,
+                        last_frame_tick,
+                        true,
+                    );
                 }
             }
 
@@ -3786,6 +3886,7 @@ fn handle_wait(
                     display,
                     wl_listener,
                     None,
+                    state.xwayland_poll_fd(),
                     rem.min(quiet_rem).min(Duration::from_millis(50)),
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -3845,6 +3946,7 @@ fn handle_wait(
                     display,
                     wl_listener,
                     None,
+                    state.xwayland_poll_fd(),
                     rem,
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -4233,6 +4335,7 @@ fn run_host_prompt(
                     display,
                     wl_listener,
                     None,
+                    state.xwayland_poll_fd(),
                     Duration::from_millis(25),
                     last_frame_tick,
                     !state.windows.is_empty(),

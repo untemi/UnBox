@@ -68,6 +68,10 @@ struct PolicyArgs {
     #[arg(long, conflicts_with = "gpu")]
     no_gpu: bool,
 
+    /// Start an isolated Xwayland server and X11 WM for X11-only GUI apps (requires Xwayland on host).
+    #[arg(long)]
+    xwayland: bool,
+
     /// Allow 32-bit i386 syscalls inside the seccomp filter.
     #[arg(long)]
     allow_32bit: bool,
@@ -114,6 +118,7 @@ impl PolicyArgs {
             mounts,
             net: self.net,
             gpu,
+            xwayland: self.xwayland,
             allow_32bit: self.allow_32bit,
             allow_type_file_dirs,
             max_procs: self.max_procs,
@@ -475,8 +480,28 @@ fn run_doctor() -> Result<()> {
         println!("info gpu: no usable /dev/dri node (will use Pixman CPU fallback)");
     }
 
+    if let Some(path) = find_in_path("Xwayland") {
+        println!(
+            "ok   xwayland (optional): {} (enable with --xwayland)",
+            path.display()
+        );
+    } else {
+        println!("info xwayland (optional): Xwayland not found on PATH (--xwayland unavailable)");
+    }
+
     if failures > 0 {
         bail!("{failures} doctor check(s) failed");
     }
     Ok(())
+}
+
+fn find_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(binary);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
 }

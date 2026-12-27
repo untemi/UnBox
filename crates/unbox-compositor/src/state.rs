@@ -1,12 +1,13 @@
 //! Embedded headless Smithay Wayland compositor state.
 
+use std::borrow::Cow;
 use std::io::Write;
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, Stdio};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
@@ -23,12 +24,18 @@ use smithay::desktop::{
     PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, Space, Window, WindowSurfaceType,
     find_popup_root_surface, get_popup_toplevel_coords, space::space_render_elements,
 };
-use smithay::input::keyboard::{FilterResult, Keycode, XkbConfig};
+use smithay::input::keyboard::{
+    FilterResult, KeyboardTarget, Keycode, KeysymHandle, ModifiersState, XkbConfig,
+};
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, Focus as PointerFocus, MotionEvent, PointerHandle, RelativeMotionEvent,
+    AxisFrame, ButtonEvent, Focus as PointerFocus, GestureHoldBeginEvent, GestureHoldEndEvent,
+    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+    GestureSwipeEndEvent, GestureSwipeUpdateEvent, MotionEvent, PointerHandle, PointerTarget,
+    RelativeMotionEvent,
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel};
+use smithay::reexports::calloop::{EventLoop, RegistrationToken};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
@@ -51,9 +58,10 @@ use smithay::wayland::pointer_constraints::{
     PointerConstraint, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint,
 };
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
+use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-    set_data_device_selection,
+    request_data_device_client_selection, set_data_device_selection,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
@@ -64,17 +72,282 @@ use smithay::wayland::shell::xdg::{
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
+use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
+use smithay::xwayland::xwm::{Reorder, ResizeEdge, X11Window, XwmId};
+use smithay::xwayland::{
+    X11Surface, X11Wm, XWayland, XWaylandClientData, XWaylandEvent, XwmHandler,
+};
 use smithay::{
     delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_output,
     delegate_pointer_constraints, delegate_relative_pointer, delegate_seat, delegate_shm,
     delegate_viewporter, delegate_virtual_keyboard_manager, delegate_xdg_decoration,
-    delegate_xdg_shell,
+    delegate_xdg_shell, delegate_xwayland_shell,
 };
 use unbox_core::{
     AgentEventKind, Error, ImageFormat, MarkSpec, PopupInfo, Rect, Resolution, Result, WindowInfo,
 };
 
 use crate::watch::WatchHub;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyboardFocusTarget {
+    Wayland(WlSurface),
+    X11(X11Surface),
+}
+
+impl From<WlSurface> for KeyboardFocusTarget {
+    fn from(surface: WlSurface) -> Self {
+        Self::Wayland(surface)
+    }
+}
+
+impl From<X11Surface> for KeyboardFocusTarget {
+    fn from(surface: X11Surface) -> Self {
+        Self::X11(surface)
+    }
+}
+
+impl IsAlive for KeyboardFocusTarget {
+    fn alive(&self) -> bool {
+        match self {
+            Self::Wayland(s) => s.alive(),
+            Self::X11(s) => s.alive(),
+        }
+    }
+}
+
+impl WaylandFocus for KeyboardFocusTarget {
+    fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
+        match self {
+            Self::Wayland(s) => Some(Cow::Borrowed(s)),
+            Self::X11(s) => s.wl_surface().map(Cow::Owned),
+        }
+    }
+}
+
+impl KeyboardTarget<UnboxCompositor> for KeyboardFocusTarget {
+    fn enter(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        keys: Vec<KeysymHandle<'_>>,
+        serial: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::enter(s, seat, data, keys, serial),
+            Self::X11(s) => KeyboardTarget::enter(s, seat, data, keys, serial),
+        }
+    }
+
+    fn leave(&self, seat: &Seat<UnboxCompositor>, data: &mut UnboxCompositor, serial: Serial) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::leave(s, seat, data, serial),
+            Self::X11(s) => KeyboardTarget::leave(s, seat, data, serial),
+        }
+    }
+
+    fn key(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        key: KeysymHandle<'_>,
+        state: KeyState,
+        serial: Serial,
+        time: u32,
+    ) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::key(s, seat, data, key, state, serial, time),
+            Self::X11(s) => KeyboardTarget::key(s, seat, data, key, state, serial, time),
+        }
+    }
+
+    fn modifiers(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        modifiers: ModifiersState,
+        serial: Serial,
+    ) {
+        match self {
+            Self::Wayland(s) => KeyboardTarget::modifiers(s, seat, data, modifiers, serial),
+            Self::X11(s) => KeyboardTarget::modifiers(s, seat, data, modifiers, serial),
+        }
+    }
+}
+
+impl From<PopupKind> for KeyboardFocusTarget {
+    fn from(popup: PopupKind) -> Self {
+        Self::Wayland(popup.wl_surface().clone())
+    }
+}
+
+impl PointerTarget<UnboxCompositor> for KeyboardFocusTarget {
+    fn enter(&self, seat: &Seat<UnboxCompositor>, data: &mut UnboxCompositor, event: &MotionEvent) {
+        match self {
+            Self::Wayland(s) => PointerTarget::enter(s, seat, data, event),
+            Self::X11(s) => PointerTarget::enter(s, seat, data, event),
+        }
+    }
+
+    fn motion(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        event: &MotionEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::motion(s, seat, data, event),
+            Self::X11(s) => PointerTarget::motion(s, seat, data, event),
+        }
+    }
+
+    fn relative_motion(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        event: &RelativeMotionEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::relative_motion(s, seat, data, event),
+            Self::X11(s) => PointerTarget::relative_motion(s, seat, data, event),
+        }
+    }
+
+    fn button(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        event: &ButtonEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::button(s, seat, data, event),
+            Self::X11(s) => PointerTarget::button(s, seat, data, event),
+        }
+    }
+
+    fn axis(&self, seat: &Seat<UnboxCompositor>, data: &mut UnboxCompositor, frame: AxisFrame) {
+        match self {
+            Self::Wayland(s) => PointerTarget::axis(s, seat, data, frame),
+            Self::X11(s) => PointerTarget::axis(s, seat, data, frame),
+        }
+    }
+
+    fn frame(&self, seat: &Seat<UnboxCompositor>, data: &mut UnboxCompositor) {
+        match self {
+            Self::Wayland(s) => PointerTarget::frame(s, seat, data),
+            Self::X11(s) => PointerTarget::frame(s, seat, data),
+        }
+    }
+
+    fn leave(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        serial: Serial,
+        time: u32,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::leave(s, seat, data, serial, time),
+            Self::X11(s) => PointerTarget::leave(s, seat, data, serial, time),
+        }
+    }
+
+    fn gesture_swipe_begin(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_swipe_begin(s, seat, data, event),
+            Self::X11(s) => PointerTarget::gesture_swipe_begin(s, seat, data, event),
+        }
+    }
+
+    fn gesture_swipe_update(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_swipe_update(s, seat, data, event),
+            Self::X11(s) => PointerTarget::gesture_swipe_update(s, seat, data, event),
+        }
+    }
+
+    fn gesture_swipe_end(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        event: &GestureSwipeEndEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_swipe_end(s, seat, data, event),
+            Self::X11(s) => PointerTarget::gesture_swipe_end(s, seat, data, event),
+        }
+    }
+
+    fn gesture_pinch_begin(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        event: &GesturePinchBeginEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_pinch_begin(s, seat, data, event),
+            Self::X11(s) => PointerTarget::gesture_pinch_begin(s, seat, data, event),
+        }
+    }
+
+    fn gesture_pinch_update(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_pinch_update(s, seat, data, event),
+            Self::X11(s) => PointerTarget::gesture_pinch_update(s, seat, data, event),
+        }
+    }
+
+    fn gesture_pinch_end(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        event: &GesturePinchEndEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_pinch_end(s, seat, data, event),
+            Self::X11(s) => PointerTarget::gesture_pinch_end(s, seat, data, event),
+        }
+    }
+
+    fn gesture_hold_begin(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        event: &GestureHoldBeginEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_hold_begin(s, seat, data, event),
+            Self::X11(s) => PointerTarget::gesture_hold_begin(s, seat, data, event),
+        }
+    }
+
+    fn gesture_hold_end(
+        &self,
+        seat: &Seat<UnboxCompositor>,
+        data: &mut UnboxCompositor,
+        event: &GestureHoldEndEvent,
+    ) {
+        match self {
+            Self::Wayland(s) => PointerTarget::gesture_hold_end(s, seat, data, event),
+            Self::X11(s) => PointerTarget::gesture_hold_end(s, seat, data, event),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct ClientState {
@@ -144,6 +417,14 @@ pub struct UnboxCompositor {
     pub relative_pointer_state: RelativePointerManagerState,
     pub pointer_constraints_state: PointerConstraintsState,
     pub virtual_keyboard_state: VirtualKeyboardManagerState,
+    pub xwayland_shell_state: XWaylandShellState,
+    pub xwayland_loop: Option<EventLoop<'static, Self>>,
+    pub xwayland_token: Option<RegistrationToken>,
+    pub x11_wm: Option<X11Wm>,
+    pub xwayland_display: Option<u32>,
+    pub xwayland_ready: bool,
+    pub xwayland_failed: bool,
+    pub x11_override_redirect: Vec<Window>,
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
     pub popups: PopupManager,
@@ -162,6 +443,7 @@ pub struct UnboxCompositor {
     pub pressed_evdev: Vec<u32>,
     pub clipboard_text: String,
     pub client_owns_clipboard: bool,
+    pub x11_owns_clipboard: bool,
     pub last_frame_hash: Option<String>,
     pub last_shot_key: Option<ShotCacheKey>,
     pub last_shot_bytes: usize,
@@ -193,6 +475,7 @@ impl UnboxCompositor {
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
         let virtual_keyboard_state = VirtualKeyboardManagerState::new::<Self, _>(&dh, |_| true);
+        let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "unbox-seat");
         let data_device_state = DataDeviceState::new::<Self>(&dh);
@@ -285,6 +568,14 @@ impl UnboxCompositor {
             relative_pointer_state,
             pointer_constraints_state,
             virtual_keyboard_state,
+            xwayland_shell_state,
+            xwayland_loop: None,
+            xwayland_token: None,
+            x11_wm: None,
+            xwayland_display: None,
+            xwayland_ready: false,
+            xwayland_failed: false,
+            x11_override_redirect: Vec::new(),
             seat_state,
             data_device_state,
             popups: PopupManager::default(),
@@ -302,6 +593,7 @@ impl UnboxCompositor {
             pressed_evdev: Vec::new(),
             clipboard_text: String::new(),
             client_owns_clipboard: false,
+            x11_owns_clipboard: false,
             last_frame_hash: None,
             last_shot_key: None,
             last_shot_bytes: 0,
@@ -320,6 +612,127 @@ impl UnboxCompositor {
             last_access_denial: None,
             watch: WatchHub::default(),
         })
+    }
+
+    pub fn start_xwayland(&mut self, work_dir: &Path) -> Result<u32> {
+        if let Some(d) = self.xwayland_display {
+            return Ok(d);
+        }
+        let real_xwayland = find_host_binary("Xwayland").ok_or_else(|| {
+            Error::Protocol(
+                "Xwayland binary not found on host PATH (install xorg-xwayland to use --xwayland)"
+                    .into(),
+            )
+        })?;
+        // Disable MIT-SHM on Xwayland so sandboxed X11 clients running inside an
+        // isolated CLONE_NEWIPC namespace never hit BadAccess on SysV ShmAttach
+        // while keeping SysV IPC isolation 100% intact.
+        let wrapper_dir = work_dir.join("xwl-bin");
+        std::fs::create_dir_all(&wrapper_dir).map_err(|source| Error::Io {
+            path: wrapper_dir.clone(),
+            source,
+        })?;
+        let _ = std::fs::set_permissions(&wrapper_dir, std::fs::Permissions::from_mode(0o700));
+        let wrapper_bin = wrapper_dir.join("Xwayland");
+        let escaped_bin = real_xwayland.to_string_lossy().replace('\'', "'\\''");
+        let wrapper_script = format!("#!/bin/sh\nexec '{escaped_bin}' -extension MIT-SHM \"$@\"\n");
+        std::fs::write(&wrapper_bin, wrapper_script).map_err(|source| Error::Io {
+            path: wrapper_bin.clone(),
+            source,
+        })?;
+        std::fs::set_permissions(&wrapper_bin, std::fs::Permissions::from_mode(0o700)).map_err(
+            |source| Error::Io {
+                path: wrapper_bin.clone(),
+                source,
+            },
+        )?;
+
+        let x11_dir = Path::new("/tmp/.X11-unix");
+        if !x11_dir.exists() {
+            let _ = std::fs::create_dir_all(x11_dir);
+            let _ = std::fs::set_permissions(x11_dir, std::fs::Permissions::from_mode(0o1777));
+        }
+        let event_loop: EventLoop<'static, Self> = EventLoop::try_new().map_err(|err| {
+            Error::Protocol(format!("failed to create Xwayland event loop: {err}"))
+        })?;
+        let handle = event_loop.handle();
+        let host_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let wrapper_path_env = format!("{}:{host_path}", wrapper_dir.display());
+        let (xwayland, client) = XWayland::spawn(
+            &self.dh,
+            None,
+            [("PATH", wrapper_path_env.as_str())],
+            false,
+            Stdio::null(),
+            Stdio::null(),
+            |_| (),
+        )
+        .map_err(|err| {
+            Error::Protocol(format!(
+                "failed to start Xwayland (ensure the `Xwayland` binary is installed on host): {err}"
+            ))
+        })?;
+        let display_num = xwayland.display_number();
+        let wm_handle = handle.clone();
+        let token = handle
+            .insert_source(xwayland, move |event, _, state: &mut Self| match event {
+                XWaylandEvent::Ready {
+                    x11_socket,
+                    display_number,
+                } => match X11Wm::start_wm(wm_handle.clone(), x11_socket, client.clone()) {
+                    Ok(wm) => {
+                        state.x11_wm = Some(wm);
+                        state.xwayland_display = Some(display_number);
+                        state.xwayland_ready = true;
+                    }
+                    Err(err) => {
+                        eprintln!("unbox compositor: X11Wm startup failed: {err}");
+                        state.xwayland_failed = true;
+                    }
+                },
+                XWaylandEvent::Error => {
+                    eprintln!("unbox compositor: Xwayland exited unexpectedly");
+                    state.xwayland_failed = true;
+                    state.xwayland_ready = false;
+                    state.x11_wm = None;
+                }
+            })
+            .map_err(|err| Error::Protocol(format!("failed to register Xwayland source: {err}")))?;
+        self.xwayland_display = Some(display_num);
+        self.xwayland_ready = false;
+        self.xwayland_failed = false;
+        self.xwayland_token = Some(token);
+        self.xwayland_loop = Some(event_loop);
+        Ok(display_num)
+    }
+
+    pub fn dispatch_xwayland(&mut self) {
+        if let Some(mut xloop) = self.xwayland_loop.take() {
+            let _ = xloop.dispatch(Some(Duration::ZERO), self);
+            self.xwayland_loop = Some(xloop);
+        }
+    }
+
+    pub fn xwayland_poll_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.xwayland_loop.as_ref().map(|l| l.as_fd())
+    }
+
+    pub fn xwayland_socket_path(&self) -> Option<PathBuf> {
+        self.xwayland_display
+            .map(|d| PathBuf::from(format!("/tmp/.X11-unix/X{d}")))
+    }
+
+    pub fn shutdown_xwayland(&mut self) {
+        if let Some(tok) = self.xwayland_token.take()
+            && let Some(ref xloop) = self.xwayland_loop
+        {
+            xloop.handle().remove(tok);
+        }
+        self.x11_wm = None;
+        self.xwayland_loop = None;
+        self.xwayland_display = None;
+        self.xwayland_ready = false;
+        self.x11_override_redirect.clear();
     }
 
     pub fn now_ms(&self) -> u32 {
@@ -341,24 +754,23 @@ impl UnboxCompositor {
         surface: &WlSurface,
     ) -> Option<(Point<f64, Logical>, Size<f64, Logical>)> {
         for mw in self.windows.iter().rev() {
-            let Some(toplevel) = mw.window.toplevel() else {
-                continue;
-            };
             let win_loc = self
                 .space
                 .element_location(&mw.window)
                 .unwrap_or((0, 0).into());
-            for (popup, offset) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
-                if popup.wl_surface() == surface {
-                    let geom = popup.geometry();
-                    let popup_loc = win_loc + offset - geom.loc;
-                    return Some((
-                        popup_loc.to_f64(),
-                        (geom.size.w.max(1) as f64, geom.size.h.max(1) as f64).into(),
-                    ));
+            if let Some(toplevel) = mw.window.toplevel() {
+                for (popup, offset) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                    if popup.wl_surface() == surface {
+                        let geom = popup.geometry();
+                        let popup_loc = win_loc + offset - geom.loc;
+                        return Some((
+                            popup_loc.to_f64(),
+                            (geom.size.w.max(1) as f64, geom.size.h.max(1) as f64).into(),
+                        ));
+                    }
                 }
             }
-            if toplevel.wl_surface() == surface {
+            if mw.window.wl_surface().as_deref() == Some(surface) {
                 let bbox = mw.window.geometry();
                 let w = if bbox.size.w > 0 {
                     bbox.size.w as f64
@@ -385,7 +797,7 @@ impl UnboxCompositor {
 
     pub fn pointer_constraint_kind(&self) -> Option<&'static str> {
         let pointer = self.seat.get_pointer()?;
-        let focused = pointer.current_focus()?;
+        let focused = pointer.current_focus()?.wl_surface()?.into_owned();
         with_pointer_constraint(&focused, &pointer, |constraint| {
             let c = constraint?;
             if !c.is_active() {
@@ -403,7 +815,10 @@ impl UnboxCompositor {
         surface: &WlSurface,
         pointer: &PointerHandle<Self>,
     ) {
-        let Some(focused) = pointer.current_focus() else {
+        let Some(focused) = pointer
+            .current_focus()
+            .and_then(|f| f.wl_surface().map(Cow::into_owned))
+        else {
             return;
         };
         if &focused != surface {
@@ -431,7 +846,9 @@ impl UnboxCompositor {
 
     fn deactivate_pointer_constraint_if_other(&self, new_surface: Option<&WlSurface>) {
         if let Some(pointer) = self.seat.get_pointer()
-            && let Some(focused) = pointer.current_focus()
+            && let Some(focused) = pointer
+                .current_focus()
+                .and_then(|f| f.wl_surface().map(Cow::into_owned))
             && new_surface != Some(&focused)
         {
             with_pointer_constraint(&focused, &pointer, |constraint| {
@@ -598,15 +1015,24 @@ impl UnboxCompositor {
             found.get()
         };
         for mw in &self.windows {
+            if let Some(surf) = mw.window.wl_surface()
+                && surface_has_cb(&surf)
+            {
+                return true;
+            }
             if let Some(toplevel) = mw.window.toplevel() {
-                if surface_has_cb(toplevel.wl_surface()) {
-                    return true;
-                }
                 for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
                     if surface_has_cb(popup.wl_surface()) {
                         return true;
                     }
                 }
+            }
+        }
+        for ov in &self.x11_override_redirect {
+            if let Some(surf) = ov.wl_surface()
+                && surface_has_cb(&surf)
+            {
+                return true;
             }
         }
         false
@@ -647,6 +1073,14 @@ impl UnboxCompositor {
             }
             alive
         });
+        self.x11_override_redirect.retain(|w| {
+            let alive = w.alive();
+            if !alive {
+                self.space.unmap_elem(w);
+                removed = true;
+            }
+            alive
+        });
         if removed {
             self.bump_frame_gen();
             if let Some(fid) = self.focused_window_id
@@ -680,6 +1114,11 @@ impl UnboxCompositor {
                 }
             }
         }
+        for ov in &self.x11_override_redirect {
+            ov.send_frame(&self.output, elapsed, None, |_, _| {
+                Some(self.output.clone())
+            });
+        }
     }
 
     pub fn list_windows(&mut self) -> Vec<WindowInfo> {
@@ -690,11 +1129,19 @@ impl UnboxCompositor {
                 .space
                 .element_location(&mw.window)
                 .unwrap_or((0, 0).into());
-            let bbox = mw.window.geometry();
+            let mut bbox = mw.window.geometry();
+            if (bbox.size.w <= 0 || bbox.size.h <= 0)
+                && let Some(x11) = mw.window.x11_surface()
+            {
+                bbox = x11.geometry();
+            }
             let (app_id, title) = toplevel_meta(&mw.window);
+            let pid = mw
+                .pid
+                .or_else(|| mw.window.x11_surface().and_then(X11Surface::pid));
             out.push(WindowInfo {
                 id: mw.id,
-                pid: mw.pid,
+                pid,
                 app_id,
                 title,
                 x: loc.x,
@@ -733,6 +1180,24 @@ impl UnboxCompositor {
                 });
             }
         }
+        let parent_id = self.focused_window_id.unwrap_or(0);
+        for ov in &self.x11_override_redirect {
+            let Some(x11) = ov.x11_surface() else {
+                continue;
+            };
+            let geom = x11.geometry();
+            if geom.size.w <= 0 || geom.size.h <= 0 {
+                continue;
+            }
+            let loc = self.space.element_location(ov).unwrap_or(geom.loc);
+            out.push(PopupInfo {
+                parent_window_id: parent_id,
+                x: loc.x,
+                y: loc.y,
+                width: geom.size.w as u32,
+                height: geom.size.h as u32,
+            });
+        }
         out
     }
 
@@ -770,15 +1235,34 @@ impl UnboxCompositor {
     }
 
     pub fn focus_window_by_id(&mut self, id: u64) -> Result<WindowInfo> {
-        let surface = {
+        let (kb_target, wl_surface, raise_x11) = {
             let mw = self
                 .windows
                 .iter()
                 .find(|w| w.id == id)
                 .ok_or_else(|| Error::WindowNotFound(format!("window id {id}")))?;
             self.space.raise_element(&mw.window, true);
-            mw.window.toplevel().map(|t| t.wl_surface().clone())
+            if let Some(x11) = mw.window.x11_surface() {
+                (
+                    Some(KeyboardFocusTarget::X11(x11.clone())),
+                    x11.wl_surface(),
+                    Some(x11.clone()),
+                )
+            } else if let Some(toplevel) = mw.window.toplevel() {
+                let surf = toplevel.wl_surface().clone();
+                (
+                    Some(KeyboardFocusTarget::Wayland(surf.clone())),
+                    Some(surf),
+                    None,
+                )
+            } else {
+                (None, None, None)
+            }
         };
+
+        if let (Some(x11), Some(wm)) = (raise_x11.as_ref(), self.x11_wm.as_mut()) {
+            let _ = wm.raise_window(x11);
+        }
 
         for mw in &self.windows {
             if let Some(toplevel) = mw.window.toplevel() {
@@ -790,14 +1274,16 @@ impl UnboxCompositor {
                     }
                 });
                 toplevel.send_pending_configure();
+            } else if let Some(x11) = mw.window.x11_surface() {
+                let _ = x11.set_activated(mw.id == id);
             }
         }
         self.focused_window_id = Some(id);
         self.bump_frame_gen();
-        self.deactivate_pointer_constraint_if_other(surface.as_ref());
+        self.deactivate_pointer_constraint_if_other(wl_surface.as_ref());
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, surface, serial);
+            keyboard.set_focus(self, kb_target, serial);
         }
         // Deliver wl_pointer.enter at the current pointer position when no
         // popup grab is active so newly opened/focused windows know which
@@ -818,11 +1304,19 @@ impl UnboxCompositor {
             .ok_or_else(|| Error::WindowNotFound(format!("window id {id}")))?;
         if let Some(toplevel) = mw.window.toplevel() {
             toplevel.send_close();
+        } else if let Some(x11) = mw.window.x11_surface() {
+            let _ = x11.close();
         }
         Ok(())
     }
 
     pub fn resize_window_by_id(&mut self, id: u64, width: u32, height: u32) -> Result<WindowInfo> {
+        let loc = self
+            .windows
+            .iter()
+            .find(|w| w.id == id)
+            .and_then(|w| self.space.element_location(&w.window))
+            .unwrap_or((0, 0).into());
         let mw = self
             .windows
             .iter_mut()
@@ -835,6 +1329,9 @@ impl UnboxCompositor {
                 s.size = Some((width as i32, height as i32).into());
             });
             toplevel.send_configure();
+        } else if let Some(x11) = mw.window.x11_surface() {
+            let _ = x11.set_maximized(false);
+            let _ = x11.configure(Rectangle::new(loc, (width as i32, height as i32).into()));
         }
         self.bump_frame_gen();
         self.resolve_window(Some(id), None)
@@ -847,6 +1344,10 @@ impl UnboxCompositor {
             .find(|w| w.id == id)
             .map(|w| w.window.clone())
             .ok_or_else(|| Error::WindowNotFound(format!("window id {id}")))?;
+        if let Some(x11) = win.x11_surface() {
+            let size = x11.geometry().size;
+            let _ = x11.configure(Rectangle::new((x, y).into(), size));
+        }
         self.space.map_element(win, (x, y), false);
         self.bump_frame_gen();
         self.resolve_window(Some(id), None)
@@ -867,6 +1368,12 @@ impl UnboxCompositor {
                     s.size = Some((res.width as i32, res.height as i32).into());
                 });
                 toplevel.send_configure();
+            } else if let Some(x11) = mw.window.x11_surface() {
+                let _ = x11.set_maximized(true);
+                let _ = x11.configure(Rectangle::new(
+                    (0, 0).into(),
+                    (res.width as i32, res.height as i32).into(),
+                ));
             }
             mw.window.clone()
         };
@@ -1016,7 +1523,7 @@ impl UnboxCompositor {
                 .windows
                 .iter()
                 .find(|m| m.id == id)
-                .and_then(|m| m.window.toplevel().map(|t| t.wl_surface().clone()))
+                .and_then(|m| m.window.wl_surface().map(Cow::into_owned))
                 .ok_or_else(|| Error::WindowNotFound(format!("window id {id}")))?;
 
             let buf_size: Size<i32, BufferCoords> = (w as i32, h as i32).into();
@@ -1170,7 +1677,9 @@ impl UnboxCompositor {
         let utime = self.now_us();
 
         if let Some(pointer) = self.seat.get_pointer() {
-            if let Some(focused) = pointer.current_focus() {
+            if let Some(focused_target) = pointer.current_focus()
+                && let Some(focused) = focused_target.wl_surface().map(Cow::into_owned)
+            {
                 let active_constraint = with_pointer_constraint(&focused, &pointer, |c| {
                     let c = c?;
                     if !c.is_active() {
@@ -1183,8 +1692,11 @@ impl UnboxCompositor {
                         if delta.x != 0.0 || delta.y != 0.0 {
                             let under = self
                                 .surface_bounds(&focused)
-                                .map(|(o, _)| (focused.clone(), o))
-                                .or_else(|| self.surface_under(self.pointer_pos));
+                                .map(|(o, _)| (focused_target.clone(), o))
+                                .or_else(|| {
+                                    self.surface_under(self.pointer_pos)
+                                        .map(|(s, o)| (KeyboardFocusTarget::Wayland(s), o))
+                                });
                             pointer.relative_motion(
                                 self,
                                 under,
@@ -1204,7 +1716,7 @@ impl UnboxCompositor {
                         .surface_bounds(&focused)
                         .map(|(o, _)| o)
                         .unwrap_or_else(|| Point::from((0.0, 0.0)));
-                    let under = Some((focused.clone(), origin));
+                    let under = Some((focused_target.clone(), origin));
                     pointer.motion(
                         self,
                         under.clone(),
@@ -1235,7 +1747,10 @@ impl UnboxCompositor {
             }
 
             self.pointer_pos = target;
-            let under = self.surface_under(target);
+            let under_wl = self.surface_under(target);
+            let under = under_wl
+                .as_ref()
+                .map(|(s, o)| (KeyboardFocusTarget::Wayland(s.clone()), *o));
             pointer.motion(
                 self,
                 under.clone(),
@@ -1248,7 +1763,7 @@ impl UnboxCompositor {
             if delta.x != 0.0 || delta.y != 0.0 {
                 pointer.relative_motion(
                     self,
-                    under.clone(),
+                    under,
                     &RelativeMotionEvent {
                         delta,
                         delta_unaccel: delta,
@@ -1257,7 +1772,7 @@ impl UnboxCompositor {
                 );
             }
             pointer.frame(self);
-            if let Some((ref surf, _)) = under {
+            if let Some((ref surf, _)) = under_wl {
                 self.maybe_activate_pointer_constraint(surf, &pointer);
             }
         } else {
@@ -1287,11 +1802,11 @@ impl UnboxCompositor {
 
         if pointer.current_focus().is_none() {
             let cur = self.pointer_pos;
-            let under = self.surface_under(cur);
-            if let Some((ref surf, _)) = under {
+            let under_wl = self.surface_under(cur);
+            if let Some((ref surf, origin)) = under_wl {
                 pointer.motion(
                     self,
-                    under.clone(),
+                    Some((KeyboardFocusTarget::Wayland(surf.clone()), origin)),
                     &MotionEvent {
                         location: cur,
                         serial,
@@ -1303,7 +1818,9 @@ impl UnboxCompositor {
             }
         }
 
-        if let Some(focused) = pointer.current_focus() {
+        if let Some(focused_target) = pointer.current_focus()
+            && let Some(focused) = focused_target.wl_surface().map(Cow::into_owned)
+        {
             self.maybe_activate_pointer_constraint(&focused, &pointer);
             let active_constraint = with_pointer_constraint(&focused, &pointer, |c| {
                 let c = c?;
@@ -1317,8 +1834,11 @@ impl UnboxCompositor {
                 if is_locked {
                     let under = self
                         .surface_bounds(&focused)
-                        .map(|(o, _)| (focused.clone(), o))
-                        .or_else(|| self.surface_under(self.pointer_pos));
+                        .map(|(o, _)| (focused_target.clone(), o))
+                        .or_else(|| {
+                            self.surface_under(self.pointer_pos)
+                                .map(|(s, o)| (KeyboardFocusTarget::Wayland(s), o))
+                        });
                     pointer.relative_motion(
                         self,
                         under,
@@ -1338,7 +1858,7 @@ impl UnboxCompositor {
                     .surface_bounds(&focused)
                     .map(|(o, _)| o)
                     .unwrap_or_else(|| Point::from((0.0, 0.0)));
-                let under = Some((focused.clone(), origin));
+                let under = Some((focused_target.clone(), origin));
                 pointer.motion(
                     self,
                     under.clone(),
@@ -1368,7 +1888,10 @@ impl UnboxCompositor {
 
         let next = self.clamp_to_output(self.pointer_pos + delta);
         self.pointer_pos = next;
-        let under = self.surface_under(next);
+        let under_wl = self.surface_under(next);
+        let under = under_wl
+            .as_ref()
+            .map(|(s, o)| (KeyboardFocusTarget::Wayland(s.clone()), *o));
         pointer.motion(
             self,
             under.clone(),
@@ -1380,7 +1903,7 @@ impl UnboxCompositor {
         );
         pointer.relative_motion(
             self,
-            under.clone(),
+            under,
             &RelativeMotionEvent {
                 delta,
                 delta_unaccel: delta,
@@ -1388,7 +1911,7 @@ impl UnboxCompositor {
             },
         );
         pointer.frame(self);
-        if let Some((ref surf, _)) = under {
+        if let Some((ref surf, _)) = under_wl {
             self.maybe_activate_pointer_constraint(surf, &pointer);
         }
         self.emit_event(AgentEventKind::PointerMove {
@@ -1436,7 +1959,11 @@ impl UnboxCompositor {
                 },
             );
             pointer.frame(self);
-            if pressed && let Some(focused) = pointer.current_focus() {
+            if pressed
+                && let Some(focused) = pointer
+                    .current_focus()
+                    .and_then(|f| f.wl_surface().map(Cow::into_owned))
+            {
                 self.maybe_activate_pointer_constraint(&focused, &pointer);
             }
         }
@@ -1502,18 +2029,18 @@ impl UnboxCompositor {
     pub fn set_clipboard(&mut self, text: String) {
         self.clipboard_text = text;
         self.client_owns_clipboard = false;
+        self.x11_owns_clipboard = false;
+        let mimes = vec![
+            "text/plain;charset=utf-8".to_string(),
+            "UTF8_STRING".to_string(),
+            "text/plain".to_string(),
+        ];
         let dh = self.dh.clone();
         let seat = self.seat.clone();
-        set_data_device_selection(
-            &dh,
-            &seat,
-            vec![
-                "text/plain;charset=utf-8".to_string(),
-                "UTF8_STRING".to_string(),
-                "text/plain".to_string(),
-            ],
-            (),
-        );
+        set_data_device_selection(&dh, &seat, mimes.clone(), ());
+        if let Some(ref mut wm) = self.x11_wm {
+            let _ = wm.new_selection(SelectionTarget::Clipboard, Some(mimes));
+        }
     }
 
     pub fn reap_children(&mut self) {
@@ -1531,22 +2058,31 @@ impl UnboxCompositor {
 }
 
 fn toplevel_meta(window: &Window) -> (String, String) {
-    let Some(toplevel) = window.toplevel() else {
-        return (String::new(), String::new());
-    };
-    with_states(toplevel.wl_surface(), |states| {
-        states
-            .data_map
-            .get::<XdgToplevelSurfaceData>()
-            .map(|data| {
-                let guard = data.lock().unwrap();
-                (
-                    guard.app_id.clone().unwrap_or_default(),
-                    guard.title.clone().unwrap_or_default(),
-                )
-            })
-            .unwrap_or_default()
-    })
+    if let Some(toplevel) = window.toplevel() {
+        return with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .map(|data| {
+                    let guard = data.lock().unwrap();
+                    (
+                        guard.app_id.clone().unwrap_or_default(),
+                        guard.title.clone().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default()
+        });
+    }
+    if let Some(x11) = window.x11_surface() {
+        let class = x11.class();
+        let app_id = if class.is_empty() {
+            x11.instance()
+        } else {
+            class
+        };
+        return (app_id, x11.title());
+    }
+    (String::new(), String::new())
 }
 
 impl BufferHandler for UnboxCompositor {
@@ -1559,22 +2095,26 @@ impl CompositorHandler for UnboxCompositor {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client
-            .get_data::<ClientState>()
-            .expect("client state missing")
-            .compositor_state
+        if let Some(state) = client.get_data::<ClientState>() {
+            return &state.compositor_state;
+        }
+        if let Some(state) = client.get_data::<XWaylandClientData>() {
+            return &state.compositor_state;
+        }
+        panic!("client state missing")
     }
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         self.popups.commit(surface);
         for mw in &self.windows {
-            if mw
-                .window
-                .toplevel()
-                .is_some_and(|t| t.wl_surface() == surface)
-            {
+            if mw.window.wl_surface().as_deref() == Some(surface) {
                 mw.window.on_commit();
+            }
+        }
+        for ov in &self.x11_override_redirect {
+            if ov.wl_surface().as_deref() == Some(surface) {
+                ov.on_commit();
             }
         }
         self.last_commit_at = Instant::now();
@@ -1617,6 +2157,17 @@ impl DmabufHandler for UnboxCompositor {
 
 fn device_rdev(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|m| m.rdev())
+}
+
+fn find_host_binary(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 impl XdgShellHandler for UnboxCompositor {
@@ -1687,7 +2238,10 @@ impl XdgShellHandler for UnboxCompositor {
             return;
         };
         let seat = self.seat.clone();
-        if let Ok(grab) = self.popups.grab_popup(root, kind, &seat, serial) {
+        if let Ok(grab) =
+            self.popups
+                .grab_popup(KeyboardFocusTarget::Wayland(root), kind, &seat, serial)
+        {
             if let Some(keyboard) = seat.get_keyboard() {
                 if keyboard.is_grabbed()
                     && !(keyboard.has_grab(serial)
@@ -1753,15 +2307,15 @@ impl XdgDecorationHandler for UnboxCompositor {
 }
 
 impl SeatHandler for UnboxCompositor {
-    type KeyboardFocus = WlSurface;
-    type PointerFocus = WlSurface;
+    type KeyboardFocus = KeyboardFocusTarget;
+    type PointerFocus = KeyboardFocusTarget;
     type TouchFocus = WlSurface;
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seat_state
     }
 
-    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&KeyboardFocusTarget>) {}
     fn cursor_image(
         &mut self,
         _seat: &Seat<Self>,
@@ -1781,6 +2335,19 @@ impl SelectionHandler for UnboxCompositor {
     ) {
         if ty == SelectionTarget::Clipboard {
             self.client_owns_clipboard = source.is_some();
+            if source.is_some() {
+                self.x11_owns_clipboard = false;
+                if let Some(ref mut wm) = self.x11_wm {
+                    let _ = wm.new_selection(
+                        SelectionTarget::Clipboard,
+                        Some(vec![
+                            "text/plain;charset=utf-8".to_string(),
+                            "UTF8_STRING".to_string(),
+                            "text/plain".to_string(),
+                        ]),
+                    );
+                }
+            }
         }
     }
 
@@ -1796,6 +2363,321 @@ impl SelectionHandler for UnboxCompositor {
             let mut file = std::fs::File::from(fd);
             let _ = file.write_all(self.clipboard_text.as_bytes());
         }
+    }
+}
+
+impl XWaylandShellHandler for UnboxCompositor {
+    fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+        &mut self.xwayland_shell_state
+    }
+
+    fn surface_associated(&mut self, _xwm: XwmId, _wl_surface: WlSurface, surface: X11Surface) {
+        self.bump_frame_gen();
+        if let Some(fid) = self.focused_window_id
+            && self.windows.iter().any(|mw| {
+                mw.id == fid
+                    && mw
+                        .window
+                        .x11_surface()
+                        .is_some_and(|s| s.window_id() == surface.window_id())
+            })
+            && let Some(keyboard) = self.seat.get_keyboard()
+        {
+            // Bounce focus so `KeyboardTarget::enter` delivers `wl_keyboard.enter`
+            // to the newly associated Xwayland wl_surface (map_window_request
+            // often fires before surface_associated, when wl_surface was None).
+            let s1 = SERIAL_COUNTER.next_serial();
+            keyboard.set_focus(self, None, s1);
+            let s2 = SERIAL_COUNTER.next_serial();
+            keyboard.set_focus(self, Some(KeyboardFocusTarget::X11(surface)), s2);
+        }
+    }
+}
+
+impl XwmHandler for UnboxCompositor {
+    fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
+        self.x11_wm.as_mut().expect("X11Wm missing")
+    }
+
+    fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+
+    fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+
+    fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        let res_w = self.resolution.width as i32;
+        let res_h = self.resolution.height as i32;
+        let mut geom = window.geometry();
+        if geom.size.w <= 0 {
+            geom.size.w = res_w.min(800);
+        }
+        if geom.size.h <= 0 {
+            geom.size.h = res_h.min(600);
+        }
+        geom.size.w = geom.size.w.min(res_w);
+        geom.size.h = geom.size.h.min(res_h);
+        if geom.loc.x < 0 || geom.loc.y < 0 || geom.loc.x >= res_w || geom.loc.y >= res_h {
+            let offset = ((self.windows.len() as i32) % 8) * 32;
+            geom.loc = (
+                offset.min((res_w - geom.size.w).max(0)),
+                offset.min((res_h - geom.size.h).max(0)),
+            )
+                .into();
+        }
+        let _ = window.configure(geom);
+        let _ = window.set_mapped(true);
+
+        if let Some(existing_id) = self
+            .windows
+            .iter()
+            .find(|mw| {
+                mw.window
+                    .x11_surface()
+                    .is_some_and(|s| s.window_id() == window.window_id())
+            })
+            .map(|mw| mw.id)
+        {
+            if let Some(win) = self
+                .windows
+                .iter()
+                .find(|mw| mw.id == existing_id)
+                .map(|mw| mw.window.clone())
+            {
+                self.space.map_element(win, geom.loc, true);
+            }
+            let _ = self.focus_window_by_id(existing_id);
+            return;
+        }
+
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+        let pid = window.pid().filter(|&p| p > 0);
+        let win = Window::new_x11_window(window.clone());
+        self.space.map_element(win.clone(), geom.loc, true);
+        self.windows.push(ManagedWindow {
+            id,
+            window: win,
+            pid,
+            maximized: window.is_maximized(),
+        });
+        self.bump_frame_gen();
+        let _ = self.focus_window_by_id(id);
+    }
+
+    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        let loc = window.geometry().loc;
+        let win = Window::new_x11_window(window);
+        self.space.map_element(win.clone(), loc, true);
+        self.x11_override_redirect.push(win);
+        self.bump_frame_gen();
+    }
+
+    fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        let xid = window.window_id();
+        self.windows.retain(|mw| {
+            let matches = mw
+                .window
+                .x11_surface()
+                .is_some_and(|s| s.window_id() == xid);
+            if matches {
+                self.space.unmap_elem(&mw.window);
+            }
+            !matches
+        });
+        self.x11_override_redirect.retain(|w| {
+            let matches = w.x11_surface().is_some_and(|s| s.window_id() == xid);
+            if matches {
+                self.space.unmap_elem(w);
+            }
+            !matches
+        });
+        if !window.is_override_redirect() {
+            let _ = window.set_mapped(false);
+        }
+        if let Some(fid) = self.focused_window_id
+            && !self.windows.iter().any(|w| w.id == fid)
+        {
+            self.focused_window_id = self.windows.last().map(|w| w.id);
+            if let Some(new_id) = self.focused_window_id {
+                let _ = self.focus_window_by_id(new_id);
+            }
+        }
+        self.bump_frame_gen();
+    }
+
+    fn destroyed_window(&mut self, xwm: XwmId, window: X11Surface) {
+        self.unmapped_window(xwm, window);
+    }
+
+    fn configure_request(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<u32>,
+        h: Option<u32>,
+        reorder: Option<Reorder>,
+    ) {
+        let mut geom = window.geometry();
+        if let Some(nx) = x {
+            geom.loc.x = nx;
+        }
+        if let Some(ny) = y {
+            geom.loc.y = ny;
+        }
+        if let Some(nw) = w {
+            geom.size.w = (nw as i32).clamp(1, self.resolution.width.max(4096) as i32);
+        }
+        if let Some(nh) = h {
+            geom.size.h = (nh as i32).clamp(1, self.resolution.height.max(4096) as i32);
+        }
+        let _ = window.configure(geom);
+        if let Some(win) = self
+            .windows
+            .iter()
+            .find(|mw| {
+                mw.window
+                    .x11_surface()
+                    .is_some_and(|s| s.window_id() == window.window_id())
+            })
+            .map(|mw| mw.window.clone())
+        {
+            let raise = matches!(reorder, Some(Reorder::Top));
+            self.space.map_element(win, geom.loc, raise);
+        }
+        self.bump_frame_gen();
+    }
+
+    fn configure_notify(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        geometry: Rectangle<i32, Logical>,
+        _above: Option<X11Window>,
+    ) {
+        let xid = window.window_id();
+        if let Some(win) = self
+            .windows
+            .iter()
+            .map(|mw| &mw.window)
+            .chain(self.x11_override_redirect.iter())
+            .find(|w| w.x11_surface().is_some_and(|s| s.window_id() == xid))
+            .cloned()
+        {
+            self.space.map_element(win, geometry.loc, false);
+        }
+        self.bump_frame_gen();
+    }
+
+    fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self
+            .windows
+            .iter()
+            .find(|mw| {
+                mw.window
+                    .x11_surface()
+                    .is_some_and(|s| s.window_id() == window.window_id())
+            })
+            .map(|mw| mw.id)
+        {
+            let _ = self.maximize_window_by_id(id);
+        } else {
+            let _ = window.set_maximized(true);
+            let _ = window.configure(Rectangle::new(
+                (0, 0).into(),
+                (self.resolution.width as i32, self.resolution.height as i32).into(),
+            ));
+        }
+    }
+
+    fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(mw) = self.windows.iter_mut().find(|mw| {
+            mw.window
+                .x11_surface()
+                .is_some_and(|s| s.window_id() == window.window_id())
+        }) {
+            mw.maximized = false;
+        }
+        let _ = window.set_maximized(false);
+        self.bump_frame_gen();
+    }
+
+    fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        let _ = window.set_fullscreen(true);
+        let geom = Rectangle::new(
+            (0, 0).into(),
+            (self.resolution.width as i32, self.resolution.height as i32).into(),
+        );
+        let _ = window.configure(geom);
+        if let Some(win) = self
+            .windows
+            .iter()
+            .find(|mw| {
+                mw.window
+                    .x11_surface()
+                    .is_some_and(|s| s.window_id() == window.window_id())
+            })
+            .map(|mw| mw.window.clone())
+        {
+            self.space.map_element(win, (0, 0), true);
+        }
+        self.bump_frame_gen();
+    }
+
+    fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        let _ = window.set_fullscreen(false);
+        self.bump_frame_gen();
+    }
+
+    fn resize_request(
+        &mut self,
+        _xwm: XwmId,
+        _window: X11Surface,
+        _button: u32,
+        _resize_edge: ResizeEdge,
+    ) {
+    }
+
+    fn move_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32) {}
+
+    fn allow_selection_access(&mut self, _xwm: XwmId, selection: SelectionTarget) -> bool {
+        selection == SelectionTarget::Clipboard
+    }
+
+    fn send_selection(
+        &mut self,
+        _xwm: XwmId,
+        selection: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+    ) {
+        if selection != SelectionTarget::Clipboard {
+            return;
+        }
+        if self.client_owns_clipboard {
+            let _ = request_data_device_client_selection(&self.seat, mime_type, fd);
+        } else {
+            let mut file = std::fs::File::from(fd);
+            let _ = file.write_all(self.clipboard_text.as_bytes());
+        }
+    }
+
+    fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, _mime_types: Vec<String>) {
+        if selection == SelectionTarget::Clipboard {
+            self.x11_owns_clipboard = true;
+            self.client_owns_clipboard = false;
+        }
+    }
+
+    fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        if selection == SelectionTarget::Clipboard {
+            self.x11_owns_clipboard = false;
+        }
+    }
+
+    fn disconnected(&mut self, _xwm: XwmId) {
+        self.x11_wm = None;
+        self.xwayland_ready = false;
     }
 }
 
@@ -1849,6 +2731,7 @@ delegate_viewporter!(UnboxCompositor);
 delegate_relative_pointer!(UnboxCompositor);
 delegate_pointer_constraints!(UnboxCompositor);
 delegate_virtual_keyboard_manager!(UnboxCompositor);
+delegate_xwayland_shell!(UnboxCompositor);
 
 pub fn new_client_data() -> Arc<ClientState> {
     Arc::new(ClientState::default())
@@ -2029,7 +2912,10 @@ mod tests {
         let pointer = state.seat.get_pointer().unwrap();
         pointer.motion(
             &mut state,
-            Some((surf.clone(), (0.0, 0.0).into())),
+            Some((
+                KeyboardFocusTarget::Wayland(surf.clone()),
+                (0.0, 0.0).into(),
+            )),
             &MotionEvent {
                 location: start_pos,
                 serial,

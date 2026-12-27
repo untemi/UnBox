@@ -34,4 +34,8 @@ pub struct LaunchSpec {
     pub host_home: PathBuf,
     pub paths: SessionPaths,
     pub policy: SandboxPolicy,
+    #[serde(default)]
+    pub x11_display: Option<u32>,
+    #[serde(default)]
+    pub x11_socket: Option<PathBuf>,
 }

@@ -216,6 +216,8 @@ pub struct SandboxPolicy {
     #[serde(default)]
     pub gpu: bool,
     #[serde(default)]
+    pub xwayland: bool,
+    #[serde(default)]
     pub allow_32bit: bool,
     #[serde(default)]
     pub allow_type_file_dirs: Vec<PathBuf>,
@@ -241,6 +243,7 @@ impl Default for SandboxPolicy {
             mounts: Vec::new(),
             net: false,
             gpu: false,
+            xwayland: false,
             allow_32bit: false,
             allow_type_file_dirs: Vec::new(),
             max_procs: default_max_procs(),

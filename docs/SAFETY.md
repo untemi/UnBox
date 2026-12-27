@@ -37,6 +37,12 @@ model cannot damage the host system or read private host data.
      (`ctl.sock`, mode `0600`) is never mounted into the sandbox.
    - Only `wayland-0` is exposed via a single-file bind mount so sandbox apps
      cannot replace the socket or reach host desktop windows or clipboard.
+   - When optional `--xwayland` (or MCP `session {action: "start", xwayland: true}`)
+     is enabled, Xwayland runs rootless with abstract sockets disabled
+     (`open_abstract_socket = false`) and connects exclusively to UnBox's
+     embedded headless Wayland compositor. Only that single isolated
+     `/tmp/.X11-unix/X<N>` socket file is bind-mounted into the sandbox's
+     private `/tmp`; host X11 displays and sockets are never exposed.
 6. **Declarative human-only policy & interactive host approval**:
    - Host paths are only exposed when the human passes `--ro`, `--cow`, or
      `--rw` at launch, or explicitly approves a runtime

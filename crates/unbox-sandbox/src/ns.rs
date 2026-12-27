@@ -290,7 +290,7 @@ fn run_pid1_child(
     mount_bind(&spec.paths.home, &sandbox_home)
         .map_err(|err| Error::Sandbox(format!("bind scratch HOME failed: {err}")))?;
 
-    // 5. Mount session private /tmp.
+    // 5. Mount session private /tmp (plus optional isolated Xwayland socket).
     let sandbox_tmp = newroot.join("tmp");
     fs::create_dir_all(&sandbox_tmp).map_err(|source| Error::Io {
         path: sandbox_tmp.clone(),
@@ -299,6 +299,24 @@ fn run_pid1_child(
     fs::set_permissions(&sandbox_tmp, fs::Permissions::from_mode(0o1777)).ok();
     mount_bind(&spec.paths.tmp, &sandbox_tmp)
         .map_err(|err| Error::Sandbox(format!("bind scratch /tmp failed: {err}")))?;
+
+    if let (Some(display_num), Some(host_x11_sock)) = (spec.x11_display, spec.x11_socket.as_deref())
+        && host_x11_sock.exists()
+    {
+        let x11_dir = sandbox_tmp.join(".X11-unix");
+        fs::create_dir_all(&x11_dir).map_err(|source| Error::Io {
+            path: x11_dir.clone(),
+            source,
+        })?;
+        fs::set_permissions(&x11_dir, fs::Permissions::from_mode(0o1777)).ok();
+        let x11_target = x11_dir.join(format!("X{display_num}"));
+        File::create(&x11_target).map_err(|source| Error::Io {
+            path: x11_target.clone(),
+            source,
+        })?;
+        mount_bind(host_x11_sock, &x11_target)
+            .map_err(|err| Error::Sandbox(format!("bind xwayland socket failed: {err}")))?;
+    }
 
     // 6. Mount fresh /run with single-file bind of the host compositor Wayland socket.
     let sandbox_run = newroot.join("run");
@@ -800,9 +818,17 @@ fn apply_clean_env(cmd: &mut Command, spec: &LaunchSpec, uid: u32, unsandboxed: 
         .env("XDG_CONFIG_DIRS", "/etc/xdg")
         .env("SDL_AUDIODRIVER", "dummy")
         .env("PULSE_SERVER", "unix:/dev/null")
-        .env("GDK_BACKEND", "wayland")
-        .env("QT_QPA_PLATFORM", "wayland")
         .env("NO_AT_BRIDGE", "1");
+
+    if let Some(display_num) = spec.x11_display {
+        cmd.env("DISPLAY", format!(":{display_num}"))
+            .env("GDK_BACKEND", "wayland,x11")
+            .env("QT_QPA_PLATFORM", "wayland;xcb")
+            .env("QT_X11_NO_MITSHM", "1");
+    } else {
+        cmd.env("GDK_BACKEND", "wayland")
+            .env("QT_QPA_PLATFORM", "wayland");
+    }
 
     if !spec.policy.gpu {
         apply_software_renderer_env(cmd);
