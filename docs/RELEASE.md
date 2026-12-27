@@ -5,6 +5,16 @@
 Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
 agent runs:
 
+- **GPU-accelerated `egui` (`eframe` + `wgpu`) live preview viewer and TUI
+  removal**: rewrote `unbox watch` / `unbox live` on `eframe` (`egui` + `wgpu`)
+  with a dedicated background I/O thread (`unbox-watch-io`) so socket connects,
+  session switches, and host session discovery never freeze the UI window;
+  upgraded kinetic overlays to anti-aliased `egui::Painter` vectors, added a
+  resizable scrollable live action ticker and modal session picker while
+  preserving the dark-slate/cyan/violet aesthetic, moved the minimal
+  `PixelCanvas` helper directly into `prompt.rs` (keeping Wayland
+  `wlr-layer-shell` intact), and removed the terminal TUI (`--tui`,
+  `--renderer`, Kitty/Sixel/half-block renderers, and raw termios loop).
 - **Headless Wayland socket binding without `XDG_RUNTIME_DIR` and accurate
   userns probing**: switched the compositor listener to
   `ListeningSocket::bind_absolute` so UnBox starts cleanly in headless, SSH,

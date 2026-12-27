@@ -95,11 +95,12 @@ Host
   `ShmReader`, bypassing JPEG/base64 encode and decode completely, with JPEG
   fallback for non-SHM subscribers) and skip full-frame diff scans unless
   Skydive follow-cam is active. The live viewer (`crates/unbox/src/watch/`)
-  opens a pure-Rust native Linux desktop GUI window (`winit` + `softbuffer` on
-  Wayland/X11) by default (with `--tui` Kitty/Sixel/24-bit half-block fallback),
-  blitting SHM RGBA viewports and kinetic overlays directly into the window
-  framebuffer with zero intermediate image allocations, alongside clickable
-  HUD/session picker overlays and the toggleable spring follow-cam ("Skydive
+  opens a GPU-accelerated `egui` (`eframe` + `wgpu` on Wayland/X11) native
+  Linux desktop window driven by a dedicated background I/O thread
+  (`unbox-watch-io`) so session discovery and stream connects never block the
+  UI, uploading SHM RGBA frames directly to a GPU texture with vector kinetic
+  overlays (`egui::Painter`), clickable session tabs/picker, a resizable
+  scrollable action ticker, and the toggleable spring follow-cam ("Skydive
   mode").
 - **Human-approved runtime access overlay**: `access.rs` validates runtime
   `session {action: "request_access"}` proposals against hard-blocked

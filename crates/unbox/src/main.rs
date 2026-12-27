@@ -17,7 +17,7 @@ use unbox_core::{
 };
 use unbox_mcp::Server;
 use unbox_sandbox::{ENV_SPEC, LaunchSpec, landlock_policy, ns, seccomp};
-use watch::{WatchOptions, render::GraphicsProtocol};
+use watch::WatchOptions;
 
 #[derive(Parser)]
 #[command(
@@ -167,7 +167,7 @@ enum Command {
         json: bool,
     },
 
-    /// Watch running UnBox sessions live in a native GUI window (or --tui) with kinetic overlays.
+    /// Watch running UnBox sessions live in a native GUI window with kinetic overlays.
     #[command(visible_alias = "live")]
     Watch {
         /// List all active sessions across the host and exit.
@@ -178,7 +178,7 @@ enum Command {
         #[arg(long)]
         json: bool,
 
-        /// Attach to a specific session by index (1-9), session ID prefix, or base path.
+        /// Attach to a specific session by index (1-9), session ID prefix, name, or base path.
         #[arg(long, short)]
         session: Option<String>,
 
@@ -189,14 +189,6 @@ enum Command {
         /// Start with kinetic Skydive follow-cam enabled (toggle with 'f').
         #[arg(long)]
         follow: bool,
-
-        /// Render inside the terminal instead of opening a native GUI window.
-        #[arg(long)]
-        tui: bool,
-
-        /// Terminal graphics protocol when using --tui (auto, kitty, sixel, or halfblock).
-        #[arg(long, value_enum, default_value_t = GraphicsProtocol::Auto)]
-        renderer: GraphicsProtocol,
 
         /// Start with the HUD and action ticker hidden (toggle with 'o').
         #[arg(long)]
@@ -331,8 +323,6 @@ fn main() -> Result<()> {
             session: session_selector,
             fps,
             follow,
-            tui,
-            renderer,
             no_hud,
             no_trails,
             picker,
@@ -344,8 +334,6 @@ fn main() -> Result<()> {
                 session_selector,
                 fps: fps.clamp(1, 60),
                 follow,
-                renderer,
-                tui,
                 hud: !no_hud,
                 trails: !no_trails,
                 picker,

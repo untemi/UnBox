@@ -1,43 +1,508 @@
-//! Native desktop GUI window for `unbox watch` / `unbox live` using pure-Rust
-//! `winit` + `softbuffer` (Wayland & X11 native, zero `unsafe`).
+//! Native desktop GUI live viewer for `unbox watch` / `unbox live` built with
+//! `eframe` (`egui` + `wgpu`).
+//!
+//! All session discovery, Unix socket handshakes, and shared-memory frame reads
+//! run on a dedicated background I/O thread so the UI thread never blocks or
+//! freezes when agents are mid-RPC or when resizing the window and panels.
 
-use std::num::NonZeroU32;
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Result, anyhow};
+use base64::Engine as _;
+use egui::{
+    Align, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Modal, Pos2,
+    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+    ViewportBuilder, ViewportCommand, pos2, vec2,
+};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use unbox_compositor::session;
-use unbox_core::{RegisteredSession, WatchControl, WatchMessage};
-use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, Modifiers, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use unbox_compositor::watch::WatchClient;
+use unbox_core::{AgentEvent, AgentEventKind, RegisteredSession, WatchControl, WatchMessage};
 
-use super::camera::ViewportRect;
-use super::gui_ui::{self, BOTTOM_HUD_H, GuiHudState, HitBox, PixelCanvas, TOP_BAR_H, UiAction};
-use super::{ActiveStream, WatchOptions, select_session_index};
+use super::camera::{SkydiveCamera, ViewportRect};
+use super::hud::{ActionTicker, short_session_label};
+use super::kinetic::KineticOverlay;
+use super::{WatchOptions, select_session_index};
+
+// Exact UnBox dark-slate / cyan / violet / amber palette.
+const BG_CANVAS: Color32 = Color32::from_rgb(10, 12, 16);
+const BG_STANDBY: Color32 = Color32::from_rgb(10, 13, 19);
+const BG_TOP_BAR: Color32 = Color32::from_rgb(16, 20, 28);
+const BG_TICKER: Color32 = Color32::from_rgb(13, 17, 23);
+const BG_FOOTER: Color32 = Color32::from_rgb(20, 25, 36);
+const BG_MODAL: Color32 = Color32::from_rgb(18, 24, 36);
+const BG_PILL: Color32 = Color32::from_rgb(22, 27, 38);
+const BG_PILL_HOVER: Color32 = Color32::from_rgb(28, 36, 52);
+const BG_PILL_ACTIVE: Color32 = Color32::from_rgb(30, 41, 59);
+const BG_STATUS_PILL: Color32 = Color32::from_rgb(22, 30, 44);
+const BG_ROW_SELECTED: Color32 = Color32::from_rgb(30, 58, 95);
+const BG_ROW_HOVER: Color32 = Color32::from_rgb(24, 38, 60);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(30, 41, 59);
+const BORDER_CARD: Color32 = Color32::from_rgb(51, 65, 85);
+
+const ACCENT_CYAN: Color32 = Color32::from_rgb(0, 245, 212);
+const ACCENT_SKY: Color32 = Color32::from_rgb(56, 189, 248);
+const ACCENT_VIOLET: Color32 = Color32::from_rgb(192, 132, 252);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(248, 250, 252);
+const TEXT_BODY: Color32 = Color32::from_rgb(203, 213, 225);
+const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+const TEXT_DIM: Color32 = Color32::from_rgb(100, 116, 139);
+const TEXT_FAINT: Color32 = Color32::from_rgb(71, 85, 105);
+
+enum WorkerCmd {
+    SelectSession(String),
+    SetFollow(bool),
+    SetPaused(bool),
+    Shutdown,
+}
+
+enum WorkerEvent {
+    Sessions(Vec<RegisteredSession>),
+    Connecting {
+        session_id: String,
+    },
+    Connected {
+        session_id: String,
+        width: u32,
+        height: u32,
+        renderer: String,
+        windows: usize,
+        pointer: [i32; 2],
+    },
+    AgentEvent {
+        event: AgentEvent,
+        pointer: [i32; 2],
+        windows: usize,
+    },
+    Frame {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        src_width: u32,
+        src_height: u32,
+        pointer: [i32; 2],
+        windows: usize,
+        renderer: String,
+        changed_box: Option<[u32; 4]>,
+    },
+    Disconnected,
+}
+
+struct WorkerConfig {
+    extra_bases: Vec<PathBuf>,
+    initial_selector: Option<String>,
+    fps: u32,
+    follow: bool,
+}
+
+fn spawn_watch_worker(
+    cfg: WorkerConfig,
+    ctx: egui::Context,
+) -> (Sender<WorkerCmd>, Receiver<WorkerEvent>, JoinHandle<()>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (ev_tx, ev_rx) = mpsc::channel();
+
+    let handle = thread::Builder::new()
+        .name("unbox-watch-io".into())
+        .spawn(move || run_watch_worker(cfg, ctx, cmd_rx, ev_tx))
+        .expect("spawn unbox-watch-io thread");
+
+    (cmd_tx, ev_rx, handle)
+}
+
+fn run_watch_worker(
+    cfg: WorkerConfig,
+    ctx: egui::Context,
+    cmd_rx: Receiver<WorkerCmd>,
+    ev_tx: Sender<WorkerEvent>,
+) {
+    let emit = |ev: WorkerEvent| -> bool {
+        let ok = ev_tx.send(ev).is_ok();
+        if ok {
+            ctx.request_repaint();
+        }
+        ok
+    };
+
+    let mut sessions = session::discover_sessions(&cfg.extra_bases);
+    if !emit(WorkerEvent::Sessions(sessions.clone())) {
+        return;
+    }
+
+    let mut follow_enabled = cfg.follow;
+    let mut paused = false;
+    let mut desired_session_id: Option<String> = if let Some(ref sel) = cfg.initial_selector {
+        select_session_index(&sessions, sel).map(|i| sessions[i].state.session_id.clone())
+    } else {
+        sessions.first().map(|s| s.state.session_id.clone())
+    };
+    let mut active_session_id: Option<String> = None;
+    let mut client: Option<WatchClient> = None;
+    let mut last_discovery = Instant::now();
+    let mut retry_after = Instant::now();
+    let mut shm_scratch: Vec<u8> = Vec::new();
+
+    loop {
+        // 1. Drain UI commands without blocking.
+        let mut need_switch = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                WorkerCmd::Shutdown => return,
+                WorkerCmd::SelectSession(id) => {
+                    if desired_session_id.as_deref() != Some(id.as_str()) || client.is_none() {
+                        desired_session_id = Some(id);
+                        paused = false;
+                        need_switch = true;
+                        retry_after = Instant::now();
+                    }
+                }
+                WorkerCmd::SetFollow(enabled) => {
+                    follow_enabled = enabled;
+                    if let Some(ref mut c) = client {
+                        let _ = c.send_control(&WatchControl {
+                            follow: Some(enabled),
+                            ..Default::default()
+                        });
+                    }
+                }
+                WorkerCmd::SetPaused(p) => {
+                    paused = p;
+                    if let Some(ref mut c) = client {
+                        let _ = c.send_control(&WatchControl {
+                            paused: Some(p),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Periodically refresh host-wide active session list.
+        if last_discovery.elapsed() >= Duration::from_millis(1200) {
+            last_discovery = Instant::now();
+            let discovered = session::discover_sessions(&cfg.extra_bases);
+            if discovered != sessions {
+                sessions = discovered;
+                if !emit(WorkerEvent::Sessions(sessions.clone())) {
+                    return;
+                }
+            }
+            if desired_session_id.is_none() && !sessions.is_empty() {
+                let idx = cfg
+                    .initial_selector
+                    .as_deref()
+                    .and_then(|sel| select_session_index(&sessions, sel))
+                    .unwrap_or(0);
+                desired_session_id = Some(sessions[idx].state.session_id.clone());
+                retry_after = Instant::now();
+            }
+        }
+
+        // 3. Connect or switch stream when needed.
+        if need_switch {
+            client = None;
+            active_session_id = None;
+        }
+
+        if client.is_none() && Instant::now() >= retry_after {
+            let target = desired_session_id
+                .as_deref()
+                .and_then(|id| sessions.iter().find(|s| s.state.session_id == id))
+                .or_else(|| sessions.first())
+                .cloned();
+
+            if let Some(reg) = target {
+                let target_id = reg.state.session_id.clone();
+                desired_session_id = Some(target_id.clone());
+                if !emit(WorkerEvent::Connecting {
+                    session_id: target_id.clone(),
+                }) {
+                    return;
+                }
+                let req_w = reg.state.resolution.width.min(1280);
+                let req_h = reg.state.resolution.height.min(720);
+                match WatchClient::connect_with_shm(
+                    &reg.state.paths.ctl_sock,
+                    cfg.fps,
+                    req_w,
+                    req_h,
+                    70,
+                    true,
+                ) {
+                    Ok(mut new_client) => {
+                        if follow_enabled {
+                            let _ = new_client.send_control(&WatchControl {
+                                follow: Some(true),
+                                ..Default::default()
+                            });
+                        }
+                        if paused {
+                            let _ = new_client.send_control(&WatchControl {
+                                paused: Some(true),
+                                ..Default::default()
+                            });
+                        }
+                        active_session_id = Some(target_id.clone());
+                        let w = reg.state.resolution.width;
+                        let h = reg.state.resolution.height;
+                        let renderer = if reg.state.policy.gpu {
+                            "gles".to_string()
+                        } else {
+                            "pixman".to_string()
+                        };
+                        if !emit(WorkerEvent::Connected {
+                            session_id: target_id,
+                            width: w,
+                            height: h,
+                            renderer,
+                            windows: 0,
+                            pointer: [(w / 2) as i32, (h / 2) as i32],
+                        }) {
+                            return;
+                        }
+                        client = Some(new_client);
+                    }
+                    Err(_) => {
+                        // Refresh session list on failed connect and back off briefly.
+                        let discovered = session::discover_sessions(&cfg.extra_bases);
+                        if discovered != sessions {
+                            sessions = discovered;
+                            if !emit(WorkerEvent::Sessions(sessions.clone())) {
+                                return;
+                            }
+                        }
+                        if desired_session_id
+                            .as_deref()
+                            .is_some_and(|id| !sessions.iter().any(|s| s.state.session_id == id))
+                        {
+                            desired_session_id =
+                                sessions.first().map(|s| s.state.session_id.clone());
+                        }
+                        if sessions.is_empty() && !emit(WorkerEvent::Disconnected) {
+                            return;
+                        }
+                        retry_after = Instant::now() + Duration::from_millis(500);
+                    }
+                }
+            }
+        }
+
+        // 4. Wait reactively on the active watch socket (or idle-sleep when standby).
+        if let Some(ref mut active_client) = client {
+            let mut pfd = [PollFd::new(&*active_client, PollFlags::IN)];
+            let wait = Timespec {
+                tv_sec: 0,
+                tv_nsec: 25_000_000, // 25ms max latency for UI commands
+            };
+            let _ = poll(&mut pfd, Some(&wait));
+
+            let mut disconnected = false;
+            match active_client.drain_messages() {
+                Ok(msgs) => {
+                    let mut latest_frame: Option<WatchMessage> = None;
+                    for msg in msgs {
+                        match msg {
+                            WatchMessage::Shutdown => {
+                                disconnected = true;
+                                break;
+                            }
+                            WatchMessage::Hello {
+                                session_id,
+                                width,
+                                height,
+                                renderer,
+                                windows,
+                                pointer,
+                                ..
+                            } => {
+                                active_session_id = Some(session_id.clone());
+                                if !emit(WorkerEvent::Connected {
+                                    session_id,
+                                    width,
+                                    height,
+                                    renderer,
+                                    windows,
+                                    pointer,
+                                }) {
+                                    return;
+                                }
+                            }
+                            WatchMessage::Event {
+                                event,
+                                pointer,
+                                windows,
+                                ..
+                            } => {
+                                if !emit(WorkerEvent::AgentEvent {
+                                    event,
+                                    pointer,
+                                    windows,
+                                }) {
+                                    return;
+                                }
+                            }
+                            WatchMessage::Frame { .. } | WatchMessage::ShmFrame { .. } => {
+                                latest_frame = Some(msg);
+                            }
+                        }
+                    }
+
+                    if !disconnected
+                        && let Some(frame_msg) = latest_frame
+                        && let Some(ev) =
+                            decode_frame_message(active_client, frame_msg, &mut shm_scratch)
+                        && !emit(ev)
+                    {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    disconnected = true;
+                }
+            }
+
+            if disconnected {
+                client = None;
+                let dead_id = active_session_id.take();
+                sessions = session::discover_sessions(&cfg.extra_bases);
+                if !emit(WorkerEvent::Sessions(sessions.clone())) {
+                    return;
+                }
+                if desired_session_id == dead_id
+                    || desired_session_id
+                        .as_deref()
+                        .is_some_and(|id| !sessions.iter().any(|s| s.state.session_id == id))
+                {
+                    desired_session_id = sessions.first().map(|s| s.state.session_id.clone());
+                }
+                if !emit(WorkerEvent::Disconnected) {
+                    return;
+                }
+                retry_after = Instant::now() + Duration::from_millis(200);
+            }
+        } else {
+            // Standby: wait briefly for a command or next discovery/retry tick.
+            if let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_millis(80)) {
+                match cmd {
+                    WorkerCmd::Shutdown => return,
+                    WorkerCmd::SelectSession(id) => {
+                        desired_session_id = Some(id);
+                        paused = false;
+                        retry_after = Instant::now();
+                    }
+                    WorkerCmd::SetFollow(enabled) => follow_enabled = enabled,
+                    WorkerCmd::SetPaused(p) => paused = p,
+                }
+            }
+        }
+    }
+}
+
+fn decode_frame_message(
+    client: &mut WatchClient,
+    msg: WatchMessage,
+    shm_scratch: &mut Vec<u8>,
+) -> Option<WorkerEvent> {
+    match msg {
+        WatchMessage::ShmFrame {
+            width,
+            height,
+            src_width,
+            src_height,
+            pointer,
+            windows,
+            renderer,
+            changed_box,
+            shm_path,
+            slot_offset,
+            byte_len,
+            ..
+        } => {
+            let expected = width as usize * height as usize * 4;
+            if byte_len == expected
+                && client.read_shm_frame(&shm_path, slot_offset, byte_len, shm_scratch)
+            {
+                let rgba = std::mem::take(shm_scratch);
+                return Some(WorkerEvent::Frame {
+                    rgba,
+                    width,
+                    height,
+                    src_width,
+                    src_height,
+                    pointer,
+                    windows,
+                    renderer,
+                    changed_box,
+                });
+            }
+            None
+        }
+        WatchMessage::Frame {
+            src_width,
+            src_height,
+            pointer,
+            windows,
+            renderer,
+            changed_box,
+            data_base64,
+            ..
+        } => {
+            let raw_bytes = base64::engine::general_purpose::STANDARD
+                .decode(data_base64)
+                .ok()?;
+            let decoded =
+                image::load_from_memory_with_format(&raw_bytes, image::ImageFormat::Jpeg).ok()?;
+            let rgba_img = decoded.to_rgba8();
+            let width = rgba_img.width();
+            let height = rgba_img.height();
+            Some(WorkerEvent::Frame {
+                rgba: rgba_img.into_raw(),
+                width,
+                height,
+                src_width,
+                src_height,
+                pointer,
+                windows,
+                renderer,
+                changed_box,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectionStatus {
+    Standby,
+    Connecting(String),
+    Connected(String),
+}
 
 struct GuiWatchApp {
-    opts: WatchOptions,
-    extra_bases: Vec<PathBuf>,
-    window: Option<Arc<Window>>,
-    _context: Option<softbuffer::Context<Arc<Window>>>,
-    surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
-    win_w: u32,
-    win_h: u32,
-    surf_size: (u32, u32),
-    stream_max_size: (u32, u32),
-    cursor_pos: (i32, i32),
-    modifiers: Modifiers,
-    hitboxes: Vec<HitBox>,
+    cmd_tx: Sender<WorkerCmd>,
+    ev_rx: Receiver<WorkerEvent>,
+    worker: Option<JoinHandle<()>>,
 
-    started_at: Instant,
     sessions: Vec<RegisteredSession>,
-    active_idx: usize,
-    active: Option<ActiveStream>,
+    status: ConnectionStatus,
+    src_w: u32,
+    src_h: u32,
+    renderer: String,
+    windows: usize,
+    pointer: [i32; 2],
+
+    texture: Option<TextureHandle>,
+    camera: SkydiveCamera,
+    kinetic: KineticOverlay,
+    ticker: ActionTicker,
+    frame_times: VecDeque<Instant>,
+
     follow_enabled: bool,
     trails_enabled: bool,
     hud_enabled: bool,
@@ -45,656 +510,1107 @@ struct GuiWatchApp {
     show_picker: bool,
     picker_cursor: usize,
 
-    last_discovery: Instant,
+    started_at: Instant,
     last_tick: Instant,
-    last_render: Instant,
     last_title: String,
-    dirty: bool,
 }
 
 impl GuiWatchApp {
-    fn new(opts: WatchOptions) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, opts: WatchOptions) -> Self {
+        apply_unbox_theme(&cc.egui_ctx);
+
         let extra_bases: Vec<PathBuf> = opts.extra_base.iter().cloned().collect();
-        let sessions = session::discover_sessions(&extra_bases);
-        let active_idx = if let Some(ref sel) = opts.session_selector {
-            select_session_index(&sessions, sel).unwrap_or(0)
-        } else {
-            0
+        let worker_cfg = WorkerConfig {
+            extra_bases,
+            initial_selector: opts.session_selector.clone(),
+            fps: opts.fps,
+            follow: opts.follow,
         };
-        let follow_enabled = opts.follow;
-        let trails_enabled = opts.trails;
-        let hud_enabled = opts.hud;
-        let show_picker = opts.picker && !sessions.is_empty();
-        let active = sessions
-            .get(active_idx)
-            .and_then(|reg| ActiveStream::connect(reg, opts.fps, follow_enabled).ok());
+        let (cmd_tx, ev_rx, worker) = spawn_watch_worker(worker_cfg, cc.egui_ctx.clone());
+
         let now = Instant::now();
+        let mut kinetic = KineticOverlay::new();
+        kinetic.reset([640, 360]);
 
         Self {
-            opts,
-            extra_bases,
-            window: None,
-            _context: None,
-            surface: None,
-            win_w: 1280,
-            win_h: 858,
-            surf_size: (0, 0),
-            stream_max_size: (1280, 720),
-            cursor_pos: (0, 0),
-            modifiers: Modifiers::default(),
-            hitboxes: Vec::new(),
-            started_at: now,
-            sessions,
-            active_idx,
-            active,
-            follow_enabled,
-            trails_enabled,
-            hud_enabled,
+            cmd_tx,
+            ev_rx,
+            worker: Some(worker),
+            sessions: Vec::new(),
+            status: ConnectionStatus::Standby,
+            src_w: 1280,
+            src_h: 720,
+            renderer: "gles".into(),
+            windows: 0,
+            pointer: [640, 360],
+            texture: None,
+            camera: SkydiveCamera::new(1280, 720, opts.follow),
+            kinetic,
+            ticker: ActionTicker::default(),
+            frame_times: VecDeque::with_capacity(64),
+            follow_enabled: opts.follow,
+            trails_enabled: opts.trails,
+            hud_enabled: opts.hud,
             paused: false,
-            show_picker,
-            picker_cursor: active_idx,
-            last_discovery: now,
+            show_picker: opts.picker,
+            picker_cursor: 0,
+            started_at: now,
             last_tick: now,
-            last_render: now - Duration::from_secs(1),
             last_title: String::new(),
-            dirty: true,
         }
     }
 
-    fn switch_to_session(&mut self, idx: usize) {
-        if idx >= self.sessions.len() {
-            return;
+    fn active_session_id(&self) -> Option<&str> {
+        match &self.status {
+            ConnectionStatus::Connected(id) | ConnectionStatus::Connecting(id) => Some(id.as_str()),
+            ConnectionStatus::Standby => None,
         }
-        if self.active.is_some() && idx == self.active_idx {
-            return;
+    }
+
+    fn active_session_idx(&self) -> Option<usize> {
+        let id = self.active_session_id()?;
+        self.sessions.iter().position(|s| s.state.session_id == id)
+    }
+
+    fn active_display_name(&self) -> Option<String> {
+        let id = self.active_session_id()?;
+        if let Some(reg) = self.sessions.iter().find(|s| s.state.session_id == id) {
+            Some(reg.state.display_name().to_string())
+        } else {
+            Some(id.to_string())
         }
-        if let Ok(stream) =
-            ActiveStream::connect(&self.sessions[idx], self.opts.fps, self.follow_enabled)
+    }
+
+    fn measured_fps(&mut self, now: Instant) -> f32 {
+        while let Some(&front) = self.frame_times.front() {
+            if now.saturating_duration_since(front) > Duration::from_secs(2) {
+                self.frame_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.frame_times.len() as f32 / 2.0
+    }
+
+    fn select_session_by_idx(&mut self, idx: usize) {
+        let Some(reg) = self.sessions.get(idx) else {
+            return;
+        };
+        let target_id = reg.state.session_id.clone();
+        if self.active_session_id() == Some(target_id.as_str())
+            && matches!(self.status, ConnectionStatus::Connected(_))
         {
-            self.active_idx = idx;
-            self.picker_cursor = idx;
-            self.paused = false;
-            self.active = Some(stream);
-            self.dirty = true;
-        }
-    }
-
-    fn sync_stream_resolution(&mut self) {
-        let Some(ref mut stream) = self.active else {
+            self.show_picker = false;
             return;
-        };
-        let (target_w, target_h) = if self.follow_enabled {
-            (stream.src_w.clamp(320, 1280), stream.src_h.clamp(240, 720))
-        } else {
-            let hud_h = if self.hud_enabled {
-                TOP_BAR_H + BOTTOM_HUD_H
-            } else {
-                0
-            };
-            let avail_w = self.win_w.clamp(320, 1280);
-            let avail_h = self.win_h.saturating_sub(hud_h).clamp(240, 720);
-            // Round up to multiples of 32 so resizing does not spam daemon controls.
-            (avail_w.div_ceil(32) * 32, avail_h.div_ceil(32) * 32)
-        };
-        if (target_w, target_h) != self.stream_max_size {
-            self.stream_max_size = (target_w, target_h);
-            let _ = stream.client.send_control(&WatchControl {
-                max_width: Some(target_w),
-                max_height: Some(target_h),
-                ..Default::default()
-            });
+        }
+        self.picker_cursor = idx;
+        self.paused = false;
+        self.show_picker = false;
+        self.texture = None;
+        self.ticker.clear();
+        self.frame_times.clear();
+        self.status = ConnectionStatus::Connecting(target_id.clone());
+        let _ = self.cmd_tx.send(WorkerCmd::SelectSession(target_id));
+    }
+
+    fn toggle_follow(&mut self, now: Instant) {
+        self.follow_enabled = !self.follow_enabled;
+        self.camera.set_enabled(self.follow_enabled, now);
+        let _ = self.cmd_tx.send(WorkerCmd::SetFollow(self.follow_enabled));
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        let _ = self.cmd_tx.send(WorkerCmd::SetPaused(self.paused));
+    }
+
+    fn drain_worker_events(&mut self, ctx: &egui::Context, now: Instant) {
+        let mut pending_frame: Option<(Vec<u8>, u32, u32)> = None;
+
+        while let Ok(ev) = self.ev_rx.try_recv() {
+            match ev {
+                WorkerEvent::Sessions(list) => {
+                    self.sessions = list;
+                    if self.sessions.is_empty() {
+                        self.picker_cursor = 0;
+                    } else if let Some(idx) = self.active_session_idx() {
+                        self.picker_cursor = self.picker_cursor.min(self.sessions.len() - 1);
+                        if !self.show_picker {
+                            self.picker_cursor = idx;
+                        }
+                    } else {
+                        self.picker_cursor = self.picker_cursor.min(self.sessions.len() - 1);
+                    }
+                }
+                WorkerEvent::Connecting { session_id } => {
+                    if !matches!(self.status, ConnectionStatus::Connected(ref cur) if cur == &session_id)
+                    {
+                        self.status = ConnectionStatus::Connecting(session_id);
+                    }
+                }
+                WorkerEvent::Connected {
+                    session_id,
+                    width,
+                    height,
+                    renderer,
+                    windows,
+                    pointer,
+                } => {
+                    let changed_session = self.active_session_id() != Some(session_id.as_str());
+                    self.status = ConnectionStatus::Connected(session_id);
+                    self.src_w = width.max(1);
+                    self.src_h = height.max(1);
+                    self.renderer = renderer;
+                    self.windows = windows;
+                    self.pointer = pointer;
+                    self.camera.set_desktop_size(self.src_w, self.src_h);
+                    if changed_session {
+                        self.kinetic.reset(pointer);
+                        self.ticker.clear();
+                        self.frame_times.clear();
+                        self.texture = None;
+                    } else {
+                        self.kinetic.set_pointer(pointer[0], pointer[1], now);
+                    }
+                }
+                WorkerEvent::AgentEvent {
+                    event,
+                    pointer,
+                    windows,
+                } => {
+                    self.pointer = pointer;
+                    self.windows = windows;
+                    self.ticker.push_event(&event);
+                    match &event.event {
+                        AgentEventKind::PointerMove { x, y } => {
+                            self.kinetic.set_pointer(*x, *y, now);
+                            self.camera.focus_point(*x as f32, *y as f32, 1.85, now);
+                        }
+                        AgentEventKind::Click {
+                            x,
+                            y,
+                            button,
+                            count,
+                        } => {
+                            self.kinetic.on_click(*x, *y, *button, *count, now);
+                            self.camera.focus_point(*x as f32, *y as f32, 2.2, now);
+                        }
+                        AgentEventKind::DragStart {
+                            x,
+                            y,
+                            to_x,
+                            to_y,
+                            button,
+                        } => {
+                            self.kinetic
+                                .on_drag_start(*x, *y, *to_x, *to_y, *button, now);
+                            let bx = (*x).min(*to_x) as f32;
+                            let by = (*y).min(*to_y) as f32;
+                            let bw = (*x - *to_x).unsigned_abs().max(40) as f32;
+                            let bh = (*y - *to_y).unsigned_abs().max(40) as f32;
+                            self.camera.focus_region(bx, by, bw, bh, now);
+                        }
+                        AgentEventKind::DragEnd { to, button, .. } => {
+                            self.kinetic.on_drag_end(*to, *button, now);
+                        }
+                        AgentEventKind::Scroll { x, y, dx, dy } => {
+                            self.kinetic.on_scroll(*x, *y, *dx, *dy, now);
+                            self.camera.focus_point(*x as f32, *y as f32, 1.9, now);
+                        }
+                        AgentEventKind::Type { .. } | AgentEventKind::Key { .. } => {
+                            self.kinetic.on_key_activity(false, now);
+                            self.camera
+                                .focus_point(pointer[0] as f32, pointer[1] as f32, 2.0, now);
+                        }
+                        AgentEventKind::Hotkey { .. } => {
+                            self.kinetic.on_key_activity(true, now);
+                        }
+                        AgentEventKind::ScreenChange { changed_box, .. } => {
+                            self.kinetic.on_region(*changed_box, false, now);
+                            self.camera.focus_region(
+                                changed_box[0] as f32,
+                                changed_box[1] as f32,
+                                changed_box[2] as f32,
+                                changed_box[3] as f32,
+                                now,
+                            );
+                        }
+                        AgentEventKind::Popup { delta, rect } => {
+                            if *delta > 0
+                                && let Some(r) = rect
+                            {
+                                self.kinetic.on_region(
+                                    [r.x.max(0) as u32, r.y.max(0) as u32, r.width, r.height],
+                                    true,
+                                    now,
+                                );
+                                self.camera.focus_region(
+                                    r.x as f32,
+                                    r.y as f32,
+                                    r.width as f32,
+                                    r.height as f32,
+                                    now,
+                                );
+                            }
+                        }
+                        AgentEventKind::Resize { width, height } => {
+                            self.src_w = (*width).max(1);
+                            self.src_h = (*height).max(1);
+                            self.camera.set_desktop_size(self.src_w, self.src_h);
+                        }
+                        _ => {}
+                    }
+                }
+                WorkerEvent::Frame {
+                    rgba,
+                    width,
+                    height,
+                    src_width,
+                    src_height,
+                    pointer,
+                    windows,
+                    renderer,
+                    changed_box,
+                } => {
+                    self.src_w = src_width.max(1);
+                    self.src_h = src_height.max(1);
+                    self.pointer = pointer;
+                    self.windows = windows;
+                    self.renderer = renderer;
+                    self.camera.set_desktop_size(self.src_w, self.src_h);
+                    self.kinetic.set_pointer(pointer[0], pointer[1], now);
+                    if let Some(bbox) = changed_box {
+                        self.kinetic.on_region(bbox, false, now);
+                        self.camera.focus_region(
+                            bbox[0] as f32,
+                            bbox[1] as f32,
+                            bbox[2] as f32,
+                            bbox[3] as f32,
+                            now,
+                        );
+                    }
+                    self.frame_times.push_back(now);
+                    pending_frame = Some((rgba, width, height));
+                }
+                WorkerEvent::Disconnected => {
+                    self.status = ConnectionStatus::Standby;
+                    self.texture = None;
+                    self.frame_times.clear();
+                    self.paused = false;
+                }
+            }
+        }
+
+        if let Some((rgba, w, h)) = pending_frame
+            && w > 0
+            && h > 0
+            && rgba.len() == w as usize * h as usize * 4
+        {
+            let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            match self.texture {
+                Some(ref mut tex) => tex.set(image, TextureOptions::LINEAR),
+                None => {
+                    self.texture =
+                        Some(ctx.load_texture("unbox-live-frame", image, TextureOptions::LINEAR));
+                }
+            }
         }
     }
 
-    fn apply_action(&mut self, action: UiAction, now: Instant) {
-        match action {
-            UiAction::SelectSession(idx) => {
-                self.switch_to_session(idx);
-                self.show_picker = false;
-                self.dirty = true;
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, now: Instant) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        ctx.input(|i| {
+            if i.key_pressed(Key::Q) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
             }
-            UiAction::ToggleFollow => {
-                self.follow_enabled = !self.follow_enabled;
-                if let Some(ref mut a) = self.active {
-                    a.camera.set_enabled(self.follow_enabled, now);
-                    let _ = a.client.send_control(&WatchControl {
-                        follow: Some(self.follow_enabled),
-                        ..Default::default()
-                    });
+            if i.key_pressed(Key::Escape) {
+                if self.show_picker {
+                    self.show_picker = false;
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
-                self.sync_stream_resolution();
-                self.dirty = true;
+                return;
             }
-            UiAction::ToggleTrails => {
-                self.trails_enabled = !self.trails_enabled;
-                self.dirty = true;
-            }
-            UiAction::TogglePause => {
-                self.paused = !self.paused;
-                if let Some(ref mut a) = self.active {
-                    let _ = a.client.send_control(&WatchControl {
-                        paused: Some(self.paused),
-                        ..Default::default()
-                    });
-                }
-                self.dirty = true;
-            }
-            UiAction::TogglePicker => {
+            if i.key_pressed(Key::L) {
                 self.show_picker = !self.show_picker;
-                self.picker_cursor = self.active_idx.min(self.sessions.len().saturating_sub(1));
-                self.dirty = true;
+                if let Some(idx) = self.active_session_idx() {
+                    self.picker_cursor = idx;
+                }
             }
-            UiAction::ClosePicker => {
-                self.show_picker = false;
-                self.dirty = true;
+            if self.show_picker {
+                if i.key_pressed(Key::ArrowUp) && !self.sessions.is_empty() {
+                    self.picker_cursor = if self.picker_cursor == 0 {
+                        self.sessions.len() - 1
+                    } else {
+                        self.picker_cursor - 1
+                    };
+                }
+                if i.key_pressed(Key::ArrowDown) && !self.sessions.is_empty() {
+                    self.picker_cursor = (self.picker_cursor + 1) % self.sessions.len();
+                }
+                if i.key_pressed(Key::Enter) && self.picker_cursor < self.sessions.len() {
+                    self.select_session_by_idx(self.picker_cursor);
+                }
             }
-        }
+
+            if i.key_pressed(Key::F) {
+                self.toggle_follow(now);
+            }
+            if i.key_pressed(Key::C) {
+                self.trails_enabled = !self.trails_enabled;
+            }
+            if i.key_pressed(Key::O) {
+                self.hud_enabled = !self.hud_enabled;
+            }
+            if i.key_pressed(Key::P) || i.key_pressed(Key::Space) {
+                self.toggle_pause();
+            }
+            if i.key_pressed(Key::Tab) && self.sessions.len() > 1 {
+                let cur = self.active_session_idx().unwrap_or(0);
+                let next = if i.modifiers.shift {
+                    if cur == 0 {
+                        self.sessions.len() - 1
+                    } else {
+                        cur - 1
+                    }
+                } else {
+                    (cur + 1) % self.sessions.len()
+                };
+                self.select_session_by_idx(next);
+            }
+
+            let num_keys = [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+                Key::Num9,
+            ];
+            for (idx, key) in num_keys.into_iter().enumerate() {
+                if i.key_pressed(key) && idx < self.sessions.len() {
+                    self.select_session_by_idx(idx);
+                }
+            }
+        });
     }
 
-    fn update_title(&mut self) {
-        let title = if let Some(ref stream) = self.active {
-            let label = self
-                .sessions
-                .get(self.active_idx)
-                .map(|r| r.state.display_name())
-                .unwrap_or(&stream.session_id);
-            let mode = if self.follow_enabled {
-                " | Skydive"
-            } else {
-                ""
-            };
-            format!(
-                "UnBox Live | {label} ({}x{}){mode}",
-                stream.src_w, stream.src_h
-            )
-        } else {
-            "UnBox Live | Waiting for session...".to_string()
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let title = match &self.status {
+            ConnectionStatus::Connected(_) => {
+                let label = self
+                    .active_display_name()
+                    .unwrap_or_else(|| "session".into());
+                let mode = if self.follow_enabled {
+                    " | Skydive"
+                } else {
+                    ""
+                };
+                format!("UnBox Live | {label} ({}x{}){mode}", self.src_w, self.src_h)
+            }
+            ConnectionStatus::Connecting(_) => {
+                let label = self
+                    .active_display_name()
+                    .unwrap_or_else(|| "session".into());
+                format!("UnBox Live | Connecting to {label}...")
+            }
+            ConnectionStatus::Standby => "UnBox Live | Waiting for session...".into(),
         };
         if title != self.last_title {
-            if let Some(ref win) = self.window {
-                win.set_title(&title);
-            }
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.last_title = title;
         }
     }
 
-    fn tick_stream_and_animation(&mut self, now: Instant) -> bool {
+    fn render_top_bar(&mut self, ui: &mut Ui, now: Instant) {
+        let fps = self.measured_fps(now);
+        let active_idx = self.active_session_idx();
+
+        let frame = Frame::NONE
+            .fill(BG_TOP_BAR)
+            .inner_margin(Margin::symmetric(10, 6))
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE));
+
+        egui::Panel::top("unbox_top_bar")
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    // 1. Live / Paused / Connecting / Standby pulsing pill
+                    let (status_lbl, status_col, pulse_on) = match &self.status {
+                        ConnectionStatus::Connected(_) if self.paused => {
+                            ("PAUSED", ACCENT_AMBER, true)
+                        }
+                        ConnectionStatus::Connected(_) => (
+                            "LIVE",
+                            ACCENT_CYAN,
+                            (self.started_at.elapsed().as_millis() / 550).is_multiple_of(2),
+                        ),
+                        ConnectionStatus::Connecting(_) => (
+                            "CONNECTING",
+                            ACCENT_SKY,
+                            (self.started_at.elapsed().as_millis() / 350).is_multiple_of(2),
+                        ),
+                        ConnectionStatus::Standby => ("STANDBY", TEXT_DIM, false),
+                    };
+                    if status_pill(ui, status_lbl, status_col, pulse_on)
+                        .on_hover_text("Click or press [p] / [Space] to pause/resume")
+                        .clicked()
+                    {
+                        self.toggle_pause();
+                    }
+
+                    // 2. Session switcher tabs
+                    let mut switch_to: Option<usize> = None;
+                    if self.sessions.len() > 1 {
+                        for (i, reg) in self.sessions.iter().take(9).enumerate() {
+                            let label = format!(
+                                "[{}] {}",
+                                i + 1,
+                                short_session_label(reg.state.display_name())
+                            );
+                            let is_active = active_idx == Some(i);
+                            if toggle_pill(ui, &label, is_active, ACCENT_SKY)
+                                .on_hover_text(format!(
+                                    "{} ({})\n{}",
+                                    reg.state.session_id,
+                                    reg.state.resolution,
+                                    reg.state.paths.base.display()
+                                ))
+                                .clicked()
+                            {
+                                switch_to = Some(i);
+                            }
+                        }
+                    } else if let Some(label) = self.active_display_name() {
+                        ui.label(
+                            RichText::new(short_session_label(&label))
+                                .font(FontId::monospace(12.5))
+                                .color(TEXT_PRIMARY)
+                                .strong(),
+                        );
+                    }
+                    if let Some(idx) = switch_to {
+                        self.select_session_by_idx(idx);
+                    }
+
+                    // 3. Telemetry strip (only when connected)
+                    if matches!(self.status, ConnectionStatus::Connected(_)) {
+                        ui.label(
+                            RichText::new(format!("| {}x{}", self.src_w, self.src_h))
+                                .font(FontId::monospace(12.0))
+                                .color(TEXT_MUTED),
+                        );
+                        let is_gles = self.renderer.eq_ignore_ascii_case("gles");
+                        let (ren_lbl, ren_col) = if is_gles {
+                            ("GLES", ACCENT_SKY)
+                        } else {
+                            ("PIXMAN", ACCENT_AMBER)
+                        };
+                        ui.label(
+                            RichText::new(ren_lbl)
+                                .font(FontId::monospace(12.0))
+                                .color(ren_col)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "| {:>4.1}fps | W:{} | ({},{})",
+                                fps, self.windows, self.pointer[0], self.pointer[1]
+                            ))
+                            .font(FontId::monospace(12.0))
+                            .color(TEXT_BODY),
+                        );
+                    }
+
+                    // 4. Right-aligned quick-toggle pills
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        let sessions_lbl = format!("SESSIONS ({})", self.sessions.len());
+                        if toggle_pill(ui, &sessions_lbl, self.show_picker, ACCENT_SKY)
+                            .on_hover_text("Open session picker [l]")
+                            .clicked()
+                        {
+                            self.show_picker = !self.show_picker;
+                            if let Some(idx) = active_idx {
+                                self.picker_cursor = idx;
+                            }
+                        }
+
+                        if toggle_pill(ui, "HUD", self.hud_enabled, ACCENT_SKY)
+                            .on_hover_text("Toggle action ticker & footer [o]")
+                            .clicked()
+                        {
+                            self.hud_enabled = !self.hud_enabled;
+                        }
+
+                        if toggle_pill(ui, "TRAILS", self.trails_enabled, ACCENT_CYAN)
+                            .on_hover_text("Toggle cursor comet trails & click ripples [c]")
+                            .clicked()
+                        {
+                            self.trails_enabled = !self.trails_enabled;
+                        }
+
+                        let follow_lbl = if self.follow_enabled {
+                            format!("SKY {:.1}x", self.camera.current_zoom())
+                        } else {
+                            "FOLLOW".to_string()
+                        };
+                        if toggle_pill(ui, &follow_lbl, self.follow_enabled, ACCENT_VIOLET)
+                            .on_hover_text("Toggle Skydive spring follow-cam [f]")
+                            .clicked()
+                        {
+                            self.toggle_follow(now);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_bottom_panels(&mut self, ui: &mut Ui) {
+        if !self.hud_enabled {
+            return;
+        }
+
+        // Compact footer bar pinned at the very bottom.
+        let footer_frame = Frame::NONE
+            .fill(BG_FOOTER)
+            .inner_margin(Margin::symmetric(12, 5))
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE));
+        egui::Panel::bottom("unbox_footer_bar")
+            .frame(footer_frame)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let f_state = if self.follow_enabled { "ON" } else { "OFF" };
+                    let c_state = if self.trails_enabled { "ON" } else { "OFF" };
+                    let p_state = if self.paused { "resume" } else { "pause" };
+                    let legend = format!(
+                        "[f] follow:{f_state}   [c] trails:{c_state}   [o] hud   [p/Space] {p_state}   [Tab/1-9] session ({})   [l] picker   [q/Esc] quit",
+                        self.sessions.len()
+                    );
+                    ui.label(
+                        RichText::new(legend)
+                            .font(FontId::monospace(11.5))
+                            .color(TEXT_MUTED),
+                    );
+                });
+            });
+
+        // Resizable scrollable live action ticker above the footer.
+        let ticker_frame = Frame::NONE
+            .fill(BG_TICKER)
+            .inner_margin(Margin::symmetric(12, 6));
+        egui::Panel::bottom("unbox_action_ticker")
+            .resizable(true)
+            .default_size(96.0)
+            .min_size(52.0)
+            .max_size(420.0)
+            .frame(ticker_frame)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("ACTION TICKER ({})", self.ticker.entries().len()))
+                            .font(FontId::monospace(10.5))
+                            .color(TEXT_DIM)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.ticker.is_empty()
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Clear")
+                                            .font(FontId::monospace(10.5))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .fill(BG_PILL)
+                                    .corner_radius(CornerRadius::same(4)),
+                                )
+                                .clicked()
+                        {
+                            self.ticker.clear();
+                        }
+                    });
+                });
+
+                ui.add_space(2.0);
+                ScrollArea::vertical()
+                    .id_salt("action_ticker_scroll")
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.ticker.is_empty() {
+                            ui.label(
+                                RichText::new("waiting for agent actions...")
+                                    .font(FontId::monospace(12.0))
+                                    .color(TEXT_FAINT),
+                            );
+                        } else {
+                            for entry in self.ticker.entries() {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    ui.label(
+                                        RichText::new(&entry.elapsed_label)
+                                            .font(FontId::monospace(12.0))
+                                            .color(TEXT_DIM),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{:<6}", entry.badge))
+                                            .font(FontId::monospace(12.0))
+                                            .color(Color32::from_rgb(
+                                                entry.color[0],
+                                                entry.color[1],
+                                                entry.color[2],
+                                            ))
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(&entry.detail)
+                                            .font(FontId::monospace(12.0))
+                                            .color(TEXT_BODY),
+                                    );
+                                });
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn render_viewport(&mut self, ui: &mut Ui, now: Instant) {
+        let central_frame = Frame::NONE.fill(BG_CANVAS);
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ui, |ui| {
+                let avail = ui.available_rect_before_wrap();
+                let painter = ui.painter_at(avail);
+
+                match &self.status {
+                    ConnectionStatus::Standby => {
+                        paint_standby_screen(
+                            &painter,
+                            avail,
+                            self.started_at,
+                            "Waiting for an UnBox session to start...",
+                            "Run `unbox start` or launch an MCP agent. Press [q] to quit.",
+                        );
+                    }
+                    ConnectionStatus::Connecting(_) => {
+                        let label = self
+                            .active_display_name()
+                            .unwrap_or_else(|| "session".into());
+                        paint_standby_screen(
+                            &painter,
+                            avail,
+                            self.started_at,
+                            &format!("Connecting to {label}..."),
+                            "Live stream will attach automatically as soon as the daemon responds.",
+                        );
+                    }
+                    ConnectionStatus::Connected(_) => {
+                        let viewport = if self.follow_enabled || self.camera.current_zoom() > 1.005
+                        {
+                            self.camera.viewport()
+                        } else {
+                            ViewportRect::full(self.src_w, self.src_h)
+                        };
+
+                        let fit_rect = fit_aspect_rect(avail, viewport.w, viewport.h);
+
+                        if let Some(ref tex) = self.texture {
+                            let sw = self.src_w.max(1) as f32;
+                            let sh = self.src_h.max(1) as f32;
+                            let uv = Rect::from_min_max(
+                                pos2(
+                                    (viewport.x / sw).clamp(0.0, 1.0),
+                                    (viewport.y / sh).clamp(0.0, 1.0),
+                                ),
+                                pos2(
+                                    ((viewport.x + viewport.w) / sw).clamp(0.0, 1.0),
+                                    ((viewport.y + viewport.h) / sh).clamp(0.0, 1.0),
+                                ),
+                            );
+                            painter.image(tex.id(), fit_rect, uv, Color32::WHITE);
+                        } else {
+                            painter.rect_filled(fit_rect, 0.0, Color32::from_rgb(20, 23, 28));
+                            paint_orbital_spinner(&painter, fit_rect.center(), self.started_at);
+                        }
+
+                        self.kinetic
+                            .paint(&painter, fit_rect, viewport, self.trails_enabled, now);
+                    }
+                }
+            });
+    }
+
+    fn render_session_picker(&mut self, ctx: &egui::Context) {
+        if !self.show_picker {
+            return;
+        }
+
+        let active_idx = self.active_session_idx();
+        let mut chosen_idx: Option<usize> = None;
+        let mut close_requested = false;
+
+        let modal_frame = Frame::NONE
+            .fill(BG_MODAL)
+            .corner_radius(CornerRadius::same(10))
+            .stroke(Stroke::new(1.5, ACCENT_SKY))
+            .inner_margin(Margin::same(14));
+
+        let response = Modal::new(Id::unique("unbox_session_picker"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(4, 7, 12, 185))
+            .frame(modal_frame)
+            .show(ctx, |ui| {
+                ui.set_min_width(520.0);
+                ui.set_max_width(820.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Active UnBox Sessions ({})", self.sessions.len()))
+                            .font(FontId::monospace(14.0))
+                            .color(TEXT_PRIMARY)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("X")
+                                        .font(FontId::monospace(12.0))
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .fill(BG_PILL)
+                                .corner_radius(CornerRadius::same(5)),
+                            )
+                            .clicked()
+                        {
+                            close_requested = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                if self.sessions.is_empty() {
+                    ui.label(
+                        RichText::new("No active UnBox sessions found.")
+                            .font(FontId::monospace(12.5))
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    ScrollArea::vertical()
+                        .max_height(360.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (i, reg) in self.sessions.iter().enumerate() {
+                                let is_sel = i == self.picker_cursor;
+                                let is_act = active_idx == Some(i);
+                                let gpu = if reg.state.policy.gpu { "GPU" } else { "CPU" };
+                                let line = format!(
+                                    "[{}] {}   {}   {}   pid:{}   {}",
+                                    i + 1,
+                                    short_session_label(reg.state.display_name()),
+                                    reg.state.resolution,
+                                    gpu,
+                                    reg.state.daemon_pid,
+                                    reg.state.paths.base.display()
+                                );
+
+                                let desired = vec2(ui.available_width(), 30.0);
+                                let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+                                let bg = if is_sel {
+                                    BG_ROW_SELECTED
+                                } else if resp.hovered() {
+                                    BG_ROW_HOVER
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if bg != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                                }
+                                if is_act {
+                                    ui.painter().circle_filled(
+                                        pos2(rect.min.x + 12.0, rect.center().y),
+                                        4.0,
+                                        ACCENT_CYAN,
+                                    );
+                                }
+                                let fg = if is_sel || resp.hovered() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_BODY
+                                };
+                                ui.painter().text(
+                                    pos2(rect.min.x + 24.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    line,
+                                    FontId::monospace(12.5),
+                                    fg,
+                                );
+                                if resp.hovered() {
+                                    self.picker_cursor = i;
+                                }
+                                if resp.clicked() {
+                                    chosen_idx = Some(i);
+                                }
+                            }
+                        });
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "[Up/Down] select   [Click/Enter/1-9] switch   [Esc/l] close   [q] quit",
+                    )
+                    .font(FontId::monospace(11.5))
+                    .color(TEXT_DIM),
+                );
+            });
+
+        if let Some(idx) = chosen_idx {
+            self.select_session_by_idx(idx);
+        } else if close_requested || response.should_close() {
+            self.show_picker = false;
+        }
+    }
+}
+
+impl eframe::App for GuiWatchApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        BG_CANVAS.to_normalized_gamma_f32()
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
 
-        // 1. Periodically refresh host-wide active session list
-        if self.last_discovery.elapsed() >= Duration::from_millis(1200) {
-            self.last_discovery = now;
-            let current_id = self.active.as_ref().map(|a| a.session_id.clone());
-            let new_sessions = session::discover_sessions(&self.extra_bases);
-            if new_sessions != self.sessions {
-                self.sessions = new_sessions;
-                if let Some(ref cid) = current_id {
-                    if let Some(pos) = self
-                        .sessions
-                        .iter()
-                        .position(|s| &s.state.session_id == cid)
-                    {
-                        self.active_idx = pos;
-                    } else {
-                        self.active_idx =
-                            self.active_idx.min(self.sessions.len().saturating_sub(1));
-                    }
-                } else {
-                    self.active_idx = 0;
-                }
-                self.picker_cursor = self
-                    .picker_cursor
-                    .min(self.sessions.len().saturating_sub(1));
-                self.dirty = true;
-            }
-            if self.active.is_none() && !self.sessions.is_empty() {
-                let idx = self
-                    .opts
-                    .session_selector
-                    .as_deref()
-                    .and_then(|sel| select_session_index(&self.sessions, sel))
-                    .unwrap_or(0);
-                self.active_idx = idx;
-                if let Ok(stream) =
-                    ActiveStream::connect(&self.sessions[idx], self.opts.fps, self.follow_enabled)
-                {
-                    self.active = Some(stream);
-                    self.paused = false;
-                    self.dirty = true;
-                }
-            }
-        }
+        self.drain_worker_events(&ctx, now);
+        self.handle_shortcuts(&ctx, now);
 
-        // 2. Drain non-blocking WatchClient messages, skipping stale queued
-        // frames BEFORE base64+JPEG decoding so the watcher never falls behind
-        // into a 100% CPU decode backlog.
-        let mut disconnected = false;
-        if let Some(ref mut stream) = self.active {
-            match stream.client.drain_messages() {
-                Ok(msgs) => {
-                    let mut latest_frame_msg: Option<WatchMessage> = None;
-                    for msg in msgs {
-                        match msg {
-                            WatchMessage::Shutdown => {
-                                disconnected = true;
-                                break;
-                            }
-                            WatchMessage::Frame { .. } | WatchMessage::ShmFrame { .. } => {
-                                latest_frame_msg = Some(msg);
-                            }
-                            other => {
-                                if stream.handle_message(other, now) {
-                                    self.dirty = true;
-                                }
-                            }
-                        }
-                    }
-                    if !disconnected
-                        && let Some(frame_msg) = latest_frame_msg
-                        && stream.handle_message(frame_msg, now)
-                    {
-                        self.dirty = true;
-                    }
-                }
-                Err(_) => {
-                    disconnected = true;
-                }
-            }
-        }
-        if disconnected {
-            self.active = None;
-            self.sessions = session::discover_sessions(&self.extra_bases);
-            if !self.sessions.is_empty() {
-                self.active_idx = self.active_idx.min(self.sessions.len() - 1);
-                if let Ok(stream) = ActiveStream::connect(
-                    &self.sessions[self.active_idx],
-                    self.opts.fps,
-                    self.follow_enabled,
-                ) {
-                    self.active = Some(stream);
-                    self.paused = false;
-                }
-            }
-            self.dirty = true;
-        }
-
-        // 3. Step Skydive camera & kinetic overlays
-        let animating = if let Some(ref mut stream) = self.active {
+        let animating = if matches!(self.status, ConnectionStatus::Connected(_)) {
             if !self.paused {
-                stream.camera.step(dt, now);
-                stream.kinetic.step(dt, now);
+                self.camera.step(dt, now);
+                self.kinetic.step(dt, now);
             }
-            let is_anim =
-                !self.paused && (stream.camera.is_animating(now) || stream.kinetic.is_animating());
-            if is_anim {
-                self.dirty = true;
-            }
-            is_anim
+            !self.paused && (self.camera.is_animating(now) || self.kinetic.is_animating())
         } else {
-            // Animate orbital standby spinner smoothly
-            self.dirty = true;
-            true
+            false
         };
 
-        self.update_title();
-        animating
+        self.sync_window_title(&ctx);
+
+        self.render_top_bar(ui, now);
+        self.render_bottom_panels(ui);
+        self.render_viewport(ui, now);
+        self.render_session_picker(&ctx);
+
+        // Clean repaint pacing without spinning CPU when idle.
+        if animating {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if !matches!(self.status, ConnectionStatus::Connected(_)) || self.texture.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if !self.paused {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 
-    fn render_frame(&mut self) {
-        let Some(ref mut surface) = self.surface else {
-            return;
-        };
-        let w = self.win_w;
-        let h = self.win_h;
-        let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else {
-            return;
-        };
-        if self.surf_size != (w, h) {
-            if surface.resize(nw, nh).is_err() {
-                return;
-            }
-            self.surf_size = (w, h);
+    fn on_exit(&mut self) {
+        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
         }
-        let Ok(mut buffer) = surface.buffer_mut() else {
-            return;
-        };
-
-        let now = Instant::now();
-        let mut canvas = PixelCanvas::new(&mut buffer, w, h);
-        self.hitboxes.clear();
-
-        if let Some(ref mut stream) = self.active {
-            let show_hud = self.hud_enabled && h >= TOP_BAR_H + BOTTOM_HUD_H + 60;
-            let top_y = if show_hud { TOP_BAR_H } else { 0 };
-            let bot_h = if show_hud { BOTTOM_HUD_H } else { 0 };
-            let avail_w = w.max(1);
-            let avail_h = h.saturating_sub(top_y + bot_h).max(1);
-
-            let viewport = if self.follow_enabled || stream.camera.current_zoom() > 1.005 {
-                stream.camera.viewport()
-            } else {
-                ViewportRect::full(stream.src_w, stream.src_h)
-            };
-
-            let aspect = (viewport.w / viewport.h.max(1.0)).clamp(0.25, 4.0);
-            let (fit_w, fit_h) = if avail_w as f32 / avail_h as f32 > aspect {
-                (
-                    ((avail_h as f32 * aspect).round() as u32).clamp(1, avail_w),
-                    avail_h,
-                )
-            } else {
-                (
-                    avail_w,
-                    ((avail_w as f32 / aspect).round() as u32).clamp(1, avail_h),
-                )
-            };
-            let dst_x = ((avail_w - fit_w) / 2) as i32;
-            let dst_y = (top_y + (avail_h - fit_h) / 2) as i32;
-
-            // Only clear letterbox strips (skip wiping ~3.7 MB of pixels that
-            // blit_viewport_rgba immediately overwrites).
-            let bg = [10, 12, 16];
-            if dst_y > top_y as i32 {
-                canvas.fill_rect(0, top_y as i32, w as i32, dst_y - top_y as i32, bg);
-            }
-            let view_bottom = dst_y + fit_h as i32;
-            let bot_y = (h - bot_h) as i32;
-            if view_bottom < bot_y {
-                canvas.fill_rect(0, view_bottom, w as i32, bot_y - view_bottom, bg);
-            }
-            if dst_x > 0 {
-                canvas.fill_rect(0, dst_y, dst_x, fit_h as i32, bg);
-            }
-            let view_right = dst_x + fit_w as i32;
-            if view_right < w as i32 {
-                canvas.fill_rect(view_right, dst_y, w as i32 - view_right, fit_h as i32, bg);
-            }
-
-            if stream.latest_w > 0 && stream.latest_h > 0 && !stream.latest_rgba.is_empty() {
-                let scale_x = stream.latest_w as f32 / stream.src_w.max(1) as f32;
-                let scale_y = stream.latest_h as f32 / stream.src_h.max(1) as f32;
-                let src_vp = ViewportRect {
-                    x: viewport.x * scale_x,
-                    y: viewport.y * scale_y,
-                    w: viewport.w * scale_x,
-                    h: viewport.h * scale_y,
-                };
-                canvas.blit_viewport_rgba(
-                    dst_x,
-                    dst_y,
-                    fit_w,
-                    fit_h,
-                    &stream.latest_rgba,
-                    stream.latest_w,
-                    stream.latest_h,
-                    src_vp,
-                );
-            } else {
-                canvas.fill_rect(dst_x, dst_y, fit_w as i32, fit_h as i32, [20, 23, 28]);
-            }
-
-            stream.kinetic.composite_onto_canvas(
-                &mut canvas,
-                dst_x,
-                dst_y,
-                fit_w,
-                fit_h,
-                viewport,
-                self.trails_enabled,
-                now,
-            );
-
-            if show_hud {
-                let fps = stream.measured_fps(now);
-                let hud_state = GuiHudState {
-                    sessions: &self.sessions,
-                    active_idx: self.active_idx,
-                    session_id: &stream.session_id,
-                    src_w: stream.src_w,
-                    src_h: stream.src_h,
-                    renderer: &stream.renderer,
-                    fps,
-                    windows: stream.windows,
-                    pointer: stream.pointer,
-                    zoom: stream.camera.current_zoom(),
-                    follow_enabled: self.follow_enabled,
-                    trails_enabled: self.trails_enabled,
-                    paused: self.paused,
-                    ticker: &stream.ticker,
-                    started_at: self.started_at,
-                };
-                gui_ui::render_top_bar(&mut canvas, &hud_state, &mut self.hitboxes);
-                gui_ui::render_bottom_hud(&mut canvas, &hud_state);
-            }
-
-            if self.show_picker {
-                self.hitboxes.clear();
-                gui_ui::render_session_picker(
-                    &mut canvas,
-                    &self.sessions,
-                    self.picker_cursor,
-                    self.active_idx,
-                    &mut self.hitboxes,
-                );
-            }
-        } else {
-            canvas.clear([10, 12, 16]);
-            gui_ui::render_waiting_screen(&mut canvas, self.started_at);
-        }
-
-        let _ = buffer.present();
-        self.last_render = Instant::now();
-        self.dirty = false;
     }
 }
 
-impl ApplicationHandler for GuiWatchApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-        let attrs = Window::default_attributes()
-            .with_title("UnBox Live")
-            .with_inner_size(LogicalSize::new(1280.0, 858.0))
-            .with_min_inner_size(LogicalSize::new(640.0, 420.0));
-        let Ok(win) = event_loop.create_window(attrs) else {
-            event_loop.exit();
-            return;
-        };
-        let win = Arc::new(win);
-        let size = win.inner_size();
-        self.win_w = size.width.max(1);
-        self.win_h = size.height.max(1);
+fn apply_unbox_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG_CANVAS;
+    visuals.window_fill = BG_MODAL;
+    visuals.extreme_bg_color = BG_TICKER;
+    visuals.faint_bg_color = BG_PILL;
+    visuals.window_stroke = Stroke::new(1.0, BORDER_CARD);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_BODY);
+    visuals.widgets.inactive.bg_fill = BG_PILL;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_BODY);
+    visuals.widgets.hovered.bg_fill = BG_PILL_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_SKY);
+    visuals.widgets.active.bg_fill = BG_PILL_ACTIVE;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
+    visuals.selection.bg_fill = BG_ROW_SELECTED;
+    visuals.selection.stroke = Stroke::new(1.0, ACCENT_SKY);
+    ctx.set_visuals(visuals);
+}
 
-        let Ok(context) = softbuffer::Context::new(Arc::clone(&win)) else {
-            event_loop.exit();
-            return;
-        };
-        let Ok(surface) = softbuffer::Surface::new(&context, Arc::clone(&win)) else {
-            event_loop.exit();
-            return;
-        };
+fn status_pill(ui: &mut Ui, label: &str, accent: Color32, bright_dot: bool) -> egui::Response {
+    let font = FontId::monospace(12.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, accent);
+    let pad_x = 8.0;
+    let dot_space = 14.0;
+    let desired = vec2(galley.size().x + pad_x * 2.0 + dot_space, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let bg = if resp.hovered() {
+        BG_PILL_HOVER
+    } else {
+        BG_STATUS_PILL
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    let dot_alpha = if bright_dot { 255 } else { 95 };
+    ui.painter().circle_filled(
+        pos2(rect.min.x + 11.0, rect.center().y),
+        4.0,
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), dot_alpha),
+    );
+    ui.painter().galley(
+        pos2(rect.min.x + 21.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        accent,
+    );
+    resp
+}
 
-        self.window = Some(win);
-        self._context = Some(context);
-        self.surface = Some(surface);
-        self.dirty = true;
-        self.update_title();
-        if let Some(ref w) = self.window {
-            w.request_redraw();
-        }
+fn toggle_pill(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui::Response {
+    let font = FontId::monospace(12.0);
+    let galley_measure = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), TEXT_DIM);
+    let desired = vec2(galley_measure.size().x + 16.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let bg = if active {
+        BG_PILL_ACTIVE
+    } else if resp.hovered() {
+        BG_PILL_HOVER
+    } else {
+        BG_PILL
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    if resp.hovered() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, BORDER_CARD),
+            StrokeKind::Inside,
+        );
     }
-
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        let now = Instant::now();
-        match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => {
-                self.win_w = size.width.max(1);
-                self.win_h = size.height.max(1);
-                self.sync_stream_resolution();
-                self.dirty = true;
-                if let Some(ref w) = self.window {
-                    w.request_redraw();
-                }
-            }
-            WindowEvent::ModifiersChanged(mods) => {
-                self.modifiers = mods;
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_pos = (position.x.round() as i32, position.y.round() as i32);
-            }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => {
-                let (mx, my) = self.cursor_pos;
-                if let Some(action) = self
-                    .hitboxes
-                    .iter()
-                    .find(|hb| hb.contains(mx, my))
-                    .map(|hb| hb.action)
-                {
-                    self.apply_action(action, now);
-                }
-            }
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state != ElementState::Pressed {
-                    return;
-                }
-                match event.logical_key {
-                    Key::Named(NamedKey::Escape) => {
-                        if self.show_picker {
-                            self.show_picker = false;
-                            self.dirty = true;
-                        } else {
-                            event_loop.exit();
-                        }
-                    }
-                    Key::Named(NamedKey::Tab) => {
-                        if self.sessions.len() > 1 {
-                            let next = if self.modifiers.state().shift_key() {
-                                if self.active_idx == 0 {
-                                    self.sessions.len() - 1
-                                } else {
-                                    self.active_idx - 1
-                                }
-                            } else {
-                                (self.active_idx + 1) % self.sessions.len()
-                            };
-                            self.switch_to_session(next);
-                        }
-                    }
-                    Key::Named(NamedKey::ArrowUp) if self.show_picker => {
-                        if !self.sessions.is_empty() {
-                            self.picker_cursor = if self.picker_cursor == 0 {
-                                self.sessions.len() - 1
-                            } else {
-                                self.picker_cursor - 1
-                            };
-                            self.dirty = true;
-                        }
-                    }
-                    Key::Named(NamedKey::ArrowDown) if self.show_picker => {
-                        if !self.sessions.is_empty() {
-                            self.picker_cursor = (self.picker_cursor + 1) % self.sessions.len();
-                            self.dirty = true;
-                        }
-                    }
-                    Key::Named(NamedKey::Enter) if self.show_picker => {
-                        if self.picker_cursor < self.sessions.len() {
-                            self.apply_action(UiAction::SelectSession(self.picker_cursor), now);
-                        }
-                    }
-                    Key::Named(NamedKey::Space) => {
-                        self.apply_action(UiAction::TogglePause, now);
-                    }
-                    Key::Character(ref s) => match s.as_str() {
-                        "q" | "Q" => event_loop.exit(),
-                        "f" | "F" => self.apply_action(UiAction::ToggleFollow, now),
-                        "c" | "C" => self.apply_action(UiAction::ToggleTrails, now),
-                        "o" | "O" => {
-                            self.hud_enabled = !self.hud_enabled;
-                            self.dirty = true;
-                        }
-                        "p" | "P" => self.apply_action(UiAction::TogglePause, now),
-                        "l" | "L" => self.apply_action(UiAction::TogglePicker, now),
-                        d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
-                            let digit = d.as_bytes()[0];
-                            if (b'1'..=b'9').contains(&digit) {
-                                let idx = (digit - b'1') as usize;
-                                if idx < self.sessions.len() {
-                                    self.apply_action(UiAction::SelectSession(idx), now);
-                                }
-                            }
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
-            }
-            WindowEvent::RedrawRequested => {
-                self.render_frame();
-            }
-            _ => {}
-        }
+    if active {
+        let bar = Rect::from_min_max(
+            pos2(rect.min.x + 4.0, rect.max.y - 2.5),
+            pos2(rect.max.x - 4.0, rect.max.y - 0.5),
+        );
+        ui.painter().rect_filled(bar, 1.0, accent);
     }
+    let text_col = if active {
+        accent
+    } else if resp.hovered() {
+        TEXT_BODY
+    } else {
+        TEXT_DIM
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        text_col,
+    );
+    resp
+}
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let now = Instant::now();
-        let animating = self.tick_stream_and_animation(now);
+fn fit_aspect_rect(avail: Rect, src_w: f32, src_h: f32) -> Rect {
+    let avail_w = avail.width().max(1.0);
+    let avail_h = avail.height().max(1.0);
+    let aspect = (src_w / src_h.max(1.0)).clamp(0.25, 4.0);
+    let (fit_w, fit_h) = if avail_w / avail_h > aspect {
+        ((avail_h * aspect).clamp(1.0, avail_w), avail_h)
+    } else {
+        (avail_w, (avail_w / aspect).clamp(1.0, avail_h))
+    };
+    Rect::from_center_size(avail.center(), vec2(fit_w, fit_h))
+}
 
-        // Enforce a real frame-pacing deadline BEFORE calling request_redraw():
-        // in winit, calling request_redraw() inside about_to_wait wakes the
-        // loop immediately and ignores WaitUntil, which would otherwise spin
-        // at 100% CPU.
-        let min_interval = if self.active.is_none() {
-            // Smooth 20 FPS orbital spinner on the waiting screen (<1% CPU).
-            Duration::from_millis(50)
-        } else if animating {
-            Duration::from_millis(16)
-        } else {
-            let frame_ms = (1000 / self.opts.fps.clamp(1, 60)) as u64;
-            Duration::from_millis(frame_ms.clamp(16, 40))
-        };
-
-        let next_due = self.last_render + min_interval;
-        if self.dirty {
-            if now >= next_due {
-                if let Some(ref w) = self.window {
-                    w.request_redraw();
-                }
-                event_loop.set_control_flow(ControlFlow::WaitUntil(now + min_interval));
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(next_due));
-            }
-        } else {
-            let poll_wait = if self.active.is_some() {
-                min_interval
-            } else {
-                Duration::from_millis(200)
-            };
-            event_loop.set_control_flow(ControlFlow::WaitUntil(now + poll_wait));
-        }
+fn paint_orbital_spinner(painter: &egui::Painter, center: Pos2, started_at: Instant) {
+    let phase = started_at.elapsed().as_secs_f32() * 3.6;
+    for i in 0..10 {
+        let angle = phase - i as f32 * 0.42;
+        let pt = pos2(center.x + angle.cos() * 26.0, center.y + angle.sin() * 26.0);
+        let life = 1.0 - i as f32 / 10.0;
+        let alpha = (life * life * 240.0) as u8;
+        let r = 2.0 + life * 3.0;
+        painter.circle_filled(
+            pt,
+            r,
+            Color32::from_rgba_unmultiplied(
+                ACCENT_CYAN.r(),
+                ACCENT_CYAN.g(),
+                ACCENT_CYAN.b(),
+                alpha,
+            ),
+        );
     }
+}
+
+fn paint_standby_screen(
+    painter: &egui::Painter,
+    avail: Rect,
+    started_at: Instant,
+    headline: &str,
+    subline: &str,
+) {
+    painter.rect_filled(avail, 0.0, BG_STANDBY);
+    let spinner_center = pos2(avail.center().x, avail.min.y + avail.height() * 0.44);
+    paint_orbital_spinner(painter, spinner_center, started_at);
+    painter.text(
+        pos2(spinner_center.x, spinner_center.y + 52.0),
+        egui::Align2::CENTER_CENTER,
+        headline,
+        FontId::monospace(15.0),
+        ACCENT_CYAN,
+    );
+    painter.text(
+        pos2(spinner_center.x, spinner_center.y + 80.0),
+        egui::Align2::CENTER_CENTER,
+        subline,
+        FontId::monospace(12.5),
+        TEXT_MUTED,
+    );
 }
 
 pub fn has_desktop_display() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 pub fn run_gui_watch(opts: WatchOptions) -> Result<()> {
-    let event_loop = EventLoop::new().context("failed to open desktop display event loop")?;
-    let mut app = GuiWatchApp::new(opts);
-    event_loop
-        .run_app(&mut app)
-        .context("live preview GUI loop failed")?;
+    let native_options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("UnBox Live")
+            .with_app_id("unbox-watch")
+            .with_inner_size([1280.0, 860.0])
+            .with_min_inner_size([640.0, 420.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "UnBox Live",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(GuiWatchApp::new(cc, opts)))),
+    )
+    .map_err(|err| anyhow!("live preview GUI failed: {err}"))?;
     Ok(())
 }

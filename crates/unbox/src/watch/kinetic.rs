@@ -1,60 +1,13 @@
 //! Kinetic visual overlays: fading pointer comet trail, expanding click ripples,
 //! active drag vectors, scroll bursts, changed-region corner glow, and crisp
-//! pointer cursor composited in pure Rust onto the preview framebuffer.
+//! vector pointer cursor rendered via `egui::Painter`.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use image::{Rgba, RgbaImage};
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2};
 
 use super::camera::ViewportRect;
-use super::gui_ui::PixelCanvas;
-
-trait BlendTarget {
-    fn target_size(&self) -> (u32, u32);
-    fn blend_px(&mut self, x: i32, y: i32, rgb: [u8; 3], alpha: u8);
-}
-
-impl BlendTarget for RgbaImage {
-    fn target_size(&self) -> (u32, u32) {
-        (self.width(), self.height())
-    }
-
-    fn blend_px(&mut self, x: i32, y: i32, rgb: [u8; 3], alpha: u8) {
-        if alpha == 0 || x < 0 || y < 0 || x >= self.width() as i32 || y >= self.height() as i32 {
-            return;
-        }
-        let dst = self.get_pixel_mut(x as u32, y as u32);
-        let a = u32::from(alpha);
-        let inv = 255 - a;
-        dst[0] = ((u32::from(rgb[0]) * a + u32::from(dst[0]) * inv) / 255) as u8;
-        dst[1] = ((u32::from(rgb[1]) * a + u32::from(dst[1]) * inv) / 255) as u8;
-        dst[2] = ((u32::from(rgb[2]) * a + u32::from(dst[2]) * inv) / 255) as u8;
-        dst[3] = 255;
-    }
-}
-
-struct ClippedCanvas<'a, 'b> {
-    canvas: &'a mut PixelCanvas<'b>,
-    ox: i32,
-    oy: i32,
-    w: u32,
-    h: u32,
-}
-
-impl BlendTarget for ClippedCanvas<'_, '_> {
-    fn target_size(&self) -> (u32, u32) {
-        (self.w, self.h)
-    }
-
-    #[inline]
-    fn blend_px(&mut self, x: i32, y: i32, rgb: [u8; 3], alpha: u8) {
-        if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
-            return;
-        }
-        self.canvas.blend_px(self.ox + x, self.oy + y, rgb, alpha);
-    }
-}
 
 const MAX_TRAIL_NODES: usize = 48;
 const TRAIL_TTL: Duration = Duration::from_millis(650);
@@ -182,8 +135,6 @@ impl KineticOverlay {
             return;
         }
         let dragging = self.active_drag.is_some();
-        // Insert intermediate breadcrumb points on fast teleports so the comet
-        // tail reads as a continuous kinetic streak instead of disconnected dots.
         if moved > 24.0 {
             let steps = ((moved / 24.0).ceil() as usize).clamp(2, 10);
             for i in 1..steps {
@@ -217,7 +168,6 @@ impl KineticOverlay {
                 max_radius: 40.0 + i as f32 * 10.0,
             });
         }
-        // Subtle crisp inner flash ring on single click
         if waves == 1 {
             self.ripples.push(ClickRipple {
                 x: fx,
@@ -286,9 +236,9 @@ impl KineticOverlay {
             return;
         }
         let color = if is_popup {
-            [168, 85, 247] // vivid violet for popup open
+            [168, 85, 247]
         } else {
-            [0, 229, 255] // electric cyan for changed region
+            [0, 229, 255]
         };
         self.regions.push(RegionPulse {
             rect: [
@@ -311,9 +261,9 @@ impl KineticOverlay {
             return;
         }
         let color = if is_hotkey {
-            [244, 114, 182] // pink/magenta for hotkeys
+            [244, 114, 182]
         } else {
-            [52, 211, 153] // emerald for typing
+            [52, 211, 153]
         };
         self.key_pulses.push(KeyPulse {
             x: self.target_x,
@@ -363,59 +313,32 @@ impl KineticOverlay {
             || !self.key_pulses.is_empty()
     }
 
-    /// Composite active kinetic overlays directly onto an `RgbaImage` (TUI path).
-    pub fn composite_onto(
+    /// Paint crisp vector kinetic overlays clipped cleanly to `canvas_rect`.
+    pub fn paint(
         &self,
-        dst: &mut RgbaImage,
+        painter: &Painter,
+        canvas_rect: Rect,
         viewport: ViewportRect,
         show_trails: bool,
         now: Instant,
     ) {
-        self.composite_into(dst, viewport, show_trails, now);
-    }
-
-    /// Composite active kinetic overlays directly onto a `PixelCanvas` viewport
-    /// rectangle with zero intermediate image allocation (native GUI fast path).
-    #[allow(clippy::too_many_arguments)]
-    pub fn composite_onto_canvas(
-        &self,
-        canvas: &mut PixelCanvas<'_>,
-        dst_x: i32,
-        dst_y: i32,
-        w: u32,
-        h: u32,
-        viewport: ViewportRect,
-        show_trails: bool,
-        now: Instant,
-    ) {
-        let mut clipped = ClippedCanvas {
-            canvas,
-            ox: dst_x,
-            oy: dst_y,
-            w,
-            h,
-        };
-        self.composite_into(&mut clipped, viewport, show_trails, now);
-    }
-
-    fn composite_into<T: BlendTarget>(
-        &self,
-        dst: &mut T,
-        viewport: ViewportRect,
-        show_trails: bool,
-        now: Instant,
-    ) {
-        let (dw, dh) = dst.target_size();
-        let out_w = dw as f32;
-        let out_h = dh as f32;
-        if out_w < 4.0 || out_h < 4.0 || viewport.w <= 0.0 || viewport.h <= 0.0 {
+        if canvas_rect.width() < 4.0
+            || canvas_rect.height() < 4.0
+            || viewport.w <= 0.0
+            || viewport.h <= 0.0
+        {
             return;
         }
-        let sx = out_w / viewport.w;
-        let sy = out_h / viewport.h;
+        let painter = painter.with_clip_rect(canvas_rect);
+        let sx = canvas_rect.width() / viewport.w;
+        let sy = canvas_rect.height() / viewport.h;
         let scale = sx.min(sy);
-        let to_canvas =
-            |dx: f32, dy: f32| -> (f32, f32) { ((dx - viewport.x) * sx, (dy - viewport.y) * sy) };
+        let to_screen = |dx: f32, dy: f32| -> Pos2 {
+            pos2(
+                canvas_rect.min.x + (dx - viewport.x) * sx,
+                canvas_rect.min.y + (dy - viewport.y) * sy,
+            )
+        };
 
         if show_trails {
             // 1. Changed-box / popup corner-bracket glow pulses
@@ -425,36 +348,35 @@ impl KineticOverlay {
                 if !(0.0..1.0).contains(&t) {
                     continue;
                 }
-                let alpha = (1.0 - t).powi(2);
-                let (x0, y0) = to_canvas(reg.rect[0], reg.rect[1]);
-                let (x1, y1) = to_canvas(reg.rect[0] + reg.rect[2], reg.rect[1] + reg.rect[3]);
-                draw_corner_brackets(dst, x0, y0, x1, y1, reg.color, (alpha * 210.0) as u8);
+                let alpha = ((1.0 - t).powi(2) * 215.0) as u8;
+                let p0 = to_screen(reg.rect[0], reg.rect[1]);
+                let p1 = to_screen(reg.rect[0] + reg.rect[2], reg.rect[1] + reg.rect[3]);
+                paint_corner_brackets(&painter, p0, p1, rgba(reg.color, alpha));
             }
 
             // 2. Active drag vector line + ghost destination marker
             if let Some(drag) = self.active_drag {
-                let (fx, fy) = to_canvas(drag.from_x, drag.from_y);
-                let (cx, cy) = to_canvas(self.cursor_x, self.cursor_y);
-                let (tx, ty) = to_canvas(drag.to_x, drag.to_y);
+                let from = to_screen(drag.from_x, drag.from_y);
+                let curr = to_screen(self.cursor_x, self.cursor_y);
+                let dest = to_screen(drag.to_x, drag.to_y);
                 let phase =
-                    (now.saturating_duration_since(drag.started_at).as_secs_f32() * 18.0) % 12.0;
-                draw_dashed_line(dst, fx, fy, cx, cy, [245, 158, 11], 220, phase);
-                draw_ring(
-                    dst,
-                    tx,
-                    ty,
-                    (8.0 * scale).clamp(3.0, 12.0),
-                    [236, 72, 153],
-                    150,
-                    1.3,
+                    (now.saturating_duration_since(drag.started_at).as_secs_f32() * 24.0) % 12.0;
+                paint_dashed_line(
+                    &painter,
+                    from,
+                    curr,
+                    Stroke::new(2.0, rgba([245, 158, 11], 220)),
+                    phase,
                 );
-                draw_disc(
-                    dst,
-                    fx,
-                    fy,
-                    (3.5 * scale).clamp(1.5, 5.0),
-                    [245, 158, 11],
-                    220,
+                painter.circle_stroke(
+                    dest,
+                    (8.0 * scale).clamp(4.0, 14.0),
+                    Stroke::new(1.5, rgba([236, 72, 153], 170)),
+                );
+                painter.circle_filled(
+                    from,
+                    (3.5 * scale).clamp(2.0, 6.0),
+                    rgba([245, 158, 11], 225),
                 );
             }
 
@@ -470,16 +392,18 @@ impl KineticOverlay {
                     }
                     let life = (1.0 - age).powf(1.6);
                     let pos_frac = i as f32 / self.trail.len() as f32;
-                    let (x0, y0) = to_canvas(prev.x, prev.y);
-                    let (x1, y1) = to_canvas(curr.x, curr.y);
-                    let color = if curr.dragging {
+                    let p0 = to_screen(prev.x, prev.y);
+                    let p1 = to_screen(curr.x, curr.y);
+                    let rgb = if curr.dragging {
                         lerp_rgb([236, 72, 153], [251, 191, 36], pos_frac)
                     } else {
                         lerp_rgb([59, 130, 246], [0, 245, 212], pos_frac)
                     };
-                    let radius = ((1.2 + 2.8 * pos_frac) * scale.clamp(0.45, 1.4)).clamp(0.8, 4.5);
-                    let alpha = (life * (65.0 + 170.0 * pos_frac)) as u8;
-                    draw_thick_segment(dst, x0, y0, x1, y1, radius, color, alpha);
+                    let width = ((1.8 + 4.4 * pos_frac) * scale.clamp(0.5, 1.5)).clamp(1.2, 7.0);
+                    let alpha = (life * (65.0 + 175.0 * pos_frac)) as u8;
+                    let col = rgba(rgb, alpha);
+                    painter.line_segment([p0, p1], Stroke::new(width, col));
+                    painter.circle_filled(p1, width * 0.5, col);
                 }
             }
 
@@ -493,22 +417,21 @@ impl KineticOverlay {
                 if !(0.0..1.0).contains(&t) {
                     continue;
                 }
-                // Cubic ease-out expansion, quadratic fade-out
                 let ease = 1.0 - (1.0 - t).powi(3);
-                let radius = (4.0 + ripple.max_radius * ease) * scale.clamp(0.35, 1.8);
+                let radius = (4.0 + ripple.max_radius * ease) * scale.clamp(0.4, 1.8);
                 let alpha = ((1.0 - t).powi(2) * 245.0) as u8;
-                let color = match ripple.button {
-                    1 => [0, 245, 212],  // left: bright cyan-mint
-                    3 => [255, 183, 3],  // right: warm amber
-                    2 => [168, 85, 247], // middle: violet
-                    _ => [96, 165, 250], // extra: sky blue
+                let rgb = match ripple.button {
+                    1 => [0, 245, 212],
+                    3 => [255, 183, 3],
+                    2 => [168, 85, 247],
+                    _ => [96, 165, 250],
                 };
-                let (cx, cy) = to_canvas(ripple.x, ripple.y);
-                let thickness = (2.2 * (1.0 - t * 0.5) * scale.clamp(0.5, 1.5)).max(1.0);
-                draw_ring(dst, cx, cy, radius, color, alpha, thickness);
+                let center = to_screen(ripple.x, ripple.y);
+                let thickness = (2.4 * (1.0 - t * 0.5) * scale.clamp(0.6, 1.5)).max(1.1);
+                painter.circle_stroke(center, radius, Stroke::new(thickness, rgba(rgb, alpha)));
                 if t < 0.25 {
                     let flash_alpha = ((1.0 - t / 0.25) * 110.0) as u8;
-                    draw_disc(dst, cx, cy, (radius * 0.45).max(1.5), color, flash_alpha);
+                    painter.circle_filled(center, (radius * 0.45).max(2.0), rgba(rgb, flash_alpha));
                 }
             }
 
@@ -519,20 +442,17 @@ impl KineticOverlay {
                 if !(0.0..1.0).contains(&t) {
                     continue;
                 }
-                let (cx, cy) = to_canvas(scroll.x, scroll.y);
-                let drift = (6.0 + 26.0 * t) * scale.clamp(0.4, 1.6);
-                let vx = (scroll.dx as f32).signum();
-                let vy = (scroll.dy as f32).signum();
-                let px = cx + vx * drift;
-                let py = cy + vy * drift;
+                let origin = to_screen(scroll.x, scroll.y);
+                let drift = (6.0 + 26.0 * t) * scale.clamp(0.45, 1.6);
+                let pt = pos2(
+                    origin.x + (scroll.dx as f32).signum() * drift,
+                    origin.y + (scroll.dy as f32).signum() * drift,
+                );
                 let alpha = ((1.0 - t).powi(2) * 235.0) as u8;
-                draw_disc(
-                    dst,
-                    px,
-                    py,
-                    (3.2 * scale).clamp(1.2, 4.5),
-                    [56, 189, 248],
-                    alpha,
+                painter.circle_filled(
+                    pt,
+                    (3.4 * scale).clamp(1.8, 5.0),
+                    rgba([56, 189, 248], alpha),
                 );
             }
 
@@ -543,21 +463,17 @@ impl KineticOverlay {
                 if !(0.0..1.0).contains(&t) {
                     continue;
                 }
-                let (cx, cy) = to_canvas(kp.x, kp.y);
-                let radius = (8.0 + 18.0 * t) * scale.clamp(0.35, 1.6);
-                let alpha = ((1.0 - t).powi(2) * 190.0) as u8;
-                draw_ring(dst, cx, cy, radius, kp.color, alpha, 1.3);
+                let center = to_screen(kp.x, kp.y);
+                let radius = (8.0 + 18.0 * t) * scale.clamp(0.4, 1.6);
+                let alpha = ((1.0 - t).powi(2) * 195.0) as u8;
+                painter.circle_stroke(center, radius, Stroke::new(1.5, rgba(kp.color, alpha)));
             }
         }
 
-        // 7. Crisp live cursor arrow (or high-contrast reticle on small half-block canvases)
+        // 7. Crisp vector cursor arrow with cyan hotspot tip
         if self.initialized {
-            let (cx, cy) = to_canvas(self.cursor_x, self.cursor_y);
-            if dw >= 240 && dh >= 140 {
-                draw_cursor_arrow(dst, cx.round() as i32, cy.round() as i32);
-            } else {
-                draw_compact_cursor(dst, cx.round() as i32, cy.round() as i32);
-            }
+            let tip = to_screen(self.cursor_x, self.cursor_y);
+            paint_cursor_arrow(&painter, tip);
         }
     }
 
@@ -569,6 +485,11 @@ impl KineticOverlay {
     }
 }
 
+#[inline]
+fn rgba(rgb: [u8; 3], alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], alpha)
+}
+
 fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
     [
@@ -578,187 +499,89 @@ fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     ]
 }
 
-fn draw_disc<T: BlendTarget>(img: &mut T, cx: f32, cy: f32, radius: f32, rgb: [u8; 3], alpha: u8) {
-    let r_ceil = radius.ceil() as i32 + 1;
-    let ix = cx.round() as i32;
-    let iy = cy.round() as i32;
-    for dy in -r_ceil..=r_ceil {
-        for dx in -r_ceil..=r_ceil {
-            let px = (ix + dx) as f32;
-            let py = (iy + dy) as f32;
-            let d = (px - cx).hypot(py - cy);
-            if d <= radius + 0.8 {
-                let cov = (radius + 0.8 - d).clamp(0.0, 1.0);
-                img.blend_px(ix + dx, iy + dy, rgb, (alpha as f32 * cov) as u8);
-            }
-        }
-    }
+fn paint_corner_brackets(painter: &Painter, p0: Pos2, p1: Pos2, color: Color32) {
+    let w = (p1.x - p0.x).max(1.0);
+    let h = (p1.y - p0.y).max(1.0);
+    let arm = (w.min(h) * 0.25).clamp(5.0, 20.0).min(w).min(h);
+    let stroke = Stroke::new(2.0, color);
+
+    // Top-left
+    painter.line_segment([p0, pos2(p0.x + arm, p0.y)], stroke);
+    painter.line_segment([p0, pos2(p0.x, p0.y + arm)], stroke);
+    // Top-right
+    painter.line_segment([pos2(p1.x, p0.y), pos2(p1.x - arm, p0.y)], stroke);
+    painter.line_segment([pos2(p1.x, p0.y), pos2(p1.x, p0.y + arm)], stroke);
+    // Bottom-left
+    painter.line_segment([pos2(p0.x, p1.y), pos2(p0.x + arm, p1.y)], stroke);
+    painter.line_segment([pos2(p0.x, p1.y), pos2(p0.x, p1.y - arm)], stroke);
+    // Bottom-right
+    painter.line_segment([p1, pos2(p1.x - arm, p1.y)], stroke);
+    painter.line_segment([p1, pos2(p1.x, p1.y - arm)], stroke);
 }
 
-fn draw_ring<T: BlendTarget>(
-    img: &mut T,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    rgb: [u8; 3],
-    alpha: u8,
-    thickness: f32,
-) {
-    let (tw, th) = img.target_size();
-    let half_t = (thickness * 0.5).max(0.5);
-    let outer = (radius + half_t + 1.0).ceil() as i32;
-    let ix = cx.round() as i32;
-    let iy = cy.round() as i32;
-    for dy in -outer..=outer {
-        let y = iy + dy;
-        if y < 0 || y >= th as i32 {
-            continue;
-        }
-        for dx in -outer..=outer {
-            let x = ix + dx;
-            if x < 0 || x >= tw as i32 {
-                continue;
-            }
-            let d = (x as f32 - cx).hypot(y as f32 - cy);
-            let dist_to_ring = (d - radius).abs();
-            if dist_to_ring <= half_t + 0.8 {
-                let cov = (half_t + 0.8 - dist_to_ring).clamp(0.0, 1.0);
-                img.blend_px(x, y, rgb, (alpha as f32 * cov) as u8);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_thick_segment<T: BlendTarget>(
-    img: &mut T,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    radius: f32,
-    rgb: [u8; 3],
-    alpha: u8,
-) {
-    let dist = (x1 - x0).hypot(y1 - y0);
-    let steps = (dist / (radius * 0.6).max(0.8)).ceil().max(1.0) as usize;
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let x = x0 + (x1 - x0) * t;
-        let y = y0 + (y1 - y0) * t;
-        draw_disc(img, x, y, radius, rgb, alpha);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_dashed_line<T: BlendTarget>(
-    img: &mut T,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    rgb: [u8; 3],
-    alpha: u8,
-    phase: f32,
-) {
-    let dist = (x1 - x0).hypot(y1 - y0);
+fn paint_dashed_line(painter: &Painter, from: Pos2, to: Pos2, stroke: Stroke, phase: f32) {
+    let delta = to - from;
+    let dist = delta.length();
     if dist < 1.0 {
         return;
     }
-    let steps = dist.ceil() as usize;
-    for i in 0..=steps {
-        let pos = (i as f32 + phase) % 12.0;
-        if pos > 7.0 {
-            continue;
+    let dir = delta / dist;
+    let dash = 7.0;
+    let period = 12.0;
+    let mut pos = -(phase % period);
+    while pos < dist {
+        let a = pos.max(0.0);
+        let b = (pos + dash).min(dist);
+        if b > a {
+            painter.line_segment([from + dir * a, from + dir * b], stroke);
         }
-        let t = i as f32 / steps as f32;
-        let x = (x0 + (x1 - x0) * t).round() as i32;
-        let y = (y0 + (y1 - y0) * t).round() as i32;
-        img.blend_px(x, y, rgb, alpha);
-        img.blend_px(x + 1, y, rgb, alpha / 2);
-        img.blend_px(x, y + 1, rgb, alpha / 2);
+        pos += period;
     }
 }
 
-fn draw_corner_brackets<T: BlendTarget>(
-    img: &mut T,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    rgb: [u8; 3],
-    alpha: u8,
-) {
-    let ix0 = x0.round() as i32;
-    let iy0 = y0.round() as i32;
-    let ix1 = x1.round() as i32;
-    let iy1 = y1.round() as i32;
-    let w = (ix1 - ix0).max(1);
-    let h = (iy1 - iy0).max(1);
-    let arm = ((w.min(h) / 4).clamp(4, 18)).min(w).min(h);
+fn paint_cursor_arrow(painter: &Painter, tip: Pos2) {
+    let outline = Stroke::new(1.5, Color32::from_rgb(10, 14, 22));
+    // Split the concave arrow into two convex triangles for clean GPU rasterization.
+    let p_tip = tip;
+    let p_left = pos2(tip.x, tip.y + 15.0);
+    let p_notch = pos2(tip.x + 4.2, tip.y + 11.2);
+    let p_right = pos2(tip.x + 10.5, tip.y + 10.5);
+    let p_tail_l = pos2(tip.x + 6.8, tip.y + 16.5);
+    let p_tail_r = pos2(tip.x + 9.2, tip.y + 15.5);
 
-    for d in 0..=arm {
-        // Top-left
-        img.blend_px(ix0 + d, iy0, rgb, alpha);
-        img.blend_px(ix0, iy0 + d, rgb, alpha);
-        // Top-right
-        img.blend_px(ix1 - d, iy0, rgb, alpha);
-        img.blend_px(ix1, iy0 + d, rgb, alpha);
-        // Bottom-left
-        img.blend_px(ix0 + d, iy1, rgb, alpha);
-        img.blend_px(ix0, iy1 - d, rgb, alpha);
-        // Bottom-right
-        img.blend_px(ix1 - d, iy1, rgb, alpha);
-        img.blend_px(ix1, iy1 - d, rgb, alpha);
+    painter.add(Shape::convex_polygon(
+        vec![p_tip, p_left, p_notch],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![p_tip, p_notch, p_right],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![p_notch, p_tail_l, p_tail_r, pos2(tip.x + 6.5, tip.y + 10.8)],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+
+    // Crisp perimeter outline
+    let border = [
+        p_tip,
+        p_left,
+        p_notch,
+        p_tail_l,
+        p_tail_r,
+        pos2(tip.x + 6.5, tip.y + 10.8),
+        p_right,
+        p_tip,
+    ];
+    for seg in border.windows(2) {
+        painter.line_segment([seg[0], seg[1]], outline);
     }
-}
 
-const CURSOR_ARROW: &[&[u8]] = &[
-    &[3, 1],
-    &[1, 2, 1],
-    &[1, 2, 2, 1],
-    &[1, 2, 2, 2, 1],
-    &[1, 2, 2, 2, 2, 1],
-    &[1, 2, 2, 2, 2, 2, 1],
-    &[1, 2, 2, 2, 2, 2, 2, 1],
-    &[1, 2, 2, 2, 2, 2, 2, 2, 1],
-    &[1, 2, 2, 2, 2, 2, 2, 2, 2, 1],
-    &[1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1],
-    &[1, 2, 2, 1, 2, 2, 1],
-    &[1, 2, 1, 0, 1, 2, 2, 1],
-    &[1, 1, 0, 0, 1, 2, 2, 1],
-    &[1, 0, 0, 0, 0, 1, 2, 2, 1],
-    &[0, 0, 0, 0, 0, 1, 2, 2, 1],
-    &[0, 0, 0, 0, 0, 0, 1, 1],
-];
-
-fn draw_cursor_arrow<T: BlendTarget>(img: &mut T, px: i32, py: i32) {
-    for (dy, row) in CURSOR_ARROW.iter().enumerate() {
-        for (dx, &kind) in row.iter().enumerate() {
-            let color = match kind {
-                1 => Rgba([10, 14, 22, 255]),
-                2 => Rgba([255, 255, 255, 255]),
-                3 => Rgba([0, 245, 212, 255]),
-                _ => continue,
-            };
-            img.blend_px(
-                px + dx as i32,
-                py + dy as i32,
-                [color[0], color[1], color[2]],
-                color[3],
-            );
-        }
-    }
-}
-
-fn draw_compact_cursor<T: BlendTarget>(img: &mut T, px: i32, py: i32) {
-    // High-contrast 3px reticle + bright cyan hotspot for lower-res half-block canvases
-    for &(dx, dy) in &[(-1, 0), (1, 0), (0, -1), (0, 1)] {
-        img.blend_px(px + dx, py + dy, [12, 16, 24], 220);
-    }
-    img.blend_px(px, py, [0, 245, 212], 255);
-    img.blend_px(px + 1, py + 1, [255, 255, 255], 235);
-    img.blend_px(px + 1, py + 2, [255, 255, 255], 190);
+    // Bright cyan-mint hotspot dot at tip
+    painter.circle_filled(p_tip, 1.8, Color32::from_rgb(0, 245, 212));
 }
 
 #[cfg(test)]
@@ -766,7 +589,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kinetic_overlay_renders_trail_ripples_and_cursor() {
+    fn kinetic_overlay_tracks_trails_ripples_and_settles_to_idle() {
         let t0 = Instant::now();
         let mut overlay = KineticOverlay::new();
         overlay.reset([20, 20]);
@@ -776,25 +599,6 @@ mod tests {
         overlay.step(0.05, t0 + Duration::from_millis(80));
         assert!(overlay.is_animating());
 
-        let mut img = RgbaImage::from_pixel(320, 200, Rgba([16, 18, 24, 255]));
-        overlay.composite_onto(
-            &mut img,
-            ViewportRect::full(320, 200),
-            true,
-            t0 + Duration::from_millis(80),
-        );
-
-        // Verify pixels changed due to comet trail, click ripple, corner brackets, and cursor
-        let changed = img
-            .pixels()
-            .filter(|p| p.0[0] != 16 || p.0[1] != 18 || p.0[2] != 24)
-            .count();
-        assert!(
-            changed > 40,
-            "expected rich kinetic overlay pixels, got {changed}"
-        );
-
-        // After TTL expires, animations settle to idle
         let t_later = t0 + Duration::from_secs(2);
         for _ in 0..30 {
             overlay.step(0.05, t_later);
