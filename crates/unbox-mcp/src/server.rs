@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use base64::Engine as _;
 use serde_json::{Value, json};
+use unbox_compositor::capture;
 use unbox_core::{Resolution, SandboxPolicy};
 
 use crate::handlers::{self, Context};
@@ -24,7 +26,7 @@ Workflow (bias toward fast, batched execution and minimal turns):
 2. Launch GUI apps: exec {session: \"...\", command: \"...\", background: true, wait_window_ms: 10000}, then windows {session: \"...\", action: \"maximize\"} (window defaults to the focused window). wait_window_ms waits until the app paints its first non-blank frame.
    - Launch apps by command name, executable path, or packaged Linux app ID (packaged runtimes are handled automatically inside the sandbox). Because UnBox already enforces kernel namespaces, Landlock, and seccomp, binaries with an internal SUID/userns sandbox need their inner sandbox disabled via their standard flag (e.g. --no-sandbox) to start inside UnBox.
 3. Fast observation & targeting (avoid taking a full screenshot after every single click):
-   - Every screenshot automatically flushes pending Wayland frame callbacks and settles recent post-input commits (reporting frame_age_ms), saves under the session shots dir, and returns its host path in meta.path (pass save_name for a custom filename; ending in .png auto-selects PNG when format is omitted). To keep images compact and avoid harness offloading, prefer after: \"thumbnail\" (0.5x JPEG) or after: \"changed_crop\" or screenshot {scale: 0.5, quality: 70, grid: 100} (labeled screen-aligned grids work at any scale, including thumbnails).
+   - Every screenshot automatically flushes pending Wayland frame callbacks and settles recent post-input commits (reporting frame_age_ms), saves under the session shots dir, and returns its host path in meta.path (pass save_name for a custom filename; ending in .png auto-selects PNG when format is omitted). To keep images compact and avoid harness offloading, prefer after: \"thumbnail\" (0.5x JPEG) or after: \"changed_crop\" or screenshot {scale: 0.5, quality: 70, grid: 100} (labeled screen-aligned grids work at any scale, including thumbnails). If your host offloads an MCP image block, always read path / shot_path from the JSON metadata directly (never an offloaded media_* path). When inline_preview: true is present, the inline image is a compact preview and path / shot_path holds the full-resolution capture.
    - Every screenshot draws the live pointer cursor with translucent cyan full-screen alignment hairlines and edge coordinate badges by default (pass cursor: false for a raw capture) and reports pointer: [x, y]. When a client holds a Wayland pointer lock (pointer_constraint: \"locked\"), UnBox automatically suppresses the frozen compositor crosshair so you can read the client's own cursor and move/click with relative dx/dy deltas directly.
    - Use screenshot {grid: 100} (or scale: 0.5, grid: 100) for full-screen orientation, and screenshot {region: [x, y, w, h], grid: 50} (or grid: 50 on after: \"changed_crop\") for dense UI panels.
    - Use screenshot {mark: \"last\"} to inspect where your last click landed, screenshot {sample: [[x, y]], no_image: true} for fast exact RGB hex checks without transferring an image, and screenshot {if_changed: true} to skip encoding/saving when nothing changed.
@@ -37,10 +39,27 @@ Workflow (bias toward fast, batched execution and minimal turns):
    - Use windows {action: \"list\"} to inspect both toplevel windows and live popup menu/tooltip bounds.
 5. Files & cleanup: files supports UTF-8 and base64 binary payloads up to 10 MiB (/sandbox/in and /sandbox/out). Always call session {action: \"stop\", session: \"...\"} when finished (saved screenshots under shots/ and exported files under out/ remain readable after stopping).";
 
+/// Controls how MCP tool responses attach inline base64 `image` blocks.
+///
+/// Full-resolution captures are still auto-saved to disk (`path` / `shot_path`)
+/// regardless of this policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InlineImagePolicy {
+    /// Attach full encoded image blocks with no size cap (default).
+    #[default]
+    Unlimited,
+    /// Omit inline `image` blocks and return JSON metadata (`path`/`shot_path`) only.
+    Disabled,
+    /// Cap inline `image` blocks to at most `N` decoded bytes by generating a
+    /// compact JPEG preview when needed while preserving the full capture on disk.
+    MaxBytes(usize),
+}
+
 struct ServerState {
     sessions: SessionManager,
     default_resolution: Resolution,
     default_policy: SandboxPolicy,
+    inline_images: InlineImagePolicy,
 }
 
 pub struct Server {
@@ -53,11 +72,26 @@ impl Server {
         default_resolution: Resolution,
         default_policy: SandboxPolicy,
     ) -> Self {
+        Self::with_inline_images(
+            base,
+            default_resolution,
+            default_policy,
+            InlineImagePolicy::Unlimited,
+        )
+    }
+
+    pub fn with_inline_images(
+        base: PathBuf,
+        default_resolution: Resolution,
+        default_policy: SandboxPolicy,
+        inline_images: InlineImagePolicy,
+    ) -> Self {
         Self {
             state: Arc::new(ServerState {
                 sessions: SessionManager::new(base),
                 default_resolution,
                 default_policy,
+                inline_images,
             }),
         }
     }
@@ -230,9 +264,11 @@ fn handle_request_inner(state: &ServerState, req: Request) -> Option<Response> {
             };
             match handlers::dispatch(&ctx, name, &args) {
                 Ok(output) => {
-                    let text = serde_json::to_string(&output.text).unwrap_or_default();
+                    let (text_val, image_block) =
+                        apply_inline_image_policy(output.text, output.image, state.inline_images);
+                    let text = serde_json::to_string(&text_val).unwrap_or_default();
                     let mut content = vec![json!({"type": "text", "text": text})];
-                    if let Some((data, mime)) = output.image {
+                    if let Some((data, mime)) = image_block {
                         content.push(json!({
                             "type": "image",
                             "data": data,
@@ -258,6 +294,50 @@ fn handle_request_inner(state: &ServerState, req: Request) -> Option<Response> {
             -32601,
             format!("method not found: {other}"),
         )),
+    }
+}
+
+fn apply_inline_image_policy(
+    mut meta: Value,
+    image: Option<(String, String)>,
+    policy: InlineImagePolicy,
+) -> (Value, Option<(String, String)>) {
+    let Some((data_b64, mime)) = image else {
+        return (meta, None);
+    };
+    match policy {
+        InlineImagePolicy::Unlimited => (meta, Some((data_b64, mime))),
+        InlineImagePolicy::Disabled => {
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("inline_omitted".into(), json!(true));
+            }
+            (meta, None)
+        }
+        InlineImagePolicy::MaxBytes(limit) => {
+            let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&data_b64) else {
+                return (meta, Some((data_b64, mime)));
+            };
+            if raw.len() <= limit {
+                return (meta, Some((data_b64, mime)));
+            }
+            match capture::encode_inline_preview_jpeg(&raw, limit) {
+                Some(preview) => {
+                    let preview_len = preview.len();
+                    let preview_b64 = base64::engine::general_purpose::STANDARD.encode(&preview);
+                    if let Some(obj) = meta.as_object_mut() {
+                        obj.insert("inline_preview".into(), json!(true));
+                        obj.insert("inline_bytes".into(), json!(preview_len));
+                    }
+                    (meta, Some((preview_b64, "image/jpeg".into())))
+                }
+                None => {
+                    if let Some(obj) = meta.as_object_mut() {
+                        obj.insert("inline_omitted".into(), json!(true));
+                    }
+                    (meta, None)
+                }
+            }
+        }
     }
 }
 
@@ -326,5 +406,48 @@ mod tests {
             assert!(resp.error.is_none(), "{method} should succeed");
             assert!(resp.result.is_some());
         }
+    }
+
+    #[test]
+    fn inline_image_policy_disabled_and_max_bytes_preserve_meta() {
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(
+            unbox_compositor::capture::process_rgba(
+                vec![80u8; 4 * 320 * 180],
+                320,
+                180,
+                None,
+                1.0,
+                unbox_core::ImageFormat::Png,
+                80,
+                50,
+                None,
+                None,
+            )
+            .unwrap()
+            .bytes,
+        );
+
+        let (meta_disabled, img_disabled) = apply_inline_image_policy(
+            json!({"path": "/tmp/shot-0001.png"}),
+            Some((png_b64.clone(), "image/png".into())),
+            InlineImagePolicy::Disabled,
+        );
+        assert!(img_disabled.is_none());
+        assert_eq!(meta_disabled["inline_omitted"], true);
+        assert_eq!(meta_disabled["path"], "/tmp/shot-0001.png");
+
+        let (meta_capped, img_capped) = apply_inline_image_policy(
+            json!({"path": "/tmp/shot-0001.png"}),
+            Some((png_b64, "image/png".into())),
+            InlineImagePolicy::MaxBytes(4096),
+        );
+        let (b64, mime) = img_capped.expect("preview image should be attached");
+        assert_eq!(mime, "image/jpeg");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert!(raw.len() <= 4096);
+        assert_eq!(meta_capped["inline_preview"], true);
+        assert_eq!(meta_capped["inline_bytes"], raw.len());
     }
 }

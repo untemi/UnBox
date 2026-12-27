@@ -15,8 +15,13 @@ isolated sessions over a single shared MCP process).
 - Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`,
   `tools/call`.
 - Tool success returns `content` with one JSON text block and, for screenshots
-  (unless `no_image: true`) or `click`/`type` with `after` enabled, one base64
-  `image` block.
+  (unless `no_image: true`) or `click`/`type`/`wait` with `after` enabled, one
+  base64 `image` block. For MCP hosts with small inline media limits, `unbox mcp`
+  accepts `--max-inline-bytes <BYTES>` (re-encodes oversized inline images into
+  a compact JPEG preview fitting under `<BYTES>` while still saving the full
+  requested capture at `path` / `shot_path`, setting `inline_preview: true` and
+  `inline_bytes`) or `--no-inline-images` (saves to `path` / `shot_path` and
+  returns JSON metadata only, setting `inline_omitted: true`).
 - Tool errors return `isError: true` with a prefixed text message
   (`invalid_args:`, `no_session:`, `window_not_found:`, `timed_out:`,
   `no_change:`, `assertion_failed:`, `sandbox_error:`, `protocol_error:`,

@@ -15,7 +15,7 @@ use unbox_core::{
     AccessPromptSpec, DaemonRequest, DaemonResponse, ENV_PROMPT_SPEC, ImageFormat, MountMode,
     MountSpec, Resolution, SandboxPolicy, WindowOp,
 };
-use unbox_mcp::Server;
+use unbox_mcp::{InlineImagePolicy, Server};
 use unbox_sandbox::{ENV_SPEC, LaunchSpec, landlock_policy, ns, seccomp};
 use watch::WatchOptions;
 
@@ -207,7 +207,18 @@ enum Command {
     Doctor,
 
     /// Start the stdio MCP JSON-RPC 2.0 server with the given fixed security policy.
-    Mcp(PolicyArgs),
+    Mcp {
+        #[command(flatten)]
+        policy: PolicyArgs,
+
+        /// Cap inline MCP image blocks to at most N bytes via a compact JPEG preview (full capture still saved at meta.path).
+        #[arg(long, value_name = "BYTES", conflicts_with = "no_inline_images")]
+        max_inline_bytes: Option<usize>,
+
+        /// Never attach inline base64 image blocks to MCP tool responses (always save to meta.path and return JSON metadata only).
+        #[arg(long, conflicts_with = "max_inline_bytes")]
+        no_inline_images: bool,
+    },
 
     #[command(hide = true, name = "internal-daemon")]
     InternalDaemon,
@@ -340,9 +351,20 @@ fn main() -> Result<()> {
             })?;
         }
         Command::Doctor => run_doctor()?,
-        Command::Mcp(args) => {
+        Command::Mcp {
+            policy: args,
+            max_inline_bytes,
+            no_inline_images,
+        } => {
             let policy = args.to_policy()?;
-            let mut server = Server::new(base, args.res, policy);
+            let inline_images = if no_inline_images {
+                InlineImagePolicy::Disabled
+            } else if let Some(limit) = max_inline_bytes.filter(|&n| n > 0) {
+                InlineImagePolicy::MaxBytes(limit)
+            } else {
+                InlineImagePolicy::Unlimited
+            };
+            let mut server = Server::with_inline_images(base, args.res, policy, inline_images);
             server.run_stdio()?;
         }
         Command::InternalDaemon => {

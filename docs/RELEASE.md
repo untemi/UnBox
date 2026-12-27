@@ -5,6 +5,15 @@
 Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
 agent runs:
 
+- **Configurable MCP inline image budget (`--max-inline-bytes` /
+  `--no-inline-images`)**: `unbox mcp` now supports `--max-inline-bytes <BYTES>`
+  (automatically re-encoding oversized inline MCP image blocks into a compact
+  JPEG preview under the host's inline media cap while keeping the full
+  requested capture saved on disk at `path` / `shot_path`, annotated with
+  `inline_preview: true` and `inline_bytes`) and `--no-inline-images` (saving
+  to `path` / `shot_path` and returning JSON metadata only), plus updated MCP
+  `instructions` directing agents to read `path` / `shot_path` directly if a
+  host offloads MCP image blocks.
 - **Flatpak XDG data mapping, background exec diagnostics, and persistent
   auto-shot numbering**:
   - `flatpak::apply_env` now sets `FLATPAK_ID`, `XDG_DATA_DIRS=/app/share:/usr/share`,

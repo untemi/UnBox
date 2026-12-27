@@ -8,4 +8,4 @@ pub mod server;
 pub mod sessions;
 pub mod tools;
 
-pub use server::Server;
+pub use server::{InlineImagePolicy, Server};

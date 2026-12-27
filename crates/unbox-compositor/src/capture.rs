@@ -603,6 +603,57 @@ fn draw_mark(img: &mut RgbaImage, cx: i32, cy: i32) {
     );
 }
 
+/// Re-encode an already-encoded PNG/JPEG image into a compact JPEG preview that
+/// fits strictly within `max_bytes` (for MCP hosts with small inline media caps),
+/// leaving the full-resolution file saved on disk untouched.
+///
+/// Returns `None` if decoding fails or even the smallest preview exceeds `max_bytes`.
+pub fn encode_inline_preview_jpeg(raw_image_bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if max_bytes < 512 {
+        return None;
+    }
+    if raw_image_bytes.len() <= max_bytes {
+        return Some(raw_image_bytes.to_vec());
+    }
+    let decoded = image::load_from_memory(raw_image_bytes).ok()?;
+    let rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    // Step smoothly down quality and scale until the JPEG fits inside `max_bytes`.
+    const CANDIDATES: &[(f32, u8)] = &[
+        (1.0, 60),
+        (0.75, 55),
+        (0.6, 50),
+        (0.5, 45),
+        (0.4, 42),
+        (0.33, 38),
+        (0.25, 34),
+        (0.2, 28),
+        (0.15, 22),
+    ];
+
+    for &(scale, quality) in CANDIDATES {
+        let tw = ((w as f32 * scale).round() as u32).max(64).min(w);
+        let th = ((h as f32 * scale).round() as u32).max(36).min(h);
+        let resized;
+        let target = if tw == w && th == h {
+            &rgba
+        } else {
+            resized = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
+            &resized
+        };
+        if let Ok(bytes) = encode(target, ImageFormat::Jpeg, quality)
+            && bytes.len() <= max_bytes
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
 /// Tiny built-in 3x5 bitmap font for digits and `,` (zero font dependencies).
 fn glyph(ch: char) -> [u8; 5] {
     match ch {
@@ -790,5 +841,23 @@ mod tests {
             enc.sha256, plain.sha256,
             "grid and mark overlays must render onto scaled output"
         );
+    }
+
+    #[test]
+    fn inline_preview_jpeg_shrinks_large_capture_under_byte_cap() {
+        let mut img = RgbaImage::new(640, 360);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let r = ((x * 7 + y * 13) % 256) as u8;
+            let g = (((x * 11) ^ (y * 5)) % 256) as u8;
+            let b = ((x * 3 + y * 17) % 256) as u8;
+            *px = Rgba([r, g, b, 255]);
+        }
+        let full = encode(&img, ImageFormat::Png, 90).expect("encode full png");
+        assert!(full.len() > 20_000, "test image should exceed 20KB");
+
+        let preview = encode_inline_preview_jpeg(&full, 9_800).expect("preview should fit cap");
+        assert!(preview.len() <= 9_800, "got {} bytes", preview.len());
+        assert!(preview.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(encode_inline_preview_jpeg(&full, 100).is_none());
     }
 }
