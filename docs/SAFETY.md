@@ -66,10 +66,21 @@ model cannot damage the host system or read private host data.
      untrusted text, allows one-click `Safe COW` downgrade on `rw` requests,
      binds responses with a 128-bit random nonce, rate-limits retries after
      denial, and fails closed (auto-deny) on timeout, window close, or error.
+   - `type {text_file: "..."}` allows typing credentials or secrets from a host
+     file directly into the focused sandbox window without exposing the file's
+     contents to the agent (always sent via keystrokes, never clipboard, and
+     redacted from MCP responses, errors, and watch events). It enforces the
+     same sensitive-path blocklist and 4096-byte regular-file cap; files inside
+     `/sandbox/in` or human-declared `--allow-type-file <DIR>` directories are
+     preapproved, while any other regular host file requires explicit approval
+     via the host-side `unbox internal-prompt` overlay.
    - Flatpak manifest permissions and `flatpak run` permission-widening flags
      (`--filesystem`, `--share`, `--device`, `--socket`) are ignored; UnBox's
      human-approved `SandboxPolicy`, Landlock allowlist, and seccomp filter
-     always govern access.
+     always govern access (while `[Context] persistent=...` relative paths map
+     only within the sandboxed `$HOME` to `$HOME/.var/app/<app-id>/<rel>` when
+     that app data directory is already present, rejecting absolute paths and
+     `..` traversal).
 
 ## Unsafe code policy
 

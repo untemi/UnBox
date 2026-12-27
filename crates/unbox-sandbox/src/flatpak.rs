@@ -1455,6 +1455,39 @@ pub fn apply_env(
         for dir in [&xdg_config, &xdg_data, &xdg_cache, &xdg_state] {
             let _ = fs::create_dir_all(dir);
         }
+        // Honor standard Flatpak `[Context] persistent=<rel1>;<rel2>` metadata
+        // by symlinking `$HOME/<rel>` -> `$HOME/.var/app/<app-id>/<rel>` when
+        // the target does not already exist.
+        if let Some(persistent) = launch.app_meta.get("Context", "persistent") {
+            for raw_rel in persistent
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let rel = Path::new(raw_rel);
+                if rel.is_absolute()
+                    || rel.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+                {
+                    continue;
+                }
+                let src = app_var_dir.join(rel);
+                let dst = home.join(rel);
+                if fs::create_dir_all(&src).is_ok()
+                    && dst.symlink_metadata().is_err()
+                    && let Some(parent) = dst.parent()
+                    && fs::create_dir_all(parent).is_ok()
+                {
+                    let _ = symlink(&src, &dst);
+                }
+            }
+        }
     }
     cmd.env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_DATA_HOME", &xdg_data)
@@ -1689,14 +1722,29 @@ mod tests {
         // Empty scratch home should remain clean until the app writes or mounts `.var/app/<id>`.
         assert!(!home.join(".var").exists());
 
-        // When `.var/app/<id>` is mounted/present, standard XDG subdirs are ensured.
+        // When `.var/app/<id>` is mounted/present, standard XDG subdirs and
+        // `[Context] persistent=...` relative paths are wired automatically.
         fs::create_dir_all(&var_app).unwrap();
+        let mut launch_with_persistent = launch.clone();
+        launch_with_persistent.app_meta = KeyFile::parse(
+            "[Application]\nname=org.example.Demo\ncommand=demoapp\n\n\
+             [Context]\npersistent=.local/state;../escape;/abs/path;.my-app\n",
+        );
         let mut cmd2 = std::process::Command::new("/bin/sh");
-        apply_env(&mut cmd2, &launch, &mounted, &home, true);
+        apply_env(&mut cmd2, &launch_with_persistent, &mounted, &home, true);
         assert!(var_app.join("config").is_dir());
         assert!(var_app.join("data").is_dir());
         assert!(var_app.join("cache").is_dir());
         assert!(var_app.join(".local/state").is_dir());
+        assert_eq!(
+            fs::read_link(home.join(".local/state")).unwrap(),
+            var_app.join(".local/state")
+        );
+        assert_eq!(
+            fs::read_link(home.join(".my-app")).unwrap(),
+            var_app.join(".my-app")
+        );
+        assert!(!home.join("../escape").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

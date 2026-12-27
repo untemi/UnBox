@@ -63,10 +63,12 @@ use smithay::wayland::shell::xdg::{
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::viewporter::ViewporterState;
+use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::{
     delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_output,
     delegate_pointer_constraints, delegate_relative_pointer, delegate_seat, delegate_shm,
-    delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_viewporter, delegate_virtual_keyboard_manager, delegate_xdg_decoration,
+    delegate_xdg_shell,
 };
 use unbox_core::{
     AgentEventKind, Error, ImageFormat, MarkSpec, PopupInfo, Rect, Resolution, Result, WindowInfo,
@@ -141,6 +143,7 @@ pub struct UnboxCompositor {
     pub viewporter_state: ViewporterState,
     pub relative_pointer_state: RelativePointerManagerState,
     pub pointer_constraints_state: PointerConstraintsState,
+    pub virtual_keyboard_state: VirtualKeyboardManagerState,
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
     pub popups: PopupManager,
@@ -189,6 +192,7 @@ impl UnboxCompositor {
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
+        let virtual_keyboard_state = VirtualKeyboardManagerState::new::<Self, _>(&dh, |_| true);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "unbox-seat");
         let data_device_state = DataDeviceState::new::<Self>(&dh);
@@ -280,6 +284,7 @@ impl UnboxCompositor {
             viewporter_state,
             relative_pointer_state,
             pointer_constraints_state,
+            virtual_keyboard_state,
             seat_state,
             data_device_state,
             popups: PopupManager::default(),
@@ -1843,6 +1848,7 @@ delegate_output!(UnboxCompositor);
 delegate_viewporter!(UnboxCompositor);
 delegate_relative_pointer!(UnboxCompositor);
 delegate_pointer_constraints!(UnboxCompositor);
+delegate_virtual_keyboard_manager!(UnboxCompositor);
 
 pub fn new_client_data() -> Arc<ClientState> {
     Arc::new(ClientState::default())

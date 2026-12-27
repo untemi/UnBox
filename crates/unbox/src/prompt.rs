@@ -832,6 +832,7 @@ fn truncate_path_mid(path: &str, max_chars: usize) -> String {
 fn compute_card_height(spec: &AccessPromptSpec) -> u32 {
     let reason_lines = wrap_lines(&spec.reason, 46).len() as u32;
     let net_h = if spec.net { 42 } else { 0 };
+    let type_file_h = if spec.type_file.is_some() { 60 } else { 0 };
     let mounts_h = if spec.mounts.is_empty() {
         0
     } else {
@@ -839,7 +840,7 @@ fn compute_card_height(spec: &AccessPromptSpec) -> u32 {
     };
     let reason_h = 30 + reason_lines * 18 + 14;
     // header (52) + padding (18) + capabilities + reason + footer buttons (72) + progress (6)
-    (52 + 18 + net_h + mounts_h + 14 + reason_h + 76).clamp(280, 680)
+    (52 + 18 + net_h + type_file_h + mounts_h + 14 + reason_h + 76).clamp(280, 680)
 }
 
 fn draw_prompt_card(
@@ -856,8 +857,8 @@ fn draw_prompt_card(
     let has_rw = spec.mounts.iter().any(|m| m.mode == MountMode::Rw);
     let accent = if has_rw {
         [248, 113, 113] // red-coral for RW
-    } else if spec.net {
-        [251, 191, 36] // amber for outbound net
+    } else if spec.net || spec.type_file.is_some() {
+        [251, 191, 36] // amber for outbound net or typing a host file
     } else {
         [34, 211, 238] // cyan for RO/COW only
     };
@@ -935,6 +936,41 @@ fn draw_prompt_card(
             w - pad - 8,
         );
         y += 42;
+    }
+
+    // Optional host file to type directly into the focused window
+    if let Some(ref tf) = spec.type_file {
+        canvas.draw_text(
+            pad,
+            y,
+            "TYPE FILE INTO FOCUSED WINDOW (NEVER SHOWN TO AGENT)",
+            1,
+            [251, 191, 36],
+            w - pad,
+        );
+        y += 16;
+        canvas.fill_rounded_rect(pad, y, inner_w, 38, 6, [36, 28, 16], 255);
+        canvas.stroke_rect(pad, y, inner_w, 38, [251, 191, 36], 160);
+        canvas.fill_rounded_rect(pad + 8, y + 8, 56, 22, 4, [217, 119, 6], 255);
+        canvas.draw_text(pad + 12, y + 12, "TYPE", 2, [15, 23, 42], w);
+        let display_path = truncate_path_mid(&tf.display().to_string(), 40);
+        canvas.draw_text(
+            pad + 74,
+            y + 6,
+            &display_path,
+            2,
+            [253, 230, 138],
+            w - pad - 8,
+        );
+        canvas.draw_text(
+            pad + 74,
+            y + 25,
+            "Typed via keystrokes only; redacted from logs and MCP",
+            1,
+            [148, 163, 184],
+            w - pad - 8,
+        );
+        y += 44;
     }
 
     // Requested host mounts (host-verified canonical paths)
@@ -1493,6 +1529,7 @@ mod tests {
             reason: "Open project workspace directory with network access".into(),
             net: true,
             mounts: vec![MountSpec::new("/tmp/workspace-profile", MountMode::Rw).unwrap()],
+            type_file: None,
             timeout_secs: 60,
         };
         let h = compute_card_height(&spec);

@@ -91,6 +91,7 @@ pub fn resolve_prompt_outcome(
 
 pub const MAX_REQUEST_MOUNTS: usize = 8;
 pub const MAX_REASON_CHARS: usize = 280;
+pub const MAX_TYPE_FILE_BYTES: u64 = 4096;
 pub const PROMPT_TIMEOUT_SECS: u64 = 60;
 pub const DENIAL_COOLDOWN_SECS: u64 = 5;
 
@@ -244,6 +245,71 @@ fn check_not_sensitive(
         ));
     }
     Ok(())
+}
+
+/// Validate a host file requested for `type {text_file: ...}`:
+/// expands `~`, rejects traversal/non-regular/oversized files, and blocks
+/// sensitive credential/system paths (while allowing `<base>/in`).
+pub fn validate_type_file_path(
+    raw: &str,
+    host_home: &Path,
+    session_paths: &SessionPaths,
+) -> Result<PathBuf> {
+    let expanded = unbox_core::config::expand_tilde(raw.trim())?;
+    validate_mount_path(&expanded)?;
+    let canon = fs::canonicalize(&expanded).map_err(|err| {
+        Error::InvalidArgument(format!(
+            "cannot resolve text_file '{}': {err}",
+            expanded.display()
+        ))
+    })?;
+    let meta = fs::metadata(&canon).map_err(|source| Error::Io {
+        path: canon.clone(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(Error::InvalidArgument(format!(
+            "text_file '{}' must be a regular file",
+            canon.display()
+        )));
+    }
+    if meta.len() > MAX_TYPE_FILE_BYTES {
+        return Err(Error::InvalidArgument(format!(
+            "text_file '{}' exceeds {} byte limit",
+            canon.display(),
+            MAX_TYPE_FILE_BYTES
+        )));
+    }
+    // Allow files explicitly staged into the session's `/sandbox/in` dir.
+    if let Ok(canon_in) = fs::canonicalize(&session_paths.input)
+        && canon.starts_with(&canon_in)
+    {
+        return Ok(canon);
+    }
+    check_not_sensitive(&canon, host_home, session_paths)?;
+    Ok(canon)
+}
+
+/// Returns true when `canonical_file` is inside the session's staged `input`
+/// directory or inside a human-declared `--allow-type-file` directory.
+pub fn is_type_file_preapproved(
+    canonical_file: &Path,
+    session_paths: &SessionPaths,
+    allow_dirs: &[PathBuf],
+) -> bool {
+    if let Ok(canon_in) = fs::canonicalize(&session_paths.input)
+        && canonical_file.starts_with(&canon_in)
+    {
+        return true;
+    }
+    for dir in allow_dirs {
+        if let Ok(canon_dir) = fs::canonicalize(dir)
+            && canonical_file.starts_with(&canon_dir)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Validate and canonicalize every mount requested at runtime before showing
@@ -564,5 +630,58 @@ mod tests {
         let malformed = resolve_prompt_outcome(nonce, false, true, "not-json");
         assert!(!malformed.approved);
         assert_eq!(malformed.status, AccessRequestStatus::Cancelled);
+    }
+
+    #[test]
+    fn type_file_validation_and_preapproval() {
+        let dir = std::env::temp_dir().join(format!("unbox-type-file-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let fake_home = dir.join("home");
+        let base = dir.join("session");
+        let paths = SessionPaths::for_session(&base, "test");
+        fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+        fs::create_dir_all(fake_home.join("secrets")).unwrap();
+        fs::create_dir_all(&paths.input).unwrap();
+        fs::create_dir_all(&paths.work).unwrap();
+
+        let ssh_key = fake_home.join(".ssh/id_ed25519");
+        fs::write(&ssh_key, "PRIVATE").unwrap();
+        let staged = paths.input.join("token.txt");
+        fs::write(&staged, "staged-secret\n").unwrap();
+        let allowed_file = fake_home.join("secrets/pass.txt");
+        fs::write(&allowed_file, "my-pass\n").unwrap();
+        let big_file = fake_home.join("secrets/big.txt");
+        fs::write(&big_file, vec![b'a'; (MAX_TYPE_FILE_BYTES + 1) as usize]).unwrap();
+
+        // Sensitive ~/.ssh file is always blocked.
+        assert!(validate_type_file_path(ssh_key.to_str().unwrap(), &fake_home, &paths).is_err());
+        // Oversized file is blocked.
+        assert!(validate_type_file_path(big_file.to_str().unwrap(), &fake_home, &paths).is_err());
+        // Directory is blocked.
+        assert!(
+            validate_type_file_path(
+                fake_home.join("secrets").to_str().unwrap(),
+                &fake_home,
+                &paths
+            )
+            .is_err()
+        );
+
+        // Staged file in /sandbox/in is valid and preapproved.
+        let canon_staged =
+            validate_type_file_path(staged.to_str().unwrap(), &fake_home, &paths).unwrap();
+        assert!(is_type_file_preapproved(&canon_staged, &paths, &[]));
+
+        // Regular host file is valid, not preapproved by default, preapproved when dir is allowed.
+        let canon_allowed =
+            validate_type_file_path(allowed_file.to_str().unwrap(), &fake_home, &paths).unwrap();
+        assert!(!is_type_file_preapproved(&canon_allowed, &paths, &[]));
+        assert!(is_type_file_preapproved(
+            &canon_allowed,
+            &paths,
+            &[fake_home.join("secrets")]
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

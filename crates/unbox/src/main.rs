@@ -72,6 +72,10 @@ struct PolicyArgs {
     #[arg(long)]
     allow_32bit: bool,
 
+    /// Allow `type {text_file: ...}` to read files inside this host directory without prompting (repeatable).
+    #[arg(long = "allow-type-file", value_name = "DIR")]
+    allow_type_file: Vec<String>,
+
     /// Maximum processes allowed inside each sandbox launch (RLIMIT_NPROC).
     #[arg(long, default_value_t = 512)]
     max_procs: u64,
@@ -100,11 +104,18 @@ impl PolicyArgs {
         } else {
             unbox_compositor::gpu_available()
         };
+        let mut allow_type_file_dirs = Vec::new();
+        for p in &self.allow_type_file {
+            let expanded = unbox_core::config::expand_tilde(p)?;
+            unbox_core::config::validate_mount_path(&expanded)?;
+            allow_type_file_dirs.push(expanded);
+        }
         Ok(SandboxPolicy {
             mounts,
             net: self.net,
             gpu,
             allow_32bit: self.allow_32bit,
+            allow_type_file_dirs,
             max_procs: self.max_procs,
             tmp_size_mb: 2048,
             enabled: !self.no_sandbox,

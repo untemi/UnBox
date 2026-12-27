@@ -414,6 +414,8 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         "move" => PointerOp::Move,
         "drag" => PointerOp::Drag,
         "scroll" => PointerOp::Scroll,
+        "down" => PointerOp::Down,
+        "up" => PointerOp::Up,
         other => return Err(format!("invalid_args: unknown click action '{other}'")),
     };
     let (window_id, window_query) = parse_window_selector(args.get("window"));
@@ -466,26 +468,26 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
 
     let x = opt_i32(args, "x")?;
     let y = opt_i32(args, "y")?;
+    let to_x = opt_i32(args, "to_x")?;
+    let to_y = opt_i32(args, "to_y")?;
     let dx = opt_i32_range(args, "dx", -10_000, 10_000)?;
     let dy = opt_i32_range(args, "dy", -10_000, 10_000)?;
     let steps = opt_u64_range(args, "steps", 1, 200)?.map(|v| v as u32);
     if dx.is_some() || dy.is_some() {
-        if !matches!(action, PointerOp::Move | PointerOp::Click) {
+        if !matches!(
+            action,
+            PointerOp::Move | PointerOp::Click | PointerOp::Drag | PointerOp::Down | PointerOp::Up
+        ) {
+            return Err("invalid_args: dx and dy are not supported with action='scroll'".into());
+        }
+        if x.is_some() || y.is_some() || to_x.is_some() || to_y.is_some() {
             return Err(
-                "invalid_args: dx and dy are only supported with action='move' or action='click'"
+                "invalid_args: specify either absolute x/y/to_x/to_y or relative dx/dy, not both"
                     .into(),
             );
         }
-        if x.is_some() || y.is_some() {
-            return Err(
-                "invalid_args: specify either absolute x/y or relative dx/dy, not both".into(),
-            );
-        }
     } else if steps.is_some() {
-        return Err(
-            "invalid_args: steps requires relative dx or dy on action='move' or action='click'"
-                .into(),
-        );
+        return Err("invalid_args: steps requires relative dx or dy".into());
     }
 
     Ok(DaemonRequest::Pointer {
@@ -495,8 +497,8 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         dx,
         dy,
         steps,
-        to_x: opt_i32(args, "to_x")?,
-        to_y: opt_i32(args, "to_y")?,
+        to_x,
+        to_y,
         window_id,
         window_query,
         button: opt_u64_range(args, "button", 1, 5)?.unwrap_or(1) as u8,
@@ -574,7 +576,20 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
         }
         InputPace::Slow => 100,
     };
-    let delay_ms = opt_u64_range(args, "delay_ms", 1, 250)?.unwrap_or(default_delay);
+    let text = args.get("text").and_then(Value::as_str).map(str::to_string);
+    let text_file = args
+        .get("text_file")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if text.is_some() && text_file.is_some() {
+        return Err("invalid_args: specify either text or text_file, not both".into());
+    }
+    let delay_max = if action == KeyOp::Tap { 5_000 } else { 250 };
+    let delay_ms = opt_u64_range(args, "delay_ms", 1, delay_max)?.unwrap_or(default_delay);
+    let hold_ms = opt_u64_range(args, "hold_ms", 1, 10_000)?;
+    if hold_ms.is_some() && action != KeyOp::Tap {
+        return Err("invalid_args: hold_ms is only supported with action='key'".into());
+    }
     let (window_id, window_query) = parse_window_selector(args.get("window"));
     let check_change = args
         .get("check_change")
@@ -589,7 +604,8 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
 
     Ok(DaemonRequest::Keyboard {
         action,
-        text: args.get("text").and_then(Value::as_str).map(str::to_string),
+        text,
+        text_file,
         key: args.get("key").and_then(Value::as_str).map(str::to_string),
         combo: args
             .get("combo")
@@ -600,6 +616,7 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
         window_id,
         window_query,
         delay_ms,
+        hold_ms,
         method,
         pace,
         region,
@@ -1736,16 +1753,94 @@ mod tests {
             other => panic!("expected Pointer request, got {other:?}"),
         }
 
-        // Reject dx/dy on drag and scroll actions.
+        // Relative drag and button down/up are supported.
+        match build_click_request(&json!({
+            "action": "drag",
+            "dx": 40,
+            "dy": -20,
+            "steps": 8,
+            "duration_ms": 160
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Pointer {
+                action,
+                dx,
+                dy,
+                steps,
+                duration_ms,
+                ..
+            } => {
+                assert_eq!(action, PointerOp::Drag);
+                assert_eq!((dx, dy), (Some(40), Some(-20)));
+                assert_eq!(steps, Some(8));
+                assert_eq!(duration_ms, Some(160));
+            }
+            other => panic!("expected Pointer request, got {other:?}"),
+        }
+        match build_click_request(&json!({"action": "down", "button": 3})).unwrap() {
+            DaemonRequest::Pointer { action, button, .. } => {
+                assert_eq!(action, PointerOp::Down);
+                assert_eq!(button, 3);
+            }
+            other => panic!("expected Pointer request, got {other:?}"),
+        }
+        match build_click_request(&json!({"action": "up", "button": 3})).unwrap() {
+            DaemonRequest::Pointer { action, button, .. } => {
+                assert_eq!(action, PointerOp::Up);
+                assert_eq!(button, 3);
+            }
+            other => panic!("expected Pointer request, got {other:?}"),
+        }
+
+        // Reject mixing relative drag with absolute to_x/to_y, and reject dx/dy on scroll.
         assert!(
             build_click_request(&json!({"action": "drag", "dy": 10, "to_x": 20, "to_y": 20}))
                 .unwrap_err()
-                .contains("only supported with action='move' or action='click'")
+                .contains("not both")
         );
         assert!(
             build_click_request(&json!({"action": "scroll", "dx": 10, "direction": "down"}))
                 .unwrap_err()
-                .contains("only supported with action='move' or action='click'")
+                .contains("not supported with action='scroll'")
+        );
+
+        // Key hold_ms and text_file parsing & validation.
+        match build_type_request(&json!({"action": "key", "key": "w", "hold_ms": 2500})).unwrap() {
+            DaemonRequest::Keyboard {
+                action,
+                key,
+                hold_ms,
+                ..
+            } => {
+                assert_eq!(action, KeyOp::Tap);
+                assert_eq!(key.as_deref(), Some("w"));
+                assert_eq!(hold_ms, Some(2500));
+            }
+            other => panic!("expected Keyboard request, got {other:?}"),
+        }
+        assert!(
+            build_type_request(&json!({"action": "type", "text": "abc", "hold_ms": 500})).is_err()
+        );
+        match build_type_request(&json!({"action": "type", "text_file": "/tmp/secret.txt"}))
+            .unwrap()
+        {
+            DaemonRequest::Keyboard {
+                action,
+                text,
+                text_file,
+                ..
+            } => {
+                assert_eq!(action, KeyOp::Type);
+                assert_eq!(text, None);
+                assert_eq!(text_file.as_deref(), Some("/tmp/secret.txt"));
+            }
+            other => panic!("expected Keyboard request, got {other:?}"),
+        }
+        assert!(
+            build_type_request(&json!({"action": "type", "text": "a", "text_file": "/tmp/b"}))
+                .unwrap_err()
+                .contains("not both")
         );
 
         // Reject mixing absolute x/y and relative dx/dy.

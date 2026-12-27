@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -12,6 +14,8 @@ pub struct AccessPromptSpec {
     pub reason: String,
     pub net: bool,
     pub mounts: Vec<MountSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_file: Option<PathBuf>,
     pub timeout_secs: u64,
 }
 
@@ -164,6 +168,8 @@ pub enum PointerOp {
     Click,
     Drag,
     Scroll,
+    Down,
+    Up,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +322,8 @@ pub enum DaemonRequest {
     Keyboard {
         action: KeyOp,
         text: Option<String>,
+        #[serde(default)]
+        text_file: Option<String>,
         key: Option<String>,
         combo: Option<String>,
         #[serde(default)]
@@ -325,6 +333,8 @@ pub enum DaemonRequest {
         window_id: Option<u64>,
         window_query: Option<String>,
         delay_ms: u64,
+        #[serde(default)]
+        hold_ms: Option<u64>,
         #[serde(default)]
         method: Option<String>,
         #[serde(default)]

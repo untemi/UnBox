@@ -516,23 +516,32 @@ fn dispatch_rpc_inner(
         DaemonRequest::Status => {
             let windows = state.list_windows();
             let popups = state.list_popups();
+            let pointer_constraint = state.pointer_constraint_kind();
             let mut data = json!({
                 "running": true,
                 "session_id": config.session_id,
                 "resolution": state.resolution.to_string(),
                 "width": state.resolution.width,
                 "height": state.resolution.height,
-                "pointer": [state.pointer_pos.x.round() as i32, state.pointer_pos.y.round() as i32],
                 "windows": windows.len(),
                 "focused_window_id": state.focused_window_id,
                 "renderer": state.renderer.kind_name(),
                 "policy": config.policy,
             });
             if let Some(obj) = data.as_object_mut() {
+                if pointer_constraint != Some("locked") {
+                    obj.insert(
+                        "pointer".into(),
+                        json!([
+                            state.pointer_pos.x.round() as i32,
+                            state.pointer_pos.y.round() as i32
+                        ]),
+                    );
+                }
                 if !popups.is_empty() {
                     obj.insert("popup_count".into(), json!(popups.len()));
                 }
-                if let Some(constraint) = state.pointer_constraint_kind() {
+                if let Some(constraint) = pointer_constraint {
                     obj.insert("pointer_constraint".into(), json!(constraint));
                 }
             }
@@ -606,7 +615,9 @@ fn dispatch_rpc_inner(
                 state.pointer_pos.y.round() as i32,
             ];
             let pointer_constraint = state.pointer_constraint_kind();
-            let draw_cursor_overlay = cursor && pointer_constraint != Some("locked");
+            let pointer_locked = pointer_constraint == Some("locked");
+            let reported_pointer = (!pointer_locked).then_some(pointer_xy);
+            let draw_cursor_overlay = cursor && !pointer_locked;
             let cache_key = ShotCacheKey {
                 frame_gen: state.frame_gen,
                 window_id: target_id,
@@ -638,15 +649,17 @@ fn dispatch_rpc_inner(
                     "format": format,
                     "bytes": state.last_shot_bytes,
                     "sha256": prev_hash,
-                    "pointer": pointer_xy,
                     "frame_age_ms": state.frame_age_ms(),
                     "unchanged": true,
                     "skipped": true,
                 });
-                if let Some(c) = pointer_constraint
-                    && let Some(obj) = skipped.as_object_mut()
-                {
-                    obj.insert("pointer_constraint".into(), json!(c));
+                if let Some(obj) = skipped.as_object_mut() {
+                    if let Some(ptr) = reported_pointer {
+                        obj.insert("pointer".into(), json!(ptr));
+                    }
+                    if let Some(c) = pointer_constraint {
+                        obj.insert("pointer_constraint".into(), json!(c));
+                    }
                 }
                 return DaemonResponse::Ok { data: skipped };
             }
@@ -728,7 +741,7 @@ fn dispatch_rpc_inner(
                     bytes: 0,
                     sha256,
                     unchanged,
-                    pointer: Some(pointer_xy),
+                    pointer: reported_pointer,
                     pointer_constraint: pointer_constraint.map(str::to_string),
                     frame_age_ms: Some(state.frame_age_ms()),
                     path: None,
@@ -862,7 +875,7 @@ fn dispatch_rpc_inner(
                 bytes: encoded.bytes.len(),
                 sha256: encoded.sha256,
                 unchanged,
-                pointer: Some(pointer_xy),
+                pointer: reported_pointer,
                 pointer_constraint: pointer_constraint.map(str::to_string),
                 frame_age_ms: Some(state.frame_age_ms()),
                 path: saved,
@@ -952,6 +965,7 @@ fn dispatch_rpc_inner(
         DaemonRequest::Keyboard {
             action,
             text,
+            text_file,
             key,
             combo,
             x,
@@ -959,6 +973,7 @@ fn dispatch_rpc_inner(
             window_id,
             window_query,
             delay_ms,
+            hold_ms,
             method,
             pace,
             region,
@@ -972,6 +987,7 @@ fn dispatch_rpc_inner(
         } => handle_keyboard(
             action,
             text.as_deref(),
+            text_file.as_deref(),
             key.as_deref(),
             combo.as_deref(),
             x,
@@ -979,6 +995,7 @@ fn dispatch_rpc_inner(
             window_id,
             window_query.as_deref(),
             delay_ms,
+            hold_ms,
             method.as_deref(),
             pace,
             region,
@@ -1678,6 +1695,7 @@ fn handle_pointer(
     let popups_before = state.list_popups().len();
     let mut before: Option<crate::state::RenderedFrame> = None;
     let mut before_gen = state.frame_gen;
+    let locked = state.pointer_constraint_kind() == Some("locked");
 
     let outcome: Result<serde_json::Value> = (|| match action {
         PointerOp::Move => {
@@ -1705,26 +1723,34 @@ fn handle_pointer(
                     last_frame_tick,
                 );
                 let [fx, fy] = state.pointer_xy();
+                let constraint = state.pointer_constraint_kind();
                 let mut res = json!({
                     "ok": true,
-                    "x": fx,
-                    "y": fy,
                     "dx": total_dx,
                     "dy": total_dy,
                     "steps": step_count,
                     "relative": true,
                 });
-                if let Some(kind) = state.pointer_constraint_kind()
-                    && let Some(obj) = res.as_object_mut()
-                {
-                    obj.insert("constraint".into(), json!(kind));
-                    obj.insert("pointer_constraint".into(), json!(kind));
+                if let Some(obj) = res.as_object_mut() {
+                    if constraint != Some("locked") {
+                        obj.insert("x".into(), json!(fx));
+                        obj.insert("y".into(), json!(fy));
+                    }
+                    if let Some(kind) = constraint {
+                        obj.insert("constraint".into(), json!(kind));
+                        obj.insert("pointer_constraint".into(), json!(kind));
+                    }
                 }
                 return Ok(res);
             }
+            if locked {
+                return Err(Error::InvalidArgument(
+                    "pointer is locked by the focused client; use relative dx/dy instead of absolute x/y".into(),
+                ));
+            }
             if steps.is_some() {
                 return Err(Error::InvalidArgument(
-                    "steps requires relative dx or dy on action='move' or 'click'".into(),
+                    "steps requires relative dx or dy".into(),
                 ));
             }
             if want_diff {
@@ -1742,11 +1768,16 @@ fn handle_pointer(
                 last_frame_tick,
             );
             let [fx, fy] = state.pointer_xy();
-            let mut res = json!({"ok": true, "x": fx, "y": fy});
-            if let Some(kind) = state.pointer_constraint_kind()
-                && let Some(obj) = res.as_object_mut()
-            {
-                obj.insert("pointer_constraint".into(), json!(kind));
+            let constraint = state.pointer_constraint_kind();
+            let mut res = json!({"ok": true});
+            if let Some(obj) = res.as_object_mut() {
+                if constraint != Some("locked") {
+                    obj.insert("x".into(), json!(fx));
+                    obj.insert("y".into(), json!(fy));
+                }
+                if let Some(kind) = constraint {
+                    obj.insert("pointer_constraint".into(), json!(kind));
+                }
             }
             Ok(res)
         }
@@ -1783,26 +1814,36 @@ fn handle_pointer(
             } else {
                 if steps.is_some() {
                     return Err(Error::InvalidArgument(
-                        "steps requires relative dx or dy on action='move' or 'click'".into(),
+                        "steps requires relative dx or dy".into(),
                     ));
                 }
-                move_pointer_with_hover(
-                    (cur_x, cur_y),
-                    (sx, sy),
-                    resolved_hover,
-                    fast,
-                    display,
-                    wl_listener,
-                    state,
-                    last_frame_tick,
-                );
+                if locked {
+                    if x.is_some() || y.is_some() {
+                        return Err(Error::InvalidArgument(
+                            "pointer is locked by the focused client; omit absolute x/y or use relative dx/dy".into(),
+                        ));
+                    }
+                } else {
+                    move_pointer_with_hover(
+                        (cur_x, cur_y),
+                        (sx, sy),
+                        resolved_hover,
+                        fast,
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
             }
             if want_diff {
                 before = state.render_rgba(None).ok();
                 before_gen = state.frame_gen;
             }
             let [fx, fy] = state.pointer_xy();
-            state.last_click_pos = Some([fx, fy]);
+            if !locked {
+                state.last_click_pos = Some([fx, fy]);
+            }
             let clicks = count.clamp(1, 5);
             state.emit_event(AgentEventKind::Click {
                 x: fx,
@@ -1837,11 +1878,10 @@ fn handle_pointer(
                     );
                 }
             }
+            let constraint = state.pointer_constraint_kind();
             let mut res = if is_relative {
                 json!({
                     "ok": true,
-                    "x": fx,
-                    "y": fy,
                     "dx": dx.unwrap_or(0),
                     "dy": dy.unwrap_or(0),
                     "steps": step_count,
@@ -1850,23 +1890,120 @@ fn handle_pointer(
                     "count": clicks,
                 })
             } else {
-                json!({"ok": true, "x": fx, "y": fy, "button": button, "count": clicks})
+                json!({"ok": true, "button": button, "count": clicks})
             };
-            if let Some(kind) = state.pointer_constraint_kind()
-                && let Some(obj) = res.as_object_mut()
-            {
-                if is_relative {
-                    obj.insert("constraint".into(), json!(kind));
+            if let Some(obj) = res.as_object_mut() {
+                if constraint != Some("locked") {
+                    obj.insert("x".into(), json!(fx));
+                    obj.insert("y".into(), json!(fy));
                 }
-                obj.insert("pointer_constraint".into(), json!(kind));
+                if let Some(kind) = constraint {
+                    if is_relative {
+                        obj.insert("constraint".into(), json!(kind));
+                    }
+                    obj.insert("pointer_constraint".into(), json!(kind));
+                }
             }
             Ok(res)
         }
         PointerOp::Drag => {
-            let (Some(tx), Some(ty)) = (to_x, to_y) else {
-                return Err(Error::InvalidArgument("drag requires to_x and to_y".into()));
-            };
             let btn = keys::mouse_button_code(button)?;
+            let is_relative = dx.is_some() || dy.is_some();
+            if is_relative {
+                if x.is_some() || y.is_some() || to_x.is_some() || to_y.is_some() {
+                    return Err(Error::InvalidArgument(
+                        "specify either absolute x/y/to_x/to_y or relative dx/dy on drag, not both"
+                            .into(),
+                    ));
+                }
+                let total_dx = dx.unwrap_or(0);
+                let total_dy = dy.unwrap_or(0);
+                let [start_x, start_y] = state.pointer_xy();
+                if want_diff {
+                    before = state.render_rgba(None).ok();
+                    before_gen = state.frame_gen;
+                }
+                state.pointer_button(btn, true);
+                state.emit_event(AgentEventKind::DragStart {
+                    x: start_x,
+                    y: start_y,
+                    to_x: start_x.saturating_add(total_dx),
+                    to_y: start_y.saturating_add(total_dy),
+                    button,
+                });
+                pump_for(
+                    Duration::from_millis(resolved_hold.min(25)),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                let drag_steps = Some(steps.unwrap_or_else(|| {
+                    let dur = duration_ms.unwrap_or(150);
+                    (dur / 10).clamp(4, 100) as u32
+                }));
+                let drag_dur = Some(duration_ms.unwrap_or(150));
+                let step_count = apply_relative_move(
+                    total_dx,
+                    total_dy,
+                    drag_steps,
+                    drag_dur,
+                    pace,
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                state.pointer_button(btn, false);
+                let [end_x, end_y] = state.pointer_xy();
+                state.emit_event(AgentEventKind::DragEnd {
+                    from: [start_x, start_y],
+                    to: [end_x, end_y],
+                    button,
+                });
+                pump_for(
+                    Duration::from_millis(release_pump_ms),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                let constraint = state.pointer_constraint_kind();
+                let mut res = json!({
+                    "ok": true,
+                    "dx": total_dx,
+                    "dy": total_dy,
+                    "steps": step_count,
+                    "relative": true,
+                    "button": button,
+                });
+                if let Some(obj) = res.as_object_mut() {
+                    if constraint != Some("locked") {
+                        obj.insert("from".into(), json!([start_x, start_y]));
+                        obj.insert("to".into(), json!([end_x, end_y]));
+                    }
+                    if let Some(kind) = constraint {
+                        obj.insert("constraint".into(), json!(kind));
+                        obj.insert("pointer_constraint".into(), json!(kind));
+                    }
+                }
+                return Ok(res);
+            }
+            if locked {
+                return Err(Error::InvalidArgument(
+                    "pointer is locked by the focused client; use relative dx/dy instead of absolute x/y/to_x/to_y on drag".into(),
+                ));
+            }
+            if steps.is_some() {
+                return Err(Error::InvalidArgument(
+                    "steps requires relative dx or dy".into(),
+                ));
+            }
+            let (Some(tx), Some(ty)) = (to_x, to_y) else {
+                return Err(Error::InvalidArgument(
+                    "drag requires to_x and to_y (or relative dx/dy)".into(),
+                ));
+            };
             let ex = tx + origin.0;
             let ey = ty + origin.1;
             state.pointer_move(sx as f64, sy as f64);
@@ -1896,10 +2033,10 @@ fn handle_pointer(
             pump_wayland(display, wl_listener, state, last_frame_tick);
 
             let drag_dur_ms = duration_ms.unwrap_or(150);
-            let steps = (drag_dur_ms / 10).clamp(4, 100) as usize;
-            let step_delay = Duration::from_millis((drag_dur_ms / steps as u64).max(2));
-            for step in 1..=steps {
-                let t = step as f64 / steps as f64;
+            let drag_steps = (drag_dur_ms / 10).clamp(4, 100) as usize;
+            let step_delay = Duration::from_millis((drag_dur_ms / drag_steps as u64).max(2));
+            for step in 1..=drag_steps {
+                let t = step as f64 / drag_steps as f64;
                 let px = sx as f64 + (ex - sx) as f64 * t;
                 let py = sy as f64 + (ey - sy) as f64 * t;
                 state.pointer_move(px, py);
@@ -1914,13 +2051,110 @@ fn handle_pointer(
             pump_wayland(display, wl_listener, state, last_frame_tick);
             Ok(json!({"ok": true, "from": [sx, sy], "to": [ex, ey], "button": button}))
         }
-        PointerOp::Scroll => {
+        PointerOp::Down | PointerOp::Up => {
+            let pressed = action == PointerOp::Down;
+            let btn = keys::mouse_button_code(button)?;
+            let is_relative = dx.is_some() || dy.is_some();
+            let mut step_count = 0u32;
+            if is_relative {
+                if x.is_some() || y.is_some() {
+                    return Err(Error::InvalidArgument(
+                        "specify either absolute x/y or relative dx/dy, not both".into(),
+                    ));
+                }
+                step_count = apply_relative_move(
+                    dx.unwrap_or(0),
+                    dy.unwrap_or(0),
+                    steps,
+                    duration_ms,
+                    pace,
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+            } else {
+                if steps.is_some() {
+                    return Err(Error::InvalidArgument(
+                        "steps requires relative dx or dy".into(),
+                    ));
+                }
+                if x.is_some() || y.is_some() {
+                    if locked {
+                        return Err(Error::InvalidArgument(
+                            "pointer is locked by the focused client; omit absolute x/y or use relative dx/dy".into(),
+                        ));
+                    }
+                    move_pointer_with_hover(
+                        (cur_x, cur_y),
+                        (sx, sy),
+                        resolved_hover,
+                        fast,
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+            }
             if want_diff {
                 before = state.render_rgba(None).ok();
                 before_gen = state.frame_gen;
             }
-            state.pointer_move(sx as f64, sy as f64);
-            pump_wayland(display, wl_listener, state, last_frame_tick);
+            let [fx, fy] = state.pointer_xy();
+            state.pointer_button(btn, pressed);
+            pump_for(
+                Duration::from_millis(if pressed {
+                    resolved_hold.min(20)
+                } else {
+                    release_pump_ms
+                }),
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
+            let constraint = state.pointer_constraint_kind();
+            let state_label = if pressed { "down" } else { "up" };
+            let mut res = json!({
+                "ok": true,
+                "button": button,
+                "state": state_label,
+            });
+            if let Some(obj) = res.as_object_mut() {
+                if is_relative {
+                    obj.insert("dx".into(), json!(dx.unwrap_or(0)));
+                    obj.insert("dy".into(), json!(dy.unwrap_or(0)));
+                    obj.insert("steps".into(), json!(step_count));
+                    obj.insert("relative".into(), json!(true));
+                }
+                if constraint != Some("locked") {
+                    obj.insert("x".into(), json!(fx));
+                    obj.insert("y".into(), json!(fy));
+                }
+                if let Some(kind) = constraint {
+                    if is_relative {
+                        obj.insert("constraint".into(), json!(kind));
+                    }
+                    obj.insert("pointer_constraint".into(), json!(kind));
+                }
+            }
+            Ok(res)
+        }
+        PointerOp::Scroll => {
+            if locked && (x.is_some() || y.is_some()) {
+                return Err(Error::InvalidArgument(
+                    "pointer is locked by the focused client; omit absolute x/y on scroll".into(),
+                ));
+            }
+            if want_diff {
+                before = state.render_rgba(None).ok();
+                before_gen = state.frame_gen;
+            }
+            if !locked {
+                state.pointer_move(sx as f64, sy as f64);
+                pump_wayland(display, wl_listener, state, last_frame_tick);
+            }
             state.pointer_scroll(scroll_dx, scroll_dy);
             state.emit_event(AgentEventKind::Scroll {
                 x: sx,
@@ -1935,9 +2169,22 @@ fn handle_pointer(
                 state,
                 last_frame_tick,
             );
-            Ok(
-                json!({"ok": true, "x": sx, "y": sy, "scroll_dx": scroll_dx, "scroll_dy": scroll_dy}),
-            )
+            let constraint = state.pointer_constraint_kind();
+            let mut res = json!({
+                "ok": true,
+                "scroll_dx": scroll_dx,
+                "scroll_dy": scroll_dy,
+            });
+            if let Some(obj) = res.as_object_mut() {
+                if constraint != Some("locked") {
+                    obj.insert("x".into(), json!(sx));
+                    obj.insert("y".into(), json!(sy));
+                }
+                if let Some(kind) = constraint {
+                    obj.insert("pointer_constraint".into(), json!(kind));
+                }
+            }
+            Ok(res)
         }
     })();
 
@@ -2292,7 +2539,9 @@ fn attach_after_capture(
     };
 
     if let Some(obj) = data.as_object_mut() {
-        obj.insert("pointer".into(), json!(pointer_xy));
+        if pointer_constraint != Some("locked") {
+            obj.insert("pointer".into(), json!(pointer_xy));
+        }
         if let Some(c) = pointer_constraint {
             obj.insert("pointer_constraint".into(), json!(c));
         }
@@ -2320,6 +2569,7 @@ fn attach_after_capture(
 fn handle_keyboard(
     action: KeyOp,
     text: Option<&str>,
+    text_file: Option<&str>,
     key: Option<&str>,
     combo: Option<&str>,
     x: Option<i32>,
@@ -2327,6 +2577,7 @@ fn handle_keyboard(
     window_id: Option<u64>,
     window_query: Option<&str>,
     delay_ms: u64,
+    hold_ms: Option<u64>,
     method: Option<&str>,
     pace: InputPace,
     region: Option<Rect>,
@@ -2485,6 +2736,137 @@ fn handle_keyboard(
     let delay = Duration::from_millis(delay_ms.clamp(1, 250));
     let outcome: Result<serde_json::Value> = (|| match action {
         KeyOp::Type => {
+            if let Some(raw_file) = text_file {
+                if text.is_some() {
+                    return Err(Error::InvalidArgument(
+                        "specify either text or text_file, not both".into(),
+                    ));
+                }
+                let canon =
+                    access::validate_type_file_path(raw_file, &config.host_home, &config.paths)?;
+                let preapproved = access::is_type_file_preapproved(
+                    &canon,
+                    &config.paths,
+                    &config.policy.allow_type_file_dirs,
+                );
+                if !preapproved {
+                    if let Some(last_denied) = state.last_access_denial {
+                        let elapsed = last_denied.elapsed().as_secs();
+                        if elapsed < access::DENIAL_COOLDOWN_SECS {
+                            let wait = access::DENIAL_COOLDOWN_SECS - elapsed;
+                            return Err(Error::InvalidArgument(format!(
+                                "access request was recently denied; wait {wait}s before requesting again"
+                            )));
+                        }
+                    }
+                    if !access::has_host_display() {
+                        return Err(Error::Protocol(
+                            "cannot display interactive approval overlay for text_file because no host WAYLAND_DISPLAY or DISPLAY is available; start unbox with --allow-type-file <DIR> or stage the file into /sandbox/in".into(),
+                        ));
+                    }
+                    let nonce = access::generate_request_nonce()?;
+                    let spec = AccessPromptSpec {
+                        request_id: nonce,
+                        session_id: config.session_id.clone(),
+                        reason: format!(
+                            "Type contents of host file '{}' into the focused window (contents are never shown to the agent)",
+                            canon.display()
+                        ),
+                        net: false,
+                        mounts: Vec::new(),
+                        type_file: Some(canon.clone()),
+                        timeout_secs: access::PROMPT_TIMEOUT_SECS,
+                    };
+                    let prompt_outcome =
+                        run_host_prompt(&spec, display, wl_listener, state, last_frame_tick)?;
+                    if !prompt_outcome.approved {
+                        state.last_access_denial = Some(Instant::now());
+                        return Err(Error::Protocol(format!(
+                            "host user {} typing file '{}'",
+                            prompt_outcome.status.as_str(),
+                            canon.display()
+                        )));
+                    }
+                }
+                let bytes = fs::read(&canon).map_err(|source| Error::Io {
+                    path: canon.clone(),
+                    source,
+                })?;
+                if bytes.len() as u64 > access::MAX_TYPE_FILE_BYTES {
+                    return Err(Error::InvalidArgument(format!(
+                        "text_file '{}' exceeds {} byte limit",
+                        canon.display(),
+                        access::MAX_TYPE_FILE_BYTES
+                    )));
+                }
+                let raw_text = String::from_utf8(bytes).map_err(|_| {
+                    Error::InvalidArgument("text_file must contain valid UTF-8 text".into())
+                })?;
+                let secret_text = raw_text.trim_end_matches(['\r', '\n']);
+                // Always type via keystrokes (never clipboard) and redact the
+                // content from logs, events, errors, and MCP responses.
+                let presses: Vec<keys::KeyPress> = secret_text
+                    .chars()
+                    .map(|ch| {
+                        keys::lookup_char(ch).ok_or_else(|| {
+                            Error::InvalidArgument(
+                                "text_file contains a character unsupported by method='keys'"
+                                    .into(),
+                            )
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                let chars = presses.len();
+                state.emit_event(AgentEventKind::Type {
+                    summary: "<redacted file>".into(),
+                    chars,
+                    method: "keys".into(),
+                });
+                let mut shift_held = false;
+                for kp in presses {
+                    if kp.shift && !shift_held {
+                        state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
+                        shift_held = true;
+                        pump_for(
+                            Duration::from_millis(shift_pump_ms),
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                    } else if !kp.shift && shift_held {
+                        state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+                        shift_held = false;
+                        pump_for(
+                            Duration::from_millis(shift_pump_ms),
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                    }
+                    state.send_evdev(kp.evdev, true);
+                    pump_for(delay, display, wl_listener, state, last_frame_tick);
+                    state.send_evdev(kp.evdev, false);
+                    pump_for(delay, display, wl_listener, state, last_frame_tick);
+                }
+                if shift_held {
+                    state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+                    pump_for(
+                        Duration::from_millis(shift_pump_ms),
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "typed_file": true,
+                    "chars": chars,
+                    "method": "keys",
+                }));
+            }
             let text = text.ok_or_else(|| Error::InvalidArgument("text is required".into()))?;
             if text.len() > 65_536 {
                 return Err(Error::InvalidArgument("text exceeds 65536 bytes".into()));
@@ -2594,6 +2976,7 @@ fn handle_keyboard(
         KeyOp::Tap => {
             let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
             let kp = keys::lookup_key(name)?;
+            let tap_hold = Duration::from_millis(hold_ms.unwrap_or(delay_ms).clamp(1, 10_000));
             state.emit_event(AgentEventKind::Key {
                 action: "key".into(),
                 label: name.to_string(),
@@ -2609,7 +2992,7 @@ fn handle_keyboard(
                 );
             }
             state.send_evdev(kp.evdev, true);
-            pump_for(delay, display, wl_listener, state, last_frame_tick);
+            pump_for(tap_hold, display, wl_listener, state, last_frame_tick);
             state.send_evdev(kp.evdev, false);
             if kp.shift {
                 pump_for(
@@ -2628,7 +3011,7 @@ fn handle_keyboard(
                 state,
                 last_frame_tick,
             );
-            Ok(json!({"ok": true, "key": name}))
+            Ok(json!({"ok": true, "key": name, "hold_ms": tap_hold.as_millis() as u64}))
         }
         KeyOp::Down => {
             let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
@@ -3809,6 +4192,69 @@ fn handle_assert_inner(
     }
 }
 
+fn run_host_prompt(
+    spec: &AccessPromptSpec,
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+) -> Result<access::AccessPromptOutcome> {
+    let spec_json = serde_json::to_string(spec)
+        .map_err(|err| Error::Protocol(format!("encode prompt spec: {err}")))?;
+    let exe = std::env::current_exe()
+        .map_err(|err| Error::Protocol(format!("current_exe failed: {err}")))?;
+
+    let mut child = Command::new(exe)
+        .arg("internal-prompt")
+        .env(ENV_PROMPT_SPEC, spec_json)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| Error::Protocol(format!("failed to launch host approval overlay: {err}")))?;
+
+    let stdout_pipe = child.stdout.take();
+    let out_handle = thread::spawn(move || read_capped(stdout_pipe, 16 * 1024));
+
+    let deadline = Instant::now() + Duration::from_secs(spec.timeout_secs + 5);
+    let mut timed_out = false;
+    let status = loop {
+        pump_wayland(display, wl_listener, state, last_frame_tick);
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                wait_wayland_or_timeout(
+                    display,
+                    wl_listener,
+                    None,
+                    Duration::from_millis(25),
+                    last_frame_tick,
+                    !state.windows.is_empty(),
+                );
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let raw_out = out_handle.join().unwrap_or_default();
+    Ok(access::resolve_prompt_outcome(
+        &spec.request_id,
+        timed_out,
+        status.is_some_and(|s| s.success()),
+        &raw_out,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_request_access(
     reason: String,
@@ -3869,21 +4315,13 @@ fn handle_request_access(
         Err(err) => return err_resp(err),
     };
     let spec = AccessPromptSpec {
-        request_id: nonce.clone(),
+        request_id: nonce,
         session_id: config.session_id.clone(),
         reason: clean_reason,
         net: need_net,
         mounts: need_mounts.clone(),
+        type_file: None,
         timeout_secs: access::PROMPT_TIMEOUT_SECS,
-    };
-    let spec_json = match serde_json::to_string(&spec) {
-        Ok(s) => s,
-        Err(err) => return err_resp(Error::Protocol(format!("encode prompt spec: {err}"))),
-    };
-
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(err) => return err_resp(Error::Protocol(format!("current_exe failed: {err}"))),
     };
 
     state.emit_event(AgentEventKind::AccessRequest {
@@ -3892,62 +4330,10 @@ fn handle_request_access(
         decision: "pending".into(),
     });
 
-    let mut child = match Command::new(exe)
-        .arg("internal-prompt")
-        .env(ENV_PROMPT_SPEC, spec_json)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            return err_resp(Error::Protocol(format!(
-                "failed to launch host approval overlay: {err}"
-            )));
-        }
+    let outcome = match run_host_prompt(&spec, display, wl_listener, state, last_frame_tick) {
+        Ok(o) => o,
+        Err(err) => return err_resp(err),
     };
-
-    let stdout_pipe = child.stdout.take();
-    let out_handle = thread::spawn(move || read_capped(stdout_pipe, 16 * 1024));
-
-    let deadline = Instant::now() + Duration::from_secs(access::PROMPT_TIMEOUT_SECS + 5);
-    let mut timed_out = false;
-    let status = loop {
-        pump_wayland(display, wl_listener, state, last_frame_tick);
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                wait_wayland_or_timeout(
-                    display,
-                    wl_listener,
-                    None,
-                    Duration::from_millis(25),
-                    last_frame_tick,
-                    !state.windows.is_empty(),
-                );
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-
-    let raw_out = out_handle.join().unwrap_or_default();
-    let outcome = access::resolve_prompt_outcome(
-        &nonce,
-        timed_out,
-        status.is_some_and(|s| s.success()),
-        &raw_out,
-    );
 
     state.emit_event(AgentEventKind::AccessRequest {
         net: need_net,

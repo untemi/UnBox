@@ -53,8 +53,8 @@ Host
   `zxdg_decoration_manager_v1` (server-side decorations), `wl_seat` (pointer +
   XKB keyboard), `zwp_relative_pointer_manager_v1`,
   `zwp_pointer_constraints_v1` (locked and confined pointer surfaces),
-  `wl_data_device_manager` (in-process clipboard), `wl_output`,
-  `wp_viewporter`.
+  `zwp_virtual_keyboard_manager_v1`, `wl_data_device_manager` (in-process
+  clipboard), `wl_output`, `wp_viewporter`.
 - **Rendering & capture**: uses headless Smithay `GlesRenderer` (via
   `EGL_EXT_platform_device`) when a usable `/dev/dri` GPU is present (enabled by
   default, disable with `--no-gpu`), and automatically falls back to
@@ -138,5 +138,6 @@ Host
   declared runtime/app extensions (GL, Vulkan, codecs, locales, themes),
   synthetic `/etc`, private `/var`, and read-only `/run/host/{fonts,share/icons}`
   directly before `pivot_root`, sets standard `FLATPAK_ID` and per-app
-  `$HOME/.var/app/<app-id>` XDG environment paths, and avoids nested `bwrap`
-  while keeping every UnBox sandbox layer active.
+  `$HOME/.var/app/<app-id>` XDG environment paths (including `[Context] persistent=...`
+  relative path symlinks when that per-app directory is present), and avoids nested
+  `bwrap` while keeping every UnBox sandbox layer active.

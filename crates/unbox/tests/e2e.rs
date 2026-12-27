@@ -1714,6 +1714,45 @@ fn mcp_relative_pointer_move_and_batch_misplaced_key_validation() {
     assert!(msg.starts_with("invalid_args:"), "got: {msg}");
     assert!(msg.contains("step 0") && msg.contains("action") && msg.contains("\"args\": {...}"));
 
+    // Relative drag, explicit button down/up, single-key hold_ms, and redacted text_file.
+    let (rel_drag, _) = mcp.call(
+        "click",
+        json!({"action": "drag", "dx": 30, "dy": -10, "steps": 4, "duration_ms": 40}),
+    );
+    assert_eq!(rel_drag["ok"], true);
+    assert_eq!(rel_drag["relative"], true);
+    assert_eq!(rel_drag["dx"], 30);
+    assert_eq!(rel_drag["dy"], -10);
+
+    let (btn_down, _) = mcp.call("click", json!({"action": "down", "button": 1}));
+    assert_eq!(btn_down["ok"], true);
+    assert_eq!(btn_down["state"], "down");
+    let (btn_up, _) = mcp.call("click", json!({"action": "up", "button": 1}));
+    assert_eq!(btn_up["ok"], true);
+    assert_eq!(btn_up["state"], "up");
+
+    let (held_key, _) = mcp.call("type", json!({"action": "key", "key": "w", "hold_ms": 60}));
+    assert_eq!(held_key["ok"], true);
+    assert_eq!(held_key["hold_ms"], 60);
+
+    // Stage a secret file in /sandbox/in and type it via text_file; verify response is redacted.
+    mcp.call(
+        "files",
+        json!({"action": "put", "name": "cred.txt", "text": "s3cr3t-pass\n", "overwrite": true}),
+    );
+    let staged_host_path = PathBuf::from(started["base"].as_str().unwrap())
+        .join("in")
+        .join("cred.txt");
+    let (typed_file, _) = mcp.call(
+        "type",
+        json!({"action": "type", "text_file": staged_host_path.to_str().unwrap()}),
+    );
+    assert_eq!(typed_file["ok"], true);
+    assert_eq!(typed_file["typed_file"], true);
+    assert_eq!(typed_file["chars"], 11);
+    assert_eq!(typed_file["method"], "keys");
+    assert!(!typed_file.to_string().contains("s3cr3t-pass"));
+
     mcp.call("session", json!({"action": "stop"}));
 }
 

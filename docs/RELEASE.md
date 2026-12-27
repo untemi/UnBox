@@ -5,6 +5,24 @@
 Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
 agent runs:
 
+- **Pointer-lock input safety, relative drags, longer key holds, Flatpak
+  `persistent=` support, and redacted `text_file` typing**:
+  - Extended `click` with relative `dx`/`dy` on `action: "drag"`, plus explicit
+    `action: "down"` and `action: "up"` pointer button controls.
+  - Omitted stale frozen `pointer`/`x`/`y` coordinates across `status`,
+    `screenshot`, `click`, and `after` metadata while `pointer_constraint` is
+    `"locked"`, and rejected absolute `x`/`y`/`to_x`/`to_y` inputs under pointer
+    lock so locked sessions fail fast instead of jumping.
+  - Added `hold_ms` (1 to 10000ms) and raised `delay_ms` (up to 5000ms) on
+    `type {action: "key"}` for single-call sustained key holds.
+  - Added Flatpak `[Context] persistent=...` relative-path mapping inside
+    `flatpak::apply_env` when `$HOME/.var/app/<app-id>` is mounted (rejecting
+    absolute paths and `..`).
+  - Advertised `zwp_virtual_keyboard_manager_v1` in the embedded compositor and
+    added redacted `type {action: "type", text_file: "..."}` typing (keystrokes
+    only, max 4096 bytes, sensitive-path blocklist, preapproved for `/sandbox/in`
+    and human-declared `--allow-type-file <DIR>`, and gated behind the
+    host-desktop approval overlay for other host files).
 - **Configurable MCP inline image budget (`--max-inline-bytes` /
   `--no-inline-images`)**: `unbox mcp` now supports `--max-inline-bytes <BYTES>`
   (automatically re-encoding oversized inline MCP image blocks into a compact
