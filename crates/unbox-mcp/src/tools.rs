@@ -117,13 +117,13 @@ pub fn list_tools() -> Vec<Value> {
                     "format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg" },
                     "quality": { "type": "integer", "minimum": 1, "maximum": 100, "default": 80 },
                     "scale": { "type": "number", "minimum": 0.1, "maximum": 4.0, "default": 1.0 },
-                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Pixel spacing for labeled coordinate grid (requires scale=1). Draws faint half-step dashed sub-grid automatically when >= 40." },
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Pixel spacing in true screen coordinates for labeled coordinate grid (works at any scale, including compact 0.5x captures). Draws a faint half-step dashed sub-grid automatically when spacing permits." },
                     "mark": {
                         "oneOf": [
                             { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
                             { "type": "string", "enum": ["last"] }
                         ],
-                        "description": "Draw a crosshair at [x, y] or 'last' (last clicked position). Requires scale=1."
+                        "description": "Draw a crosshair at [x, y] or 'last' (last clicked position)."
                     },
                     "save_name": { "type": "string", "description": "Optional single filename (no slashes) to save under the session shots directory; returned in meta.path. Ending in .png auto-selects PNG when format is omitted." },
                     "sample": {
@@ -139,13 +139,13 @@ pub fn list_tools() -> Vec<Value> {
                     },
                     "no_image": { "type": "boolean", "default": false, "description": "Return only metadata/samples/hash without attaching a base64 image." },
                     "if_changed": { "type": "boolean", "default": false, "description": "Skip encoding and disk write if the frame is unchanged since the last screenshot." },
-                    "cursor": { "type": "boolean", "default": true, "description": "Draw the live pointer cursor and translucent cyan full-screen alignment hairlines with edge coordinate badges (drawn after sampling/diffing; set false for a raw capture)." }
+                    "cursor": { "type": "boolean", "default": true, "description": "Draw the live pointer cursor and translucent cyan full-screen alignment hairlines with edge coordinate badges (drawn after sampling/diffing; automatically suppressed when pointer_constraint='locked'; set false for a raw capture)." }
                 }
             }
         }),
         json!({
             "name": "click",
-            "description": "Send pointer input (click, move, drag, scroll) directly to the embedded compositor (including Wayland relative pointer motion and pointer constraints). On action='move', pass absolute x/y or relative dx/dy deltas (with optional steps and duration_ms for smooth multi-step relative motion, including on pointer-locked surfaces). Clicks auto-hover (default hover_ms=40 with cross-panel approach) and hold (default hold_ms=50) in compat pace; set pace='fast' for low-latency bursts (0ms hover, 8ms hold). Scroll supports direction ('up'|'down'|'left'|'right') + amount or raw scroll_dx/scroll_dy. Set check_change=true to report noise-tolerant pixel diff bbox and changed_pct (optionally scoped to region), expect_change=true to fail fast on a no-op, or after='changed_crop'|'full'|'thumbnail' to fuse settled post-action observation (with changed/changed_box/changed_pct/pointer and popup_delta metadata) into one round trip.",
+            "description": "Send pointer input (click, move, drag, scroll) directly to the embedded compositor (including Wayland relative pointer motion and pointer constraints). On action='move' or action='click', pass either absolute x/y or relative dx/dy deltas (with optional steps and duration_ms for smooth multi-step relative motion, including move+click in one call on pointer-locked surfaces). Pace profiles: 'compat' (default: 40ms hover, 50ms hold), 'fast' (0ms hover, 8ms hold), or 'slow' (80ms hover, 110ms hold for remote-rendered or frame-polled UIs). Optional wait_ms pauses after the input before settling/capturing after='changed_crop'|'full'|'thumbnail' (all supporting true-screen-coordinate grid).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -153,17 +153,17 @@ pub fn list_tools() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["click", "move", "drag", "scroll"], "default": "click" },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
-                    "dx": { "type": "integer", "minimum": -10000, "maximum": 10000, "description": "Relative horizontal pointer delta in logical pixels for action='move' (mutually exclusive with x/y)." },
-                    "dy": { "type": "integer", "minimum": -10000, "maximum": 10000, "description": "Relative vertical pointer delta in logical pixels for action='move' (mutually exclusive with x/y)." },
-                    "steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Optional number of incremental steps to split relative dx/dy motion across on action='move'." },
+                    "dx": { "type": "integer", "minimum": -10000, "maximum": 10000, "description": "Relative horizontal pointer delta in logical pixels for action='move' or action='click' (mutually exclusive with x/y)." },
+                    "dy": { "type": "integer", "minimum": -10000, "maximum": 10000, "description": "Relative vertical pointer delta in logical pixels for action='move' or action='click' (mutually exclusive with x/y)." },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Optional number of incremental steps to split relative dx/dy motion across on action='move' or action='click'." },
                     "to_x": { "type": "integer" },
                     "to_y": { "type": "integer" },
                     "window": { "type": ["integer", "string"] },
                     "button": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1 },
                     "count": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1 },
-                    "pace": { "type": "string", "enum": ["compat", "fast"], "default": "compat", "description": "Input timing profile: 'compat' for hover-sensitive UIs, 'fast' for rapid bursts." },
-                    "hover_ms": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Hover dwell before click/drag (defaults to 40 in compat, 0 in fast)." },
-                    "hold_ms": { "type": "integer", "minimum": 5, "maximum": 500, "description": "Button hold duration (defaults to 50 in compat, 8 in fast)." },
+                    "pace": { "type": "string", "enum": ["compat", "fast", "slow"], "default": "compat", "description": "Input timing profile: 'compat' for standard UIs, 'fast' for rapid bursts, 'slow' for remote-rendered or frame-polled UIs." },
+                    "hover_ms": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Hover dwell before click/drag (defaults to 40 in compat, 0 in fast, 80 in slow)." },
+                    "hold_ms": { "type": "integer", "minimum": 5, "maximum": 500, "description": "Button hold duration (defaults to 50 in compat, 8 in fast, 110 in slow)." },
                     "duration_ms": { "type": "integer", "minimum": 10, "maximum": 2000, "description": "Duration in ms for drag (default 150) or multi-step relative move." },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction (preferred over raw scroll_dx/scroll_dy)." },
                     "amount": { "type": "integer", "minimum": 1, "maximum": 50, "default": 3, "description": "Scroll steps when direction is set." },
@@ -180,15 +180,16 @@ pub fn list_tools() -> Vec<Value> {
                     "check_change": { "type": "boolean", "default": false, "description": "Return whether pixels changed and changed_box [x, y, w, h]." },
                     "expect_change": { "type": "boolean", "default": false, "description": "Fail with no_change: if the action produces no visible screen change within settle_ms." },
                     "settle_ms": { "type": "integer", "minimum": 20, "maximum": 3000, "default": 350, "description": "Max wait for screen diff when check_change, expect_change, or after='changed_crop' is set." },
-                    "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none", "description": "Attach a post-action observation image in the same response: 'changed_crop' crops around changed_box padded by crop_pad; 'thumbnail' returns a compact 0.5x JPEG." },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 0, "description": "Optional extra delay in ms pumped after input before settling and capturing the after image." },
+                    "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none", "description": "Attach a post-action observation image in the same response: 'changed_crop' crops around changed_box padded by crop_pad; 'thumbnail' returns a compact 0.5x JPEG (supports screen-aligned grid)." },
                     "crop_pad": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24, "description": "Padding in pixels around changed_box when after='changed_crop'." },
-                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after='changed_crop' or after='full' captures." }
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after captures (works on changed_crop, full, and thumbnail)." }
                 }
             }
         }),
         json!({
             "name": "type",
-            "description": "Send keyboard input directly to the focused (or specified) window: type text, tap/hold/release a key (supports XKB/numpad names like KP_0-KP_9, KP_Decimal, KP_Enter, F1-F24, and standard aliases), send a hotkey combo (e.g. ctrl+c), or release all held keys. Optionally pass x and y to move the pointer into a target sub-panel first for pointer-routed apps. Supports pace='fast', scoped region diff, check_change/expect_change, and fused post-action capture via after.",
+            "description": "Send keyboard input directly to the focused (or specified) window: type text, tap/hold/release a key (supports XKB/numpad names like KP_0-KP_9, KP_Decimal, KP_Enter, F1-F24, and standard aliases), send a hotkey combo (e.g. ctrl+c), or release all held keys. Optionally pass x and y to move the pointer into a target sub-panel first for pointer-routed apps. Supports pace ('compat'|'fast'|'slow'), wait_ms, scoped region diff, check_change/expect_change, and fused post-action capture via after.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -200,8 +201,8 @@ pub fn list_tools() -> Vec<Value> {
                     "x": { "type": "integer", "description": "Optional target X (paired with y) to move the pointer before dispatching keyboard input." },
                     "y": { "type": "integer", "description": "Optional target Y (paired with x) to move the pointer before dispatching keyboard input." },
                     "window": { "type": ["integer", "string"] },
-                    "pace": { "type": "string", "enum": ["compat", "fast"], "default": "compat", "description": "Input timing profile: 'compat' or 'fast'." },
-                    "delay_ms": { "type": "integer", "minimum": 1, "maximum": 250, "description": "Per-keystroke press/release delay (defaults to 4 in compat, 1 in fast)." },
+                    "pace": { "type": "string", "enum": ["compat", "fast", "slow"], "default": "compat", "description": "Input timing profile: 'compat', 'fast', or 'slow' (100ms holds for remote-rendered or frame-polled UIs)." },
+                    "delay_ms": { "type": "integer", "minimum": 1, "maximum": 250, "description": "Per-keystroke press/release delay (defaults to 4 for type / 20 for key tap in compat, 1 in fast, 100 in slow)." },
                     "method": { "type": "string", "enum": ["auto", "keys", "paste"], "default": "auto", "description": "Typing method: 'auto' chooses keys (<=128 ASCII chars) or clipboard paste (>128 chars or non-ASCII)." },
                     "region": {
                         "type": "array",
@@ -213,15 +214,16 @@ pub fn list_tools() -> Vec<Value> {
                     "check_change": { "type": "boolean", "default": false },
                     "expect_change": { "type": "boolean", "default": false },
                     "settle_ms": { "type": "integer", "minimum": 20, "maximum": 3000, "default": 350 },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 0, "description": "Optional extra delay in ms pumped after input before settling and capturing the after image." },
                     "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none" },
                     "crop_pad": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24 },
-                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after='changed_crop' or after='full' captures." }
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after captures (works on changed_crop, full, and thumbnail)." }
                 }
             }
         }),
         json!({
             "name": "wait",
-            "description": "Wait for a duration ('time'), a window to open/close ('window'/'window_gone'), pixels to change ('change', returns changed_box), or pixels to stop changing ('stable'). Supports optional window and region scoping on 'stable' and 'change'.",
+            "description": "Wait for a duration ('time'), a window to open/close ('window'/'window_gone'), pixels to change ('change', returns changed_box), or pixels to stop changing ('stable'). Supports optional window and region scoping on 'stable' and 'change', plus optional fused post-wait observation via after ('full'|'thumbnail'|'changed_crop') and grid to avoid a separate screenshot call.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -242,7 +244,10 @@ pub fn list_tools() -> Vec<Value> {
                     },
                     "ms": { "type": "integer", "minimum": 0, "maximum": 60000, "default": 500 },
                     "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 120000, "default": 5000 },
-                    "quiet_ms": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 300 }
+                    "quiet_ms": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 300 },
+                    "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none", "description": "Attach a settled post-wait image in the same response ('thumbnail' returns a compact 0.5x JPEG; 'changed_crop' crops around changed_box on kind='change')." },
+                    "crop_pad": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24, "description": "Padding in pixels around changed_box when after='changed_crop'." },
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after captures." }
                 }
             }
         }),

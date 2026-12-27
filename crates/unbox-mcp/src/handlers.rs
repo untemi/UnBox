@@ -462,6 +462,7 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let settle_ms = opt_u64_range(args, "settle_ms", 20, 3000)?.unwrap_or(350);
+    let wait_ms = opt_u64_range(args, "wait_ms", 0, 15_000)?.unwrap_or(0);
 
     let x = opt_i32(args, "x")?;
     let y = opt_i32(args, "y")?;
@@ -469,8 +470,11 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
     let dy = opt_i32_range(args, "dy", -10_000, 10_000)?;
     let steps = opt_u64_range(args, "steps", 1, 200)?.map(|v| v as u32);
     if dx.is_some() || dy.is_some() {
-        if action != PointerOp::Move {
-            return Err("invalid_args: dx and dy are only supported with action='move'".into());
+        if !matches!(action, PointerOp::Move | PointerOp::Click) {
+            return Err(
+                "invalid_args: dx and dy are only supported with action='move' or action='click'"
+                    .into(),
+            );
         }
         if x.is_some() || y.is_some() {
             return Err(
@@ -478,7 +482,10 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
             );
         }
     } else if steps.is_some() {
-        return Err("invalid_args: steps requires relative dx or dy on action='move'".into());
+        return Err(
+            "invalid_args: steps requires relative dx or dy on action='move' or action='click'"
+                .into(),
+        );
     }
 
     Ok(DaemonRequest::Pointer {
@@ -505,6 +512,7 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         check_change,
         expect_change,
         settle_ms,
+        wait_ms,
         after,
         crop_pad,
         grid,
@@ -555,7 +563,17 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
     if x.is_some() != y.is_some() {
         return Err("invalid_args: x and y must both be provided when targeting a point".into());
     }
-    let default_delay = if pace == InputPace::Fast { 1 } else { 4 };
+    let default_delay = match pace {
+        InputPace::Fast => 1,
+        InputPace::Compat => {
+            if action == KeyOp::Tap {
+                20
+            } else {
+                4
+            }
+        }
+        InputPace::Slow => 100,
+    };
     let delay_ms = opt_u64_range(args, "delay_ms", 1, 250)?.unwrap_or(default_delay);
     let (window_id, window_query) = parse_window_selector(args.get("window"));
     let check_change = args
@@ -567,6 +585,7 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let settle_ms = opt_u64_range(args, "settle_ms", 20, 3000)?.unwrap_or(350);
+    let wait_ms = opt_u64_range(args, "wait_ms", 0, 15_000)?.unwrap_or(0);
 
     Ok(DaemonRequest::Keyboard {
         action,
@@ -587,6 +606,7 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
         check_change,
         expect_change,
         settle_ms,
+        wait_ms,
         after,
         crop_pad,
         grid,
@@ -609,6 +629,9 @@ fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
     };
     let (window_id, window_query) = parse_window_selector(args.get("window"));
     let region = parse_region(args.get("region"))?;
+    let after = parse_after(args.get("after"))?;
+    let crop_pad = opt_u64_range(args, "crop_pad", 0, 200)?.unwrap_or(24) as u32;
+    let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
     Ok(DaemonRequest::Wait {
         kind,
         window_id,
@@ -617,6 +640,9 @@ fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
         timeout_ms: opt_u64_range(args, "timeout_ms", 50, 120_000)?.unwrap_or(5_000),
         quiet_ms: opt_u64_range(args, "quiet_ms", 50, 10_000)?.unwrap_or(300),
         ms: opt_u64_range(args, "ms", 0, 60_000)?.unwrap_or(500),
+        after,
+        crop_pad,
+        grid,
     })
 }
 
@@ -1310,7 +1336,8 @@ fn parse_pace(val: Option<&Value>) -> Result<InputPace, String> {
         Some(v) => match v.as_str() {
             Some("compat") => Ok(InputPace::Compat),
             Some("fast") => Ok(InputPace::Fast),
-            _ => Err("invalid_args: pace must be 'compat' or 'fast'".into()),
+            Some("slow") => Ok(InputPace::Slow),
+            _ => Err("invalid_args: pace must be 'compat', 'fast', or 'slow'".into()),
         },
     }
 }
@@ -1683,16 +1710,42 @@ mod tests {
             other => panic!("expected Pointer request, got {other:?}"),
         }
 
-        // Reject dx/dy on non-move actions.
-        assert!(
-            build_click_request(&json!({"action": "click", "dx": 10}))
-                .unwrap_err()
-                .contains("only supported with action='move'")
-        );
+        // Relative move+click in one call is also supported.
+        match build_click_request(&json!({
+            "action": "click",
+            "dx": 30,
+            "dy": -15,
+            "pace": "slow",
+            "wait_ms": 500
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Pointer {
+                action,
+                dx,
+                dy,
+                pace,
+                wait_ms,
+                ..
+            } => {
+                assert_eq!(action, PointerOp::Click);
+                assert_eq!((dx, dy), (Some(30), Some(-15)));
+                assert_eq!(pace, InputPace::Slow);
+                assert_eq!(wait_ms, 500);
+            }
+            other => panic!("expected Pointer request, got {other:?}"),
+        }
+
+        // Reject dx/dy on drag and scroll actions.
         assert!(
             build_click_request(&json!({"action": "drag", "dy": 10, "to_x": 20, "to_y": 20}))
                 .unwrap_err()
-                .contains("only supported with action='move'")
+                .contains("only supported with action='move' or action='click'")
+        );
+        assert!(
+            build_click_request(&json!({"action": "scroll", "dx": 10, "direction": "down"}))
+                .unwrap_err()
+                .contains("only supported with action='move' or action='click'")
         );
 
         // Reject mixing absolute x/y and relative dx/dy.
@@ -1709,11 +1762,57 @@ mod tests {
                 .contains("steps requires relative dx or dy")
         );
 
-        // Reject out-of-range dx/dy and steps.
+        // Reject out-of-range dx/dy, steps, and wait_ms.
         assert!(build_click_request(&json!({"action": "move", "dx": 20_000})).is_err());
         assert!(build_click_request(&json!({"action": "move", "dy": -20_000})).is_err());
         assert!(build_click_request(&json!({"action": "move", "dx": 10, "steps": 0})).is_err());
         assert!(build_click_request(&json!({"action": "move", "dx": 10, "steps": 201})).is_err());
+        assert!(build_click_request(&json!({"wait_ms": 20_000})).is_err());
+
+        // Type pace defaults: compat key tap holds 20ms, slow holds 100ms, fast holds 1ms.
+        match build_type_request(&json!({"action": "key", "key": "F4"})).unwrap() {
+            DaemonRequest::Keyboard { delay_ms, pace, .. } => {
+                assert_eq!(pace, InputPace::Compat);
+                assert_eq!(delay_ms, 20);
+            }
+            other => panic!("expected Keyboard request, got {other:?}"),
+        }
+        match build_type_request(
+            &json!({"action": "key", "key": "F4", "pace": "slow", "wait_ms": 300}),
+        )
+        .unwrap()
+        {
+            DaemonRequest::Keyboard {
+                delay_ms,
+                pace,
+                wait_ms,
+                ..
+            } => {
+                assert_eq!(pace, InputPace::Slow);
+                assert_eq!(delay_ms, 100);
+                assert_eq!(wait_ms, 300);
+            }
+            other => panic!("expected Keyboard request, got {other:?}"),
+        }
+
+        // Wait supports after, crop_pad, and grid.
+        match build_wait_request(
+            &json!({"kind": "time", "ms": 250, "after": "thumbnail", "grid": 100, "crop_pad": 32}),
+        )
+        .unwrap()
+        {
+            DaemonRequest::Wait {
+                after,
+                grid,
+                crop_pad,
+                ..
+            } => {
+                assert_eq!(after, AfterAction::Thumbnail);
+                assert_eq!(grid, 100);
+                assert_eq!(crop_pad, 32);
+            }
+            other => panic!("expected Wait request, got {other:?}"),
+        }
     }
 
     #[test]

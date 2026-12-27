@@ -80,6 +80,7 @@ pub enum InputPace {
     #[default]
     Compat,
     Fast,
+    Slow,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +207,8 @@ pub struct ScreenshotMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pointer: Option<[i32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_constraint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_age_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -302,6 +305,8 @@ pub enum DaemonRequest {
         #[serde(default = "default_settle_ms")]
         settle_ms: u64,
         #[serde(default)]
+        wait_ms: u64,
+        #[serde(default)]
         after: AfterAction,
         #[serde(default = "default_crop_pad")]
         crop_pad: u32,
@@ -333,6 +338,8 @@ pub enum DaemonRequest {
         #[serde(default = "default_settle_ms")]
         settle_ms: u64,
         #[serde(default)]
+        wait_ms: u64,
+        #[serde(default)]
         after: AfterAction,
         #[serde(default = "default_crop_pad")]
         crop_pad: u32,
@@ -359,6 +366,12 @@ pub enum DaemonRequest {
         timeout_ms: u64,
         quiet_ms: u64,
         ms: u64,
+        #[serde(default)]
+        after: AfterAction,
+        #[serde(default = "default_crop_pad")]
+        crop_pad: u32,
+        #[serde(default)]
+        grid: u32,
     },
     Assert(AssertSpec),
     Batch {

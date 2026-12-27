@@ -1649,6 +1649,54 @@ fn mcp_relative_pointer_move_and_batch_misplaced_key_validation() {
     assert_eq!(rel["x"], 145);
     assert_eq!(rel["y"], 100);
 
+    // Relative move + click in a single call with pace='slow', wait_ms, and scaled thumbnail + grid.
+    let (rel_click, rel_click_img) = mcp.call(
+        "click",
+        json!({
+            "action": "click",
+            "dx": -25,
+            "dy": 15,
+            "pace": "slow",
+            "wait_ms": 30,
+            "after": "thumbnail",
+            "grid": 100
+        }),
+    );
+    assert_eq!(rel_click["ok"], true);
+    assert_eq!(rel_click["relative"], true);
+    assert_eq!(rel_click["button"], 1);
+    assert_eq!(rel_click["x"], 120);
+    assert_eq!(rel_click["y"], 115);
+    assert_eq!(rel_click["shot_width"], 400);
+    assert_eq!(rel_click["shot_height"], 300);
+    assert_eq!(
+        rel_click_img.expect("thumbnail image attached")["mimeType"],
+        "image/jpeg"
+    );
+
+    // Wait with fused after='thumbnail' and screen-aligned grid in one round trip.
+    let (waited, waited_img) = mcp.call(
+        "wait",
+        json!({"kind": "time", "ms": 20, "after": "thumbnail", "grid": 100}),
+    );
+    assert_eq!(waited["ok"], true);
+    assert_eq!(waited["shot_width"], 400);
+    assert_eq!(waited["shot_height"], 300);
+    assert!(Path::new(waited["shot_path"].as_str().unwrap()).is_file());
+    assert_eq!(
+        waited_img.expect("wait image attached")["mimeType"],
+        "image/jpeg"
+    );
+
+    // Screenshot supports grid and mark at non-1.0 scale.
+    let (scaled_shot, scaled_img) = mcp.call(
+        "screenshot",
+        json!({"scale": 0.5, "grid": 100, "mark": [100, 100], "quality": 70}),
+    );
+    assert_eq!(scaled_shot["width"], 400);
+    assert_eq!(scaled_shot["height"], 300);
+    assert!(scaled_img.is_some());
+
     // Misplaced tool parameters on a batch step fail fast with invalid_args:.
     let bad_batch = mcp.rpc(
         "tools/call",

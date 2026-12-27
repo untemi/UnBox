@@ -303,12 +303,18 @@ pub fn process_rgba(
         img = image::imageops::crop_imm(&img, r.x as u32, r.y as u32, r.width, r.height).to_image();
     }
 
+    let pre_scale_w = img.width() as i32;
+    let pre_scale_h = img.height() as i32;
+
+    if let Some([mx, my]) = mark
+        && (mx < 0 || my < 0 || mx >= pre_scale_w || my >= pre_scale_h)
+    {
+        return Err(Error::InvalidArgument(
+            "mark coordinates must be inside the image".into(),
+        ));
+    }
+
     if (scale - 1.0).abs() > f32::EPSILON {
-        if grid > 0 || mark.is_some() {
-            return Err(Error::InvalidArgument(
-                "grid and mark require scale=1".into(),
-            ));
-        }
         let nw = ((img.width() as f32) * scale).round().max(1.0) as u32;
         let nh = ((img.height() as f32) * scale).round().max(1.0) as u32;
         img = image::imageops::resize(&img, nw, nh, FilterType::Triangle);
@@ -316,7 +322,15 @@ pub fn process_rgba(
 
     if grid > 0 {
         let (ox, oy) = region.map(|r| (r.x, r.y)).unwrap_or((0, 0));
-        draw_grid(&mut img, grid.max(20), ox, oy);
+        draw_grid(
+            &mut img,
+            grid.max(20),
+            ox,
+            oy,
+            pre_scale_w,
+            pre_scale_h,
+            scale,
+        );
     }
     if let Some(cur) = cursor {
         let px = ((cur.x as f32) * scale).round() as i32;
@@ -326,12 +340,13 @@ pub fn process_rgba(
         }
     }
     if let Some([mx, my]) = mark {
-        if mx < 0 || my < 0 || mx >= img.width() as i32 || my >= img.height() as i32 {
-            return Err(Error::InvalidArgument(
-                "mark coordinates must be inside the image".into(),
-            ));
-        }
-        draw_mark(&mut img, mx, my);
+        let px = ((mx as f32) * scale)
+            .round()
+            .clamp(0.0, img.width().saturating_sub(1) as f32) as i32;
+        let py = ((my as f32) * scale)
+            .round()
+            .clamp(0.0, img.height().saturating_sub(1) as f32) as i32;
+        draw_mark(&mut img, px, py);
     }
 
     let width = img.width();
@@ -391,7 +406,15 @@ fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>) {
     dst[3] = 255;
 }
 
-fn draw_grid(img: &mut RgbaImage, step: u32, origin_x: i32, origin_y: i32) {
+fn draw_grid(
+    img: &mut RgbaImage,
+    step: u32,
+    origin_x: i32,
+    origin_y: i32,
+    src_w: i32,
+    src_h: i32,
+    scale: f32,
+) {
     let w = img.width() as i32;
     let h = img.height() as i32;
     let step_i = step as i32;
@@ -400,9 +423,9 @@ fn draw_grid(img: &mut RgbaImage, step: u32, origin_x: i32, origin_y: i32) {
     let label_bg = Rgba([0, 0, 0, 185]);
     let label_fg = Rgba([255, 214, 10, 255]);
 
-    // Align grid lines to exact multiples of `step` in screen coordinates so
-    // cropped regions and `after: "changed_crop"` shots show directly clickable
-    // coordinates without manual origin math.
+    // Align grid lines to exact multiples of `step` in true screen coordinates
+    // so cropped and scaled captures (including `after: "thumbnail"`) display
+    // directly clickable screen coordinates without manual origin/scale math.
     let first_multiple = |start: i32, stride: i32| -> i32 {
         let rem = start.rem_euclid(stride);
         if rem == 0 {
@@ -412,14 +435,15 @@ fn draw_grid(img: &mut RgbaImage, step: u32, origin_x: i32, origin_y: i32) {
         }
     };
 
-    // Draw a subtle dashed half-step sub-grid when step >= 40 so dense UI
-    // controls are easy to measure without cluttering the image.
-    if step >= 40 {
+    // Draw a subtle dashed half-step sub-grid when scaled step spacing is wide
+    // enough to stay readable without cluttering compact thumbnails.
+    let scaled_step_px = step as f32 * scale;
+    if step >= 40 && scaled_step_px >= 36.0 {
         let half = (step / 2) as i32;
         let mut wx = first_multiple(origin_x, half);
-        while wx < origin_x + w {
+        while wx < origin_x + src_w {
             if wx.rem_euclid(step_i) != 0 {
-                let x = wx - origin_x;
+                let x = ((wx - origin_x) as f32 * scale).round() as i32;
                 for y in 0..h {
                     if (y / 4) % 2 == 0 {
                         blend_pixel(img, x, y, sub_line);
@@ -429,9 +453,9 @@ fn draw_grid(img: &mut RgbaImage, step: u32, origin_x: i32, origin_y: i32) {
             wx += half;
         }
         let mut wy = first_multiple(origin_y, half);
-        while wy < origin_y + h {
+        while wy < origin_y + src_h {
             if wy.rem_euclid(step_i) != 0 {
-                let y = wy - origin_y;
+                let y = ((wy - origin_y) as f32 * scale).round() as i32;
                 for x in 0..w {
                     if (x / 4) % 2 == 0 {
                         blend_pixel(img, x, y, sub_line);
@@ -446,8 +470,8 @@ fn draw_grid(img: &mut RgbaImage, step: u32, origin_x: i32, origin_y: i32) {
     if wx == 0 {
         wx = step_i;
     }
-    while wx < origin_x + w {
-        let x = wx - origin_x;
+    while wx < origin_x + src_w {
+        let x = ((wx - origin_x) as f32 * scale).round() as i32;
         for y in 0..h {
             blend_pixel(img, x, y, line);
         }
@@ -459,8 +483,8 @@ fn draw_grid(img: &mut RgbaImage, step: u32, origin_x: i32, origin_y: i32) {
     if wy == 0 {
         wy = step_i;
     }
-    while wy < origin_y + h {
-        let y = wy - origin_y;
+    while wy < origin_y + src_h {
+        let y = ((wy - origin_y) as f32 * scale).round() as i32;
         for x in 0..w {
             blend_pixel(img, x, y, line);
         }
@@ -728,5 +752,43 @@ mod tests {
         assert_eq!(stats.bbox, [3, 4, 2, 2]);
         assert_eq!(stats.changed_pixels, 4);
         assert!((stats.changed_pct - 4.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn scaled_capture_supports_screen_aligned_grid_and_mark() {
+        let rgba = vec![20u8; 4 * 400 * 200];
+        let enc = process_rgba(
+            rgba.clone(),
+            400,
+            200,
+            None,
+            0.5,
+            ImageFormat::Png,
+            80,
+            100,
+            Some([200, 100]),
+            None,
+        )
+        .expect("scaled grid and mark should succeed");
+        assert_eq!(enc.width, 200);
+        assert_eq!(enc.height, 100);
+
+        let plain = process_rgba(
+            rgba,
+            400,
+            200,
+            None,
+            0.5,
+            ImageFormat::Png,
+            80,
+            0,
+            None,
+            None,
+        )
+        .expect("plain scaled capture");
+        assert_ne!(
+            enc.sha256, plain.sha256,
+            "grid and mark overlays must render onto scaled output"
+        );
     }
 }

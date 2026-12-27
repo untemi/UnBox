@@ -5,6 +5,26 @@
 Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
 agent runs:
 
+- **Turn-efficiency and pointer-lock ergonomics**:
+  - Automatically suppress the frozen compositor cursor/crosshair overlay in
+    `screenshot` and `after` captures while a Wayland client holds an active
+    pointer lock, and surface `pointer_constraint` (`"locked"` / `"confined"`)
+    in `status`, `screenshot`, `click`, and `after` metadata.
+  - Extended relative `dx`/`dy` (with optional `steps` and `duration_ms`) to
+    `click {action: "click"}` so pointer-locked move+click runs in a single
+    call.
+  - Added `after` (`"full"`, `"thumbnail"`, `"changed_crop"`), `crop_pad`, and
+    `grid` directly on `wait`, plus optional `wait_ms` before `after` capture
+    on `click` and `type`, eliminating separate wait-then-screenshot round
+    trips.
+  - Enabled true-screen-coordinate `grid` and `mark` overlays at any `scale`
+    (including `0.5x` `after: "thumbnail"` captures) so agents get readable
+    coordinate grids at ~4x smaller JPEG sizes.
+  - Added `pace: "slow"` (80ms hover, 100-110ms key/button holds) for
+    remote-rendered or frame-polled UIs, raised default `compat` single-key
+    tap hold to 20ms (>1 60Hz frame), and added a generic nested-sandbox
+    diagnostic hint when a background binary fails due to an inner SUID/userns
+    sandbox refusal.
 - **Concurrent `--cow` overlayfs mounts without `EBUSY`**: when an active
   background process in a session already holds a `--cow` overlayfs mount on
   the session's shared `upper`/`work` directories, subsequent concurrent `exec`

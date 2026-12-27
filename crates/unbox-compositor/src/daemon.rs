@@ -526,10 +526,13 @@ fn dispatch_rpc_inner(
                 "renderer": state.renderer.kind_name(),
                 "policy": config.policy,
             });
-            if !popups.is_empty()
-                && let Some(obj) = data.as_object_mut()
-            {
-                obj.insert("popup_count".into(), json!(popups.len()));
+            if let Some(obj) = data.as_object_mut() {
+                if !popups.is_empty() {
+                    obj.insert("popup_count".into(), json!(popups.len()));
+                }
+                if let Some(constraint) = state.pointer_constraint_kind() {
+                    obj.insert("pointer_constraint".into(), json!(constraint));
+                }
             }
             DaemonResponse::Ok { data }
         }
@@ -600,6 +603,8 @@ fn dispatch_rpc_inner(
                 state.pointer_pos.x.round() as i32,
                 state.pointer_pos.y.round() as i32,
             ];
+            let pointer_constraint = state.pointer_constraint_kind();
+            let draw_cursor_overlay = cursor && pointer_constraint != Some("locked");
             let cache_key = ShotCacheKey {
                 frame_gen: state.frame_gen,
                 window_id: target_id,
@@ -609,7 +614,11 @@ fn dispatch_rpc_inner(
                 scale_bits: scale.to_bits(),
                 grid,
                 mark: mark.clone(),
-                cursor: if cursor { Some(pointer_xy) } else { None },
+                cursor: if draw_cursor_overlay {
+                    Some(pointer_xy)
+                } else {
+                    None
+                },
                 has_save_path: save_path.is_some(),
             };
 
@@ -619,21 +628,25 @@ fn dispatch_rpc_inner(
                 && state.last_shot_key.as_ref() == Some(&cache_key)
                 && let Some(prev_hash) = state.last_frame_hash.as_deref()
             {
-                return DaemonResponse::Ok {
-                    data: json!({
-                        "width": state.last_shot_dims.0,
-                        "height": state.last_shot_dims.1,
-                        "origin": state.last_shot_origin,
-                        "frame": if target_id.is_some() { "window" } else { "screen" },
-                        "format": format,
-                        "bytes": state.last_shot_bytes,
-                        "sha256": prev_hash,
-                        "pointer": pointer_xy,
-                        "frame_age_ms": state.frame_age_ms(),
-                        "unchanged": true,
-                        "skipped": true,
-                    }),
-                };
+                let mut skipped = json!({
+                    "width": state.last_shot_dims.0,
+                    "height": state.last_shot_dims.1,
+                    "origin": state.last_shot_origin,
+                    "frame": if target_id.is_some() { "window" } else { "screen" },
+                    "format": format,
+                    "bytes": state.last_shot_bytes,
+                    "sha256": prev_hash,
+                    "pointer": pointer_xy,
+                    "frame_age_ms": state.frame_age_ms(),
+                    "unchanged": true,
+                    "skipped": true,
+                });
+                if let Some(c) = pointer_constraint
+                    && let Some(obj) = skipped.as_object_mut()
+                {
+                    obj.insert("pointer_constraint".into(), json!(c));
+                }
+                return DaemonResponse::Ok { data: skipped };
             }
 
             let rendered = match state.render_rgba(target_id) {
@@ -714,6 +727,7 @@ fn dispatch_rpc_inner(
                     sha256,
                     unchanged,
                     pointer: Some(pointer_xy),
+                    pointer_constraint: pointer_constraint.map(str::to_string),
                     frame_age_ms: Some(state.frame_age_ms()),
                     path: None,
                     samples,
@@ -738,7 +752,10 @@ fn dispatch_rpc_inner(
                 }
             };
 
-            let cursor_overlay = if cursor {
+            // Suppress the compositor cursor overlay when a Wayland client holds
+            // an active pointer lock so callers are not misled by the frozen
+            // pre-lock logical coordinate instead of the client's own cursor.
+            let cursor_overlay = if draw_cursor_overlay {
                 Some(capture::CursorOverlay {
                     x: pointer_xy[0] - resolved_origin[0],
                     y: pointer_xy[1] - resolved_origin[1],
@@ -844,6 +861,7 @@ fn dispatch_rpc_inner(
                 sha256: encoded.sha256,
                 unchanged,
                 pointer: Some(pointer_xy),
+                pointer_constraint: pointer_constraint.map(str::to_string),
                 frame_age_ms: Some(state.frame_age_ms()),
                 path: saved,
                 samples,
@@ -891,6 +909,7 @@ fn dispatch_rpc_inner(
             check_change,
             expect_change,
             settle_ms,
+            wait_ms,
             after,
             crop_pad,
             grid,
@@ -918,6 +937,7 @@ fn dispatch_rpc_inner(
             check_change,
             expect_change,
             settle_ms,
+            wait_ms,
             after,
             crop_pad,
             grid,
@@ -943,6 +963,7 @@ fn dispatch_rpc_inner(
             check_change,
             expect_change,
             settle_ms,
+            wait_ms,
             after,
             crop_pad,
             grid,
@@ -962,6 +983,7 @@ fn dispatch_rpc_inner(
             check_change,
             expect_change,
             settle_ms,
+            wait_ms,
             after,
             crop_pad,
             grid,
@@ -1024,6 +1046,9 @@ fn dispatch_rpc_inner(
             timeout_ms,
             quiet_ms,
             ms,
+            after,
+            crop_pad,
+            grid,
         } => handle_wait(
             kind,
             window_id,
@@ -1032,6 +1057,10 @@ fn dispatch_rpc_inner(
             timeout_ms,
             quiet_ms,
             ms,
+            after,
+            crop_pad,
+            grid,
+            config,
             display,
             wl_listener,
             state,
@@ -1109,6 +1138,9 @@ fn handle_batch(
                 after: AfterAction::ChangedCrop | AfterAction::Full | AfterAction::Thumbnail,
                 ..
             } | DaemonRequest::Keyboard {
+                after: AfterAction::ChangedCrop | AfterAction::Full | AfterAction::Thumbnail,
+                ..
+            } | DaemonRequest::Wait {
                 after: AfterAction::ChangedCrop | AfterAction::Full | AfterAction::Thumbnail,
                 ..
             }
@@ -1454,6 +1486,63 @@ fn handle_window_action(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn apply_relative_move(
+    total_dx: i32,
+    total_dy: i32,
+    steps: Option<u32>,
+    duration_ms: Option<u64>,
+    pace: InputPace,
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+) -> u32 {
+    let step_count = match (steps, duration_ms) {
+        (Some(s), _) => s.clamp(1, 200),
+        (None, Some(dur)) => (dur / 10).clamp(2, 100) as u32,
+        (None, None) => 1,
+    };
+    let move_dur_ms = match duration_ms {
+        Some(dur) => dur.clamp(10, 2000),
+        None if step_count > 1 => match pace {
+            InputPace::Fast => 0,
+            InputPace::Compat => (step_count as u64 * 8).min(300),
+            InputPace::Slow => (step_count as u64 * 16).min(600),
+        },
+        None => 0,
+    };
+    let step_delay = if move_dur_ms > 0 && step_count > 1 {
+        Some(Duration::from_millis(
+            (move_dur_ms / step_count as u64).max(1),
+        ))
+    } else {
+        None
+    };
+
+    let mut prev_x = 0.0_f64;
+    let mut prev_y = 0.0_f64;
+    for i in 1..=step_count {
+        let (cum_x, cum_y) = if i == step_count {
+            (total_dx as f64, total_dy as f64)
+        } else {
+            let t = i as f64 / step_count as f64;
+            (total_dx as f64 * t, total_dy as f64 * t)
+        };
+        let step_dx = cum_x - prev_x;
+        let step_dy = cum_y - prev_y;
+        prev_x = cum_x;
+        prev_y = cum_y;
+        state.pointer_move_relative(step_dx, step_dy);
+        if let Some(delay) = step_delay {
+            pump_for(delay, display, wl_listener, state, last_frame_tick);
+        } else {
+            pump_wayland(display, wl_listener, state, last_frame_tick);
+        }
+    }
+    step_count
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_pointer(
     action: PointerOp,
     x: Option<i32>,
@@ -1478,6 +1567,7 @@ fn handle_pointer(
     check_change: bool,
     expect_change: bool,
     settle_ms: u64,
+    wait_ms: u64,
     after: AfterAction,
     crop_pad: u32,
     grid: u32,
@@ -1488,13 +1578,43 @@ fn handle_pointer(
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
     let fast = pace == InputPace::Fast;
-    let resolved_hover = hover_ms.unwrap_or(if fast { 0 } else { 40 }).min(500);
-    let resolved_hold = hold_ms.unwrap_or(if fast { 8 } else { 50 }).clamp(5, 500);
-    let focus_pump_ms = if fast { 4 } else { 15 };
-    let mod_pump_ms = if fast { 4 } else { 12 };
-    let release_pump_ms = if fast { 2 } else { 8 };
-    let multi_click_gap_ms = if fast { 20 } else { 50 };
-    let scroll_pump_ms = if fast { 8 } else { 20 };
+    let default_hover = match pace {
+        InputPace::Fast => 0,
+        InputPace::Compat => 40,
+        InputPace::Slow => 80,
+    };
+    let default_hold = match pace {
+        InputPace::Fast => 8,
+        InputPace::Compat => 50,
+        InputPace::Slow => 110,
+    };
+    let resolved_hover = hover_ms.unwrap_or(default_hover).min(500);
+    let resolved_hold = hold_ms.unwrap_or(default_hold).clamp(5, 500);
+    let focus_pump_ms = match pace {
+        InputPace::Fast => 4,
+        InputPace::Compat => 15,
+        InputPace::Slow => 30,
+    };
+    let mod_pump_ms = match pace {
+        InputPace::Fast => 4,
+        InputPace::Compat => 12,
+        InputPace::Slow => 25,
+    };
+    let release_pump_ms = match pace {
+        InputPace::Fast => 2,
+        InputPace::Compat => 8,
+        InputPace::Slow => 20,
+    };
+    let multi_click_gap_ms = match pace {
+        InputPace::Fast => 20,
+        InputPace::Compat => 50,
+        InputPace::Slow => 80,
+    };
+    let scroll_pump_ms = match pace {
+        InputPace::Fast => 8,
+        InputPace::Compat => 20,
+        InputPace::Slow => 40,
+    };
 
     if let Some(r) = region
         && let Err(err) = validate_screen_region(r, state)
@@ -1567,55 +1687,21 @@ fn handle_pointer(
                 }
                 let total_dx = dx.unwrap_or(0);
                 let total_dy = dy.unwrap_or(0);
-                let step_count = match (steps, duration_ms) {
-                    (Some(s), _) => s.clamp(1, 200),
-                    (None, Some(dur)) => (dur / 10).clamp(2, 100) as u32,
-                    (None, None) => 1,
-                };
-                let move_dur_ms = match duration_ms {
-                    Some(dur) => dur.clamp(10, 2000),
-                    None if step_count > 1 => {
-                        if fast {
-                            0
-                        } else {
-                            (step_count as u64 * 8).min(300)
-                        }
-                    }
-                    None => 0,
-                };
-                let step_delay = if move_dur_ms > 0 && step_count > 1 {
-                    Some(Duration::from_millis(
-                        (move_dur_ms / step_count as u64).max(1),
-                    ))
-                } else {
-                    None
-                };
-
                 if want_diff {
                     before = state.render_rgba(None).ok();
                     before_gen = state.frame_gen;
                 }
-
-                let mut prev_x = 0.0_f64;
-                let mut prev_y = 0.0_f64;
-                for i in 1..=step_count {
-                    let (cum_x, cum_y) = if i == step_count {
-                        (total_dx as f64, total_dy as f64)
-                    } else {
-                        let t = i as f64 / step_count as f64;
-                        (total_dx as f64 * t, total_dy as f64 * t)
-                    };
-                    let step_dx = cum_x - prev_x;
-                    let step_dy = cum_y - prev_y;
-                    prev_x = cum_x;
-                    prev_y = cum_y;
-                    state.pointer_move_relative(step_dx, step_dy);
-                    if let Some(delay) = step_delay {
-                        pump_for(delay, display, wl_listener, state, last_frame_tick);
-                    } else {
-                        pump_wayland(display, wl_listener, state, last_frame_tick);
-                    }
-                }
+                let step_count = apply_relative_move(
+                    total_dx,
+                    total_dy,
+                    steps,
+                    duration_ms,
+                    pace,
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
                 let [fx, fy] = state.pointer_xy();
                 let mut res = json!({
                     "ok": true,
@@ -1630,12 +1716,13 @@ fn handle_pointer(
                     && let Some(obj) = res.as_object_mut()
                 {
                     obj.insert("constraint".into(), json!(kind));
+                    obj.insert("pointer_constraint".into(), json!(kind));
                 }
                 return Ok(res);
             }
             if steps.is_some() {
                 return Err(Error::InvalidArgument(
-                    "steps requires relative dx or dy on action='move'".into(),
+                    "steps requires relative dx or dy on action='move' or 'click'".into(),
                 ));
             }
             if want_diff {
@@ -1653,29 +1740,71 @@ fn handle_pointer(
                 last_frame_tick,
             );
             let [fx, fy] = state.pointer_xy();
-            Ok(json!({"ok": true, "x": fx, "y": fy}))
+            let mut res = json!({"ok": true, "x": fx, "y": fy});
+            if let Some(kind) = state.pointer_constraint_kind()
+                && let Some(obj) = res.as_object_mut()
+            {
+                obj.insert("pointer_constraint".into(), json!(kind));
+            }
+            Ok(res)
         }
         PointerOp::Click => {
             let btn = keys::mouse_button_code(button)?;
-            move_pointer_with_hover(
-                (cur_x, cur_y),
-                (sx, sy),
-                resolved_hover,
-                fast,
-                display,
-                wl_listener,
-                state,
-                last_frame_tick,
-            );
+            let is_relative = dx.is_some() || dy.is_some();
+            let mut step_count = 0u32;
+            if is_relative {
+                if x.is_some() || y.is_some() {
+                    return Err(Error::InvalidArgument(
+                        "specify either absolute x/y or relative dx/dy, not both".into(),
+                    ));
+                }
+                step_count = apply_relative_move(
+                    dx.unwrap_or(0),
+                    dy.unwrap_or(0),
+                    steps,
+                    duration_ms,
+                    pace,
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                if resolved_hover > 0 {
+                    pump_for(
+                        Duration::from_millis(resolved_hover),
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+            } else {
+                if steps.is_some() {
+                    return Err(Error::InvalidArgument(
+                        "steps requires relative dx or dy on action='move' or 'click'".into(),
+                    ));
+                }
+                move_pointer_with_hover(
+                    (cur_x, cur_y),
+                    (sx, sy),
+                    resolved_hover,
+                    fast,
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+            }
             if want_diff {
                 before = state.render_rgba(None).ok();
                 before_gen = state.frame_gen;
             }
-            state.last_click_pos = Some([sx, sy]);
+            let [fx, fy] = state.pointer_xy();
+            state.last_click_pos = Some([fx, fy]);
             let clicks = count.clamp(1, 5);
             state.emit_event(AgentEventKind::Click {
-                x: sx,
-                y: sy,
+                x: fx,
+                y: fy,
                 button,
                 count: clicks,
             });
@@ -1706,7 +1835,30 @@ fn handle_pointer(
                     );
                 }
             }
-            Ok(json!({"ok": true, "x": sx, "y": sy, "button": button, "count": clicks}))
+            let mut res = if is_relative {
+                json!({
+                    "ok": true,
+                    "x": fx,
+                    "y": fy,
+                    "dx": dx.unwrap_or(0),
+                    "dy": dy.unwrap_or(0),
+                    "steps": step_count,
+                    "relative": true,
+                    "button": button,
+                    "count": clicks,
+                })
+            } else {
+                json!({"ok": true, "x": fx, "y": fy, "button": button, "count": clicks})
+            };
+            if let Some(kind) = state.pointer_constraint_kind()
+                && let Some(obj) = res.as_object_mut()
+            {
+                if is_relative {
+                    obj.insert("constraint".into(), json!(kind));
+                }
+                obj.insert("pointer_constraint".into(), json!(kind));
+            }
+            Ok(res)
         }
         PointerOp::Drag => {
             let (Some(tx), Some(ty)) = (to_x, to_y) else {
@@ -1801,6 +1953,7 @@ fn handle_pointer(
         check_change,
         expect_change,
         settle_ms,
+        wait_ms,
         after,
         crop_pad,
         grid,
@@ -1822,6 +1975,7 @@ fn finish_with_change_check(
     check_change: bool,
     expect_change: bool,
     settle_ms: u64,
+    wait_ms: u64,
     after: AfterAction,
     crop_pad: u32,
     grid: u32,
@@ -1837,6 +1991,15 @@ fn finish_with_change_check(
         Ok(d) => d,
         Err(err) => return err_resp(err),
     };
+    if wait_ms > 0 {
+        pump_for(
+            Duration::from_millis(wait_ms.min(15_000)),
+            display,
+            wl_listener,
+            state,
+            last_frame_tick,
+        );
+    }
     let want_diff = check_change || expect_change || after != AfterAction::None;
     let mut changed_stats: Option<capture::DiffStats> = None;
 
@@ -2016,6 +2179,33 @@ fn finish_with_change_check(
         return DaemonResponse::Ok { data };
     }
 
+    attach_after_capture(
+        data,
+        after,
+        changed_stats.map(|s| s.bbox),
+        false,
+        crop_pad,
+        grid,
+        config,
+        state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_after_capture(
+    mut data: serde_json::Value,
+    after: AfterAction,
+    changed_box: Option<[u32; 4]>,
+    fallback_full_when_unchanged: bool,
+    crop_pad: u32,
+    grid: u32,
+    config: &DaemonConfig,
+    state: &mut UnboxCompositor,
+) -> DaemonResponse {
+    if after == AfterAction::None {
+        return DaemonResponse::Ok { data };
+    }
+
     let rendered = match state.render_rgba(None) {
         Ok(f) => f,
         Err(err) => return err_resp(err),
@@ -2024,28 +2214,30 @@ fn finish_with_change_check(
     let (crop_rect, scale) = match after {
         AfterAction::None => unreachable!(),
         AfterAction::ChangedCrop => {
-            let Some(stats) = changed_stats else {
+            if let Some([bx, by, bw, bh]) = changed_box {
+                let pad = crop_pad.min(200);
+                let x0 = bx.saturating_sub(pad);
+                let y0 = by.saturating_sub(pad);
+                let x1 = bx
+                    .saturating_add(bw)
+                    .saturating_add(pad)
+                    .min(rendered.width);
+                let y1 = by
+                    .saturating_add(bh)
+                    .saturating_add(pad)
+                    .min(rendered.height);
+                let rect = Rect {
+                    x: x0 as i32,
+                    y: y0 as i32,
+                    width: x1.saturating_sub(x0).max(1),
+                    height: y1.saturating_sub(y0).max(1),
+                };
+                (Some(rect), 1.0f32)
+            } else if fallback_full_when_unchanged {
+                (None, 1.0f32)
+            } else {
                 return DaemonResponse::Ok { data };
-            };
-            let [bx, by, bw, bh] = stats.bbox;
-            let pad = crop_pad.min(200);
-            let x0 = bx.saturating_sub(pad);
-            let y0 = by.saturating_sub(pad);
-            let x1 = bx
-                .saturating_add(bw)
-                .saturating_add(pad)
-                .min(rendered.width);
-            let y1 = by
-                .saturating_add(bh)
-                .saturating_add(pad)
-                .min(rendered.height);
-            let rect = Rect {
-                x: x0 as i32,
-                y: y0 as i32,
-                width: x1.saturating_sub(x0).max(1),
-                height: y1.saturating_sub(y0).max(1),
-            };
-            (Some(rect), 1.0f32)
+            }
         }
         AfterAction::Full => (None, 1.0f32),
         AfterAction::Thumbnail => (None, 0.5f32),
@@ -2055,23 +2247,23 @@ fn finish_with_change_check(
         state.pointer_pos.x.round() as i32,
         state.pointer_pos.y.round() as i32,
     ];
+    let pointer_constraint = state.pointer_constraint_kind();
     let crop_origin = crop_rect.map(|r| [r.x, r.y]).unwrap_or([0, 0]);
-    let cursor_overlay = Some(capture::CursorOverlay {
-        x: pointer_xy[0] - crop_origin[0],
-        y: pointer_xy[1] - crop_origin[1],
-        label_x: pointer_xy[0],
-        label_y: pointer_xy[1],
-    });
+    let cursor_overlay = if pointer_constraint == Some("locked") {
+        None
+    } else {
+        Some(capture::CursorOverlay {
+            x: pointer_xy[0] - crop_origin[0],
+            y: pointer_xy[1] - crop_origin[1],
+            label_x: pointer_xy[0],
+            label_y: pointer_xy[1],
+        })
+    };
 
     let after_quality = if after == AfterAction::Thumbnail {
         70
     } else {
         75
-    };
-    let after_grid = if (scale - 1.0).abs() < f32::EPSILON {
-        grid
-    } else {
-        0
     };
     let encoded = match capture::process_rgba(
         rendered.rgba,
@@ -2081,7 +2273,7 @@ fn finish_with_change_check(
         scale,
         ImageFormat::Jpeg,
         after_quality,
-        after_grid,
+        grid,
         None,
         cursor_overlay,
     ) {
@@ -2099,6 +2291,9 @@ fn finish_with_change_check(
 
     if let Some(obj) = data.as_object_mut() {
         obj.insert("pointer".into(), json!(pointer_xy));
+        if let Some(c) = pointer_constraint {
+            obj.insert("pointer_constraint".into(), json!(c));
+        }
         obj.insert("frame_age_ms".into(), json!(state.frame_age_ms()));
         obj.insert("shot_width".into(), json!(encoded.width));
         obj.insert("shot_height".into(), json!(encoded.height));
@@ -2136,6 +2331,7 @@ fn handle_keyboard(
     check_change: bool,
     expect_change: bool,
     settle_ms: u64,
+    wait_ms: u64,
     after: AfterAction,
     crop_pad: u32,
     grid: u32,
@@ -2159,19 +2355,71 @@ fn handle_keyboard(
     }
 
     let fast = pace == InputPace::Fast;
-    let focus_pump_ms = if fast { 4 } else { 15 };
-    let shift_pump_ms = if fast { 1 } else { 4 };
-    let paste_clip_ms = if fast { 4 } else { 12 };
-    let paste_mod_ms = if fast { 4 } else { 12 };
-    let paste_hold_ms = if fast { 8 } else { 20 };
-    let paste_rel_ms = if fast { 4 } else { 8 };
-    let paste_after_ms = if fast { 8 } else { 20 };
-    let tap_shift_ms = if fast { 2 } else { 8 };
-    let tap_after_ms = if fast { 4 } else { 12 };
-    let hk_mod_ms = if fast { 4 } else { 20 };
-    let hk_hold_ms = if fast { 10 } else { 30 };
-    let hk_rel_ms = if fast { 4 } else { 12 };
-    let hk_after_ms = if fast { 4 } else { 12 };
+    let focus_pump_ms = match pace {
+        InputPace::Fast => 4,
+        InputPace::Compat => 15,
+        InputPace::Slow => 30,
+    };
+    let shift_pump_ms = match pace {
+        InputPace::Fast => 1,
+        InputPace::Compat => 4,
+        InputPace::Slow => 12,
+    };
+    let paste_clip_ms = match pace {
+        InputPace::Fast => 4,
+        InputPace::Compat => 12,
+        InputPace::Slow => 25,
+    };
+    let paste_mod_ms = match pace {
+        InputPace::Fast => 4,
+        InputPace::Compat => 12,
+        InputPace::Slow => 25,
+    };
+    let paste_hold_ms = match pace {
+        InputPace::Fast => 8,
+        InputPace::Compat => 20,
+        InputPace::Slow => 80,
+    };
+    let paste_rel_ms = match pace {
+        InputPace::Fast => 4,
+        InputPace::Compat => 8,
+        InputPace::Slow => 20,
+    };
+    let paste_after_ms = match pace {
+        InputPace::Fast => 8,
+        InputPace::Compat => 20,
+        InputPace::Slow => 40,
+    };
+    let tap_shift_ms = match pace {
+        InputPace::Fast => 2,
+        InputPace::Compat => 8,
+        InputPace::Slow => 20,
+    };
+    let tap_after_ms = match pace {
+        InputPace::Fast => 4,
+        InputPace::Compat => 12,
+        InputPace::Slow => 30,
+    };
+    let hk_mod_ms = match pace {
+        InputPace::Fast => 4,
+        InputPace::Compat => 20,
+        InputPace::Slow => 40,
+    };
+    let hk_hold_ms = match pace {
+        InputPace::Fast => 10,
+        InputPace::Compat => 30,
+        InputPace::Slow => 100,
+    };
+    let hk_rel_ms = match pace {
+        InputPace::Fast => 4,
+        InputPace::Compat => 12,
+        InputPace::Slow => 25,
+    };
+    let hk_after_ms = match pace {
+        InputPace::Fast => 4,
+        InputPace::Compat => 12,
+        InputPace::Slow => 30,
+    };
 
     let origin = if window_id.is_some() || window_query.is_some() {
         match state.resolve_window(window_id, window_query) {
@@ -2474,6 +2722,7 @@ fn handle_keyboard(
         check_change,
         expect_change,
         settle_ms,
+        wait_ms,
         after,
         crop_pad,
         grid,
@@ -2704,7 +2953,7 @@ fn handle_exec(
                             let _ = fs::remove_file(p);
                         }
                         let code = status.code().unwrap_or(1);
-                        let detail = if stderr_tail.trim().is_empty() {
+                        let mut detail = if stderr_tail.trim().is_empty() {
                             format!("background command exited immediately with code {code}")
                         } else {
                             format!(
@@ -2712,6 +2961,9 @@ fn handle_exec(
                                 stderr_tail.trim()
                             )
                         };
+                        if let Some(hint) = nested_sandbox_hint(&stderr_tail) {
+                            detail.push_str(hint);
+                        }
                         return err_resp(Error::Sandbox(detail));
                     }
                     // Exit 0 could be a wrapper that daemonized a GUI child; give it a brief
@@ -2927,6 +3179,21 @@ fn read_capped<R: Read>(pipe: Option<R>, max_bytes: usize) -> String {
     s
 }
 
+fn nested_sandbox_hint(stderr: &str) -> Option<&'static str> {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("suid sandbox")
+        || lower.contains("setuid_sandbox")
+        || lower.contains("failed to move to new namespace")
+        || lower.contains("clone_newuser")
+    {
+        Some(
+            " (hint: UnBox already enforces kernel namespace, Landlock, and seccomp isolation; binaries with an internal SUID/userns sandbox must disable their inner sandbox via their standard CLI flag, e.g. --no-sandbox)",
+        )
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_wait(
     kind: WaitKind,
@@ -2936,6 +3203,10 @@ fn handle_wait(
     timeout_ms: u64,
     quiet_ms: u64,
     ms: u64,
+    after: AfterAction,
+    crop_pad: u32,
+    grid: u32,
+    config: &DaemonConfig,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -2966,13 +3237,12 @@ fn handle_wait(
         kind: wait_kind.into(),
         detail: wait_detail,
     });
-    match kind {
+    let mut changed_box: Option<[u32; 4]> = None;
+    let wait_res: Result<serde_json::Value> = (|| match kind {
         WaitKind::Time => {
             let wait = Duration::from_millis(ms.min(60_000));
             pump_for(wait, display, wl_listener, state, last_frame_tick);
-            DaemonResponse::Ok {
-                data: json!({"ok": true, "elapsed_ms": start.elapsed().as_millis() as u64}),
-            }
+            Ok(json!({"ok": true, "elapsed_ms": start.elapsed().as_millis() as u64}))
         }
         WaitKind::Window => {
             let deadline = start + timeout;
@@ -2984,9 +3254,9 @@ fn handle_wait(
                     state.list_windows().into_iter().last()
                 };
                 if let Some(w) = found {
-                    return DaemonResponse::Ok {
-                        data: json!({"ok": true, "window": w, "elapsed_ms": start.elapsed().as_millis() as u64}),
-                    };
+                    return Ok(
+                        json!({"ok": true, "window": w, "elapsed_ms": start.elapsed().as_millis() as u64}),
+                    );
                 }
                 let rem = deadline
                     .saturating_duration_since(Instant::now())
@@ -3000,7 +3270,7 @@ fn handle_wait(
                     !state.windows.is_empty(),
                 );
             }
-            err_resp(Error::Timeout("timed out waiting for window".into()))
+            Err(Error::Timeout("timed out waiting for window".into()))
         }
         WaitKind::WindowGone => {
             let deadline = start + timeout;
@@ -3012,9 +3282,9 @@ fn handle_wait(
                     !state.list_windows().is_empty()
                 };
                 if !still_there {
-                    return DaemonResponse::Ok {
-                        data: json!({"ok": true, "gone": true, "elapsed_ms": start.elapsed().as_millis() as u64}),
-                    };
+                    return Ok(
+                        json!({"ok": true, "gone": true, "elapsed_ms": start.elapsed().as_millis() as u64}),
+                    );
                 }
                 let rem = deadline
                     .saturating_duration_since(Instant::now())
@@ -3028,16 +3298,13 @@ fn handle_wait(
                     !state.windows.is_empty(),
                 );
             }
-            err_resp(Error::Timeout(
+            Err(Error::Timeout(
                 "timed out waiting for window to close".into(),
             ))
         }
         WaitKind::Stable => {
             let target_id = if window_id.is_some() || window_query.is_some() {
-                match state.resolve_window(window_id, window_query) {
-                    Ok(w) => Some(w.id),
-                    Err(err) => return err_resp(err),
-                }
+                Some(state.resolve_window(window_id, window_query)?.id)
             } else {
                 None
             };
@@ -3081,30 +3348,24 @@ fn handle_wait(
                     if have_prev {
                         commits_seen += 1;
                     }
-                    match capture_scoped_rgba(state, target_id, region) {
-                        Ok((cur_rgba, _, _)) => {
-                            if have_prev && prev_rgba == cur_rgba {
-                                last_checked_gen = cur_gen;
-                            } else {
-                                prev_rgba = cur_rgba;
-                                have_prev = true;
-                                last_checked_gen = cur_gen;
-                                stable_since = Instant::now();
-                            }
-                        }
-                        Err(err) => return err_resp(err),
+                    let (cur_rgba, _, _) = capture_scoped_rgba(state, target_id, region)?;
+                    if have_prev && prev_rgba == cur_rgba {
+                        last_checked_gen = cur_gen;
+                    } else {
+                        prev_rgba = cur_rgba;
+                        have_prev = true;
+                        last_checked_gen = cur_gen;
+                        stable_since = Instant::now();
                     }
                 }
                 if have_prev && stable_since.elapsed() >= quiet {
-                    return DaemonResponse::Ok {
-                        data: json!({
-                            "ok": true,
-                            "stable": true,
-                            "commits_seen": commits_seen,
-                            "frame_age_ms": state.frame_age_ms(),
-                            "elapsed_ms": start.elapsed().as_millis() as u64,
-                        }),
-                    };
+                    return Ok(json!({
+                        "ok": true,
+                        "stable": true,
+                        "commits_seen": commits_seen,
+                        "frame_age_ms": state.frame_age_ms(),
+                        "elapsed_ms": start.elapsed().as_millis() as u64,
+                    }));
                 }
                 let now = Instant::now();
                 let rem = deadline.saturating_duration_since(now);
@@ -3118,23 +3379,17 @@ fn handle_wait(
                     !state.windows.is_empty(),
                 );
             }
-            err_resp(Error::Timeout(
+            Err(Error::Timeout(
                 "timed out waiting for screen to stabilize".into(),
             ))
         }
         WaitKind::Change => {
             let target_id = if window_id.is_some() || window_query.is_some() {
-                match state.resolve_window(window_id, window_query) {
-                    Ok(w) => Some(w.id),
-                    Err(err) => return err_resp(err),
-                }
+                Some(state.resolve_window(window_id, window_query)?.id)
             } else {
                 None
             };
-            let (base_rgba, base_w, base_h) = match capture_scoped_rgba(state, target_id, region) {
-                Ok(v) => v,
-                Err(err) => return err_resp(err),
-            };
+            let (base_rgba, base_w, base_h) = capture_scoped_rgba(state, target_id, region)?;
             let mut last_checked_gen = state.frame_gen;
             let deadline = start + timeout;
             while Instant::now() < deadline {
@@ -3144,14 +3399,14 @@ fn handle_wait(
                     if let Ok((after_rgba, aw, ah)) = capture_scoped_rgba(state, target_id, region)
                     {
                         if aw != base_w || ah != base_h {
-                            return DaemonResponse::Ok {
-                                data: json!({
-                                    "ok": true,
-                                    "changed": true,
-                                    "changed_box": [0, 0, aw, ah],
-                                    "elapsed_ms": start.elapsed().as_millis() as u64,
-                                }),
-                            };
+                            let bbox = [0, 0, aw, ah];
+                            changed_box = Some(bbox);
+                            return Ok(json!({
+                                "ok": true,
+                                "changed": true,
+                                "changed_box": bbox,
+                                "elapsed_ms": start.elapsed().as_millis() as u64,
+                            }));
                         }
                         if let Some(mut bbox) =
                             capture::diff_rgba_bbox(&base_rgba, &after_rgba, base_w, base_h)
@@ -3160,14 +3415,13 @@ fn handle_wait(
                                 bbox[0] += r.x as u32;
                                 bbox[1] += r.y as u32;
                             }
-                            return DaemonResponse::Ok {
-                                data: json!({
-                                    "ok": true,
-                                    "changed": true,
-                                    "changed_box": bbox,
-                                    "elapsed_ms": start.elapsed().as_millis() as u64,
-                                }),
-                            };
+                            changed_box = Some(bbox);
+                            return Ok(json!({
+                                "ok": true,
+                                "changed": true,
+                                "changed_box": bbox,
+                                "elapsed_ms": start.elapsed().as_millis() as u64,
+                            }));
                         }
                     }
                     last_checked_gen = cur_gen;
@@ -3184,11 +3438,30 @@ fn handle_wait(
                     !state.windows.is_empty(),
                 );
             }
-            err_resp(Error::Timeout(
+            Err(Error::Timeout(
                 "timed out waiting for screen to change".into(),
             ))
         }
+    })();
+
+    let data = match wait_res {
+        Ok(d) => d,
+        Err(err) => return err_resp(err),
+    };
+    if after == AfterAction::None {
+        return DaemonResponse::Ok { data };
     }
+    flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+    attach_after_capture(
+        data,
+        after,
+        changed_box,
+        true,
+        crop_pad,
+        grid,
+        config,
+        state,
+    )
 }
 
 fn next_auto_shot_name(
@@ -3666,5 +3939,23 @@ fn handle_request_access(
                 }),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_sandbox_hint_matches_generic_suid_or_userns_errors() {
+        assert!(
+            nested_sandbox_hint("FATAL: The SUID sandbox helper binary was found")
+                .is_some_and(|h| h.contains("--no-sandbox"))
+        );
+        assert!(
+            nested_sandbox_hint("error: Failed to move to new namespace: Operation not permitted")
+                .is_some()
+        );
+        assert!(nested_sandbox_hint("normal syntax error in script").is_none());
     }
 }
