@@ -6,6 +6,7 @@
 //! Skydive follow-cam zoom/pan, and a resizable action ticker HUD.
 
 pub mod camera;
+pub mod font;
 pub mod gui;
 pub mod hud;
 pub mod kinetic;

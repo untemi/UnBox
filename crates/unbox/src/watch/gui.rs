@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,9 +15,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use egui::{
-    Align, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Modal, Pos2,
-    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
-    ViewportBuilder, ViewportCommand, pos2, vec2,
+    Align, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
+    Id, Key, Layout, Margin, Modal, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Ui, ViewportBuilder, ViewportCommand, pos2, vec2,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use unbox_compositor::session;
@@ -24,9 +25,14 @@ use unbox_compositor::watch::WatchClient;
 use unbox_core::{AgentEvent, AgentEventKind, RegisteredSession, WatchControl, WatchMessage};
 
 use super::camera::{SkydiveCamera, ViewportRect};
+use super::font;
 use super::hud::{ActionTicker, short_session_label};
 use super::kinetic::KineticOverlay;
 use super::{WatchOptions, select_session_index};
+
+/// 14px maps our 5x7 retro TTF (unitsPerEm=700) to an exact 2x2 pixel grid.
+const RETRO_FONT_PX: f32 = 14.0;
+const RETRO_RADIUS: CornerRadius = CornerRadius::same(3);
 
 // Exact UnBox dark-slate / cyan / violet / amber palette.
 const BG_CANVAS: Color32 = Color32::from_rgb(10, 12, 16);
@@ -934,17 +940,17 @@ impl GuiWatchApp {
 
         let frame = Frame::NONE
             .fill(BG_TOP_BAR)
-            .inner_margin(Margin::symmetric(10, 6))
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE));
+            .inner_margin(Margin::symmetric(10, 6));
 
-        egui::Panel::top("unbox_top_bar")
+        let resp = egui::Panel::top("unbox_top_bar")
+            .exact_size(38.0)
             .frame(frame)
             .show_separator_line(false)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
 
-                    // 1. Live / Paused / Connecting / Standby pulsing pill
+                    // 1. Live / Paused / Connecting / Standby pulsing retro badge
                     let (status_lbl, status_col, pulse_on) = match &self.status {
                         ConnectionStatus::Connected(_) if self.paused => {
                             ("PAUSED", ACCENT_AMBER, true)
@@ -973,7 +979,7 @@ impl GuiWatchApp {
                     if self.sessions.len() > 1 {
                         for (i, reg) in self.sessions.iter().take(9).enumerate() {
                             let label = format!(
-                                "[{}] {}",
+                                "[{}]{}",
                                 i + 1,
                                 short_session_label(reg.state.display_name())
                             );
@@ -993,9 +999,8 @@ impl GuiWatchApp {
                     } else if let Some(label) = self.active_display_name() {
                         ui.label(
                             RichText::new(short_session_label(&label))
-                                .font(FontId::monospace(12.5))
-                                .color(TEXT_PRIMARY)
-                                .strong(),
+                                .font(FontId::monospace(RETRO_FONT_PX))
+                                .color(TEXT_PRIMARY),
                         );
                     }
                     if let Some(idx) = switch_to {
@@ -1006,7 +1011,7 @@ impl GuiWatchApp {
                     if matches!(self.status, ConnectionStatus::Connected(_)) {
                         ui.label(
                             RichText::new(format!("| {}x{}", self.src_w, self.src_h))
-                                .font(FontId::monospace(12.0))
+                                .font(FontId::monospace(RETRO_FONT_PX))
                                 .color(TEXT_MUTED),
                         );
                         let is_gles = self.renderer.eq_ignore_ascii_case("gles");
@@ -1017,25 +1022,24 @@ impl GuiWatchApp {
                         };
                         ui.label(
                             RichText::new(ren_lbl)
-                                .font(FontId::monospace(12.0))
-                                .color(ren_col)
-                                .strong(),
+                                .font(FontId::monospace(RETRO_FONT_PX))
+                                .color(ren_col),
                         );
                         ui.label(
                             RichText::new(format!(
                                 "| {:>4.1}fps | W:{} | ({},{})",
                                 fps, self.windows, self.pointer[0], self.pointer[1]
                             ))
-                            .font(FontId::monospace(12.0))
+                            .font(FontId::monospace(RETRO_FONT_PX))
                             .color(TEXT_BODY),
                         );
                     }
 
-                    // 4. Right-aligned quick-toggle pills
+                    // 4. Right-aligned quick-toggle pills (exact retro layout)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
 
-                        let sessions_lbl = format!("SESSIONS ({})", self.sessions.len());
+                        let sessions_lbl = format!("SESSIONS({})", self.sessions.len());
                         if toggle_pill(ui, &sessions_lbl, self.show_picker, ACCENT_SKY)
                             .on_hover_text("Open session picker [l]")
                             .clicked()
@@ -1044,13 +1048,6 @@ impl GuiWatchApp {
                             if let Some(idx) = active_idx {
                                 self.picker_cursor = idx;
                             }
-                        }
-
-                        if toggle_pill(ui, "HUD", self.hud_enabled, ACCENT_SKY)
-                            .on_hover_text("Toggle action ticker & footer [o]")
-                            .clicked()
-                        {
-                            self.hud_enabled = !self.hud_enabled;
                         }
 
                         if toggle_pill(ui, "TRAILS", self.trails_enabled, ACCENT_CYAN)
@@ -1074,6 +1071,13 @@ impl GuiWatchApp {
                     });
                 });
             });
+
+        // Crisp 1px terminal bottom divider across the full width.
+        let r = resp.response.rect;
+        ui.painter().line_segment(
+            [pos2(r.min.x, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)],
+            Stroke::new(1.0, BORDER_SUBTLE),
+        );
     }
 
     fn render_bottom_panels(&mut self, ui: &mut Ui) {
@@ -1081,103 +1085,102 @@ impl GuiWatchApp {
             return;
         }
 
-        // Compact footer bar pinned at the very bottom.
+        // Compact retro hotkey footer bar pinned at the very bottom.
         let footer_frame = Frame::NONE
             .fill(BG_FOOTER)
-            .inner_margin(Margin::symmetric(12, 5))
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE));
-        egui::Panel::bottom("unbox_footer_bar")
+            .inner_margin(Margin::symmetric(14, 5));
+        let footer_resp = egui::Panel::bottom("unbox_footer_bar")
+            .exact_size(28.0)
             .frame(footer_frame)
             .show_separator_line(false)
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal_centered(|ui| {
                     let f_state = if self.follow_enabled { "ON" } else { "OFF" };
                     let c_state = if self.trails_enabled { "ON" } else { "OFF" };
                     let p_state = if self.paused { "resume" } else { "pause" };
                     let legend = format!(
-                        "[f] follow:{f_state}   [c] trails:{c_state}   [o] hud   [p/Space] {p_state}   [Tab/1-9] session ({})   [l] picker   [q/Esc] quit",
+                        "[f] follow:{f_state}   [c] trails:{c_state}   [o] hud   [p] {p_state}   [Tab/1-9] session ({})   [l] picker   [q/Esc] quit",
                         self.sessions.len()
                     );
                     ui.label(
                         RichText::new(legend)
-                            .font(FontId::monospace(11.5))
+                            .font(FontId::monospace(RETRO_FONT_PX))
                             .color(TEXT_MUTED),
                     );
+                    if !self.ticker.is_empty() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let clear_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new("[clear]")
+                                        .font(FontId::monospace(RETRO_FONT_PX))
+                                        .color(TEXT_DIM),
+                                )
+                                .sense(Sense::click()),
+                            );
+                            if clear_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if clear_resp.clicked() {
+                                self.ticker.clear();
+                            }
+                        });
+                    }
                 });
             });
+        let fr = footer_resp.response.rect;
+        ui.painter().line_segment(
+            [
+                pos2(fr.min.x, fr.min.y + 0.5),
+                pos2(fr.max.x, fr.min.y + 0.5),
+            ],
+            Stroke::new(1.0, BORDER_SUBTLE),
+        );
 
-        // Resizable scrollable live action ticker above the footer.
+        // Pure sleek resizable & scrollable retro TUI action ticker (no GUI header bloat).
         let ticker_frame = Frame::NONE
             .fill(BG_TICKER)
-            .inner_margin(Margin::symmetric(12, 6));
+            .inner_margin(Margin::symmetric(14, 6));
         egui::Panel::bottom("unbox_action_ticker")
             .resizable(true)
-            .default_size(96.0)
-            .min_size(52.0)
+            .default_size(76.0)
+            .min_size(34.0)
             .max_size(420.0)
             .frame(ticker_frame)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("ACTION TICKER ({})", self.ticker.entries().len()))
-                            .font(FontId::monospace(10.5))
-                            .color(TEXT_DIM)
-                            .strong(),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !self.ticker.is_empty()
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Clear")
-                                            .font(FontId::monospace(10.5))
-                                            .color(TEXT_MUTED),
-                                    )
-                                    .fill(BG_PILL)
-                                    .corner_radius(CornerRadius::same(4)),
-                                )
-                                .clicked()
-                        {
-                            self.ticker.clear();
-                        }
-                    });
-                });
-
-                ui.add_space(2.0);
                 ScrollArea::vertical()
                     .id_salt("action_ticker_scroll")
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         if self.ticker.is_empty() {
                             ui.label(
                                 RichText::new("waiting for agent actions...")
-                                    .font(FontId::monospace(12.0))
+                                    .font(FontId::monospace(RETRO_FONT_PX))
                                     .color(TEXT_FAINT),
                             );
                         } else {
                             for entry in self.ticker.entries() {
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    ui.spacing_mut().item_spacing.x = 12.0;
                                     ui.label(
                                         RichText::new(&entry.elapsed_label)
-                                            .font(FontId::monospace(12.0))
+                                            .font(FontId::monospace(RETRO_FONT_PX))
                                             .color(TEXT_DIM),
                                     );
                                     ui.label(
                                         RichText::new(format!("{:<6}", entry.badge))
-                                            .font(FontId::monospace(12.0))
+                                            .font(FontId::monospace(RETRO_FONT_PX))
                                             .color(Color32::from_rgb(
                                                 entry.color[0],
                                                 entry.color[1],
                                                 entry.color[2],
-                                            ))
-                                            .strong(),
+                                            )),
                                     );
                                     ui.label(
                                         RichText::new(&entry.detail)
-                                            .font(FontId::monospace(12.0))
-                                            .color(TEXT_BODY),
+                                            .font(FontId::monospace(RETRO_FONT_PX))
+                                            .color(Color32::from_rgb(226, 232, 240)),
                                     );
                                 });
                             }
@@ -1263,37 +1266,25 @@ impl GuiWatchApp {
 
         let modal_frame = Frame::NONE
             .fill(BG_MODAL)
-            .corner_radius(CornerRadius::same(10))
-            .stroke(Stroke::new(1.5, ACCENT_SKY))
+            .corner_radius(RETRO_RADIUS)
+            .stroke(Stroke::new(1.0, ACCENT_SKY))
             .inner_margin(Margin::same(14));
 
         let response = Modal::new(Id::unique("unbox_session_picker"))
             .backdrop_color(Color32::from_rgba_unmultiplied(4, 7, 12, 185))
             .frame(modal_frame)
             .show(ctx, |ui| {
-                ui.set_min_width(520.0);
-                ui.set_max_width(820.0);
+                ui.set_min_width(540.0);
+                ui.set_max_width(860.0);
 
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("Active UnBox Sessions ({})", self.sessions.len()))
-                            .font(FontId::monospace(14.0))
-                            .color(TEXT_PRIMARY)
-                            .strong(),
+                            .font(FontId::monospace(RETRO_FONT_PX))
+                            .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("X")
-                                        .font(FontId::monospace(12.0))
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .fill(BG_PILL)
-                                .corner_radius(CornerRadius::same(5)),
-                            )
-                            .clicked()
-                        {
+                        if toggle_pill(ui, "X", false, ACCENT_SKY).clicked() {
                             close_requested = true;
                         }
                     });
@@ -1306,7 +1297,7 @@ impl GuiWatchApp {
                 if self.sessions.is_empty() {
                     ui.label(
                         RichText::new("No active UnBox sessions found.")
-                            .font(FontId::monospace(12.5))
+                            .font(FontId::monospace(RETRO_FONT_PX))
                             .color(TEXT_MUTED),
                     );
                 } else {
@@ -1319,7 +1310,7 @@ impl GuiWatchApp {
                                 let is_act = active_idx == Some(i);
                                 let gpu = if reg.state.policy.gpu { "GPU" } else { "CPU" };
                                 let line = format!(
-                                    "[{}] {}   {}   {}   pid:{}   {}",
+                                    "[{}] {}  {}  {}  pid:{}  {}",
                                     i + 1,
                                     short_session_label(reg.state.display_name()),
                                     reg.state.resolution,
@@ -1328,7 +1319,7 @@ impl GuiWatchApp {
                                     reg.state.paths.base.display()
                                 );
 
-                                let desired = vec2(ui.available_width(), 30.0);
+                                let desired = vec2(ui.available_width(), 28.0);
                                 let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
                                 let bg = if is_sel {
                                     BG_ROW_SELECTED
@@ -1338,7 +1329,7 @@ impl GuiWatchApp {
                                     Color32::TRANSPARENT
                                 };
                                 if bg != Color32::TRANSPARENT {
-                                    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+                                    ui.painter().rect_filled(rect, RETRO_RADIUS, bg);
                                 }
                                 if is_act {
                                     ui.painter().circle_filled(
@@ -1356,7 +1347,7 @@ impl GuiWatchApp {
                                     pos2(rect.min.x + 24.0, rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     line,
-                                    FontId::monospace(12.5),
+                                    FontId::monospace(RETRO_FONT_PX),
                                     fg,
                                 );
                                 if resp.hovered() {
@@ -1376,7 +1367,7 @@ impl GuiWatchApp {
                     RichText::new(
                         "[Up/Down] select   [Click/Enter/1-9] switch   [Esc/l] close   [q] quit",
                     )
-                    .font(FontId::monospace(11.5))
+                    .font(FontId::monospace(RETRO_FONT_PX))
                     .color(TEXT_DIM),
                 );
             });
@@ -1439,39 +1430,76 @@ impl eframe::App for GuiWatchApp {
 }
 
 fn apply_unbox_theme(ctx: &egui::Context) {
+    // Install our synthesized 5x7 crisp retro pixel bitmap TTF as the primary
+    // font for both Monospace and Proportional (falling back to Hack for
+    // extended Unicode symbols).
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "unbox_retro".into(),
+        Arc::new(FontData::from_owned(font::build_retro_ttf())),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "unbox_retro".into());
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "unbox_retro".into());
+    ctx.set_fonts(fonts);
+
+    let mut style = (*ctx.global_style()).clone();
+    style.override_font_id = Some(FontId::monospace(RETRO_FONT_PX));
+    style.spacing.scroll = egui::style::ScrollStyle::thin();
+
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_MODAL;
     visuals.extreme_bg_color = BG_TICKER;
     visuals.faint_bg_color = BG_PILL;
     visuals.window_stroke = Stroke::new(1.0, BORDER_CARD);
+    visuals.window_corner_radius = RETRO_RADIUS;
+    visuals.menu_corner_radius = RETRO_RADIUS;
+    visuals.window_shadow = Shadow::NONE;
+    visuals.popup_shadow = Shadow::NONE;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_BODY);
+    visuals.widgets.noninteractive.corner_radius = RETRO_RADIUS;
     visuals.widgets.inactive.bg_fill = BG_PILL;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_BODY);
+    visuals.widgets.inactive.corner_radius = RETRO_RADIUS;
     visuals.widgets.hovered.bg_fill = BG_PILL_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_SKY);
+    visuals.widgets.hovered.corner_radius = RETRO_RADIUS;
     visuals.widgets.active.bg_fill = BG_PILL_ACTIVE;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
+    visuals.widgets.active.corner_radius = RETRO_RADIUS;
     visuals.selection.bg_fill = BG_ROW_SELECTED;
     visuals.selection.stroke = Stroke::new(1.0, ACCENT_SKY);
-    ctx.set_visuals(visuals);
+    style.visuals = visuals;
+
+    ctx.set_global_style(style);
 }
 
 fn status_pill(ui: &mut Ui, label: &str, accent: Color32, bright_dot: bool) -> egui::Response {
-    let font = FontId::monospace(12.0);
+    let font = FontId::monospace(RETRO_FONT_PX);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, accent);
     let pad_x = 8.0;
     let dot_space = 14.0;
-    let desired = vec2(galley.size().x + pad_x * 2.0 + dot_space, 24.0);
+    let desired = vec2(galley.size().x + pad_x * 2.0 + dot_space, 26.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let bg = if resp.hovered() {
         BG_PILL_HOVER
     } else {
         BG_STATUS_PILL
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
-    let dot_alpha = if bright_dot { 255 } else { 95 };
+    ui.painter().rect_filled(rect, RETRO_RADIUS, bg);
+    let dot_alpha = if bright_dot { 255 } else { 90 };
     ui.painter().circle_filled(
         pos2(rect.min.x + 11.0, rect.center().y),
         4.0,
@@ -1486,12 +1514,15 @@ fn status_pill(ui: &mut Ui, label: &str, accent: Color32, bright_dot: bool) -> e
 }
 
 fn toggle_pill(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui::Response {
-    let font = FontId::monospace(12.0);
+    let font = FontId::monospace(RETRO_FONT_PX);
     let galley_measure = ui
         .painter()
         .layout_no_wrap(label.to_string(), font.clone(), TEXT_DIM);
-    let desired = vec2(galley_measure.size().x + 16.0, 24.0);
+    let desired = vec2(galley_measure.size().x + 16.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let bg = if active {
         BG_PILL_ACTIVE
     } else if resp.hovered() {
@@ -1499,21 +1530,21 @@ fn toggle_pill(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui:
     } else {
         BG_PILL
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    ui.painter().rect_filled(rect, RETRO_RADIUS, bg);
     if resp.hovered() {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(5),
+            RETRO_RADIUS,
             Stroke::new(1.0, BORDER_CARD),
             StrokeKind::Inside,
         );
     }
     if active {
         let bar = Rect::from_min_max(
-            pos2(rect.min.x + 4.0, rect.max.y - 2.5),
-            pos2(rect.max.x - 4.0, rect.max.y - 0.5),
+            pos2(rect.min.x + 4.0, rect.max.y - 2.0),
+            pos2(rect.max.x - 4.0, rect.max.y),
         );
-        ui.painter().rect_filled(bar, 1.0, accent);
+        ui.painter().rect_filled(bar, 0.0, accent);
     }
     let text_col = if active {
         accent
@@ -1579,14 +1610,14 @@ fn paint_standby_screen(
         pos2(spinner_center.x, spinner_center.y + 52.0),
         egui::Align2::CENTER_CENTER,
         headline,
-        FontId::monospace(15.0),
+        FontId::monospace(RETRO_FONT_PX),
         ACCENT_CYAN,
     );
     painter.text(
         pos2(spinner_center.x, spinner_center.y + 80.0),
         egui::Align2::CENTER_CENTER,
         subline,
-        FontId::monospace(12.5),
+        FontId::monospace(RETRO_FONT_PX),
         TEXT_MUTED,
     );
 }
