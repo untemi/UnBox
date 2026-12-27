@@ -136,9 +136,17 @@ pub fn run_internal(spec: LaunchSpec) -> Result<i32> {
 }
 
 fn write_id_maps(uid: u32, gid: u32) -> Result<()> {
-    fs::write("/proc/self/setgroups", b"deny\n").map_err(|source| Error::Io {
-        path: PathBuf::from("/proc/self/setgroups"),
-        source,
+    fs::write("/proc/self/setgroups", b"deny\n").map_err(|source| {
+        if source.kind() == std::io::ErrorKind::PermissionDenied {
+            Error::Sandbox(format!(
+                "writing /proc/self/setgroups denied ({source}); unprivileged user namespaces may be restricted by AppArmor (check kernel.apparmor_restrict_unprivileged_userns)"
+            ))
+        } else {
+            Error::Io {
+                path: PathBuf::from("/proc/self/setgroups"),
+                source,
+            }
+        }
     })?;
     fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n")).map_err(|source| Error::Io {
         path: PathBuf::from("/proc/self/uid_map"),
@@ -828,7 +836,10 @@ pub fn probe_userns() -> bool {
 
 /// Child entry point for `unbox internal-probe-userns`.
 pub fn run_userns_probe() -> bool {
+    let uid = getuid().as_raw();
+    let gid = getgid().as_raw();
     unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS).is_ok()
+        && write_id_maps(uid, gid).is_ok()
 }
 
 #[cfg(test)]

@@ -5,6 +5,13 @@
 Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
 agent runs:
 
+- **Headless Wayland socket binding without `XDG_RUNTIME_DIR` and accurate
+  userns probing**: switched the compositor listener to
+  `ListeningSocket::bind_absolute` so UnBox starts cleanly in headless, SSH,
+  and container environments where `XDG_RUNTIME_DIR` is unset; updated
+  `internal-probe-userns` (`unbox doctor`) and `write_id_maps` to verify
+  `/proc/self/setgroups` and surface an AppArmor hint when unprivileged user
+  namespaces are restricted.
 - **Wayland `Layer::Overlay` approval prompt above fullscreen apps**:
   `unbox internal-prompt` now binds `zwlr_layer_shell_v1` (`Layer::Overlay`,
   centered, `KeyboardInteractivity::Exclusive`, with a themed cursor) on

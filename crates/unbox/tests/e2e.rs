@@ -1716,3 +1716,34 @@ fn mcp_relative_pointer_move_and_batch_misplaced_key_validation() {
 
     mcp.call("session", json!({"action": "stop"}));
 }
+
+#[test]
+fn headless_start_succeeds_without_xdg_runtime_dir() {
+    let base = temp_dir("unbox-e2e-no-xdg");
+    let _guard = SessionGuard { base: base.clone() };
+
+    let out = Command::new(bin())
+        .env_remove("XDG_RUNTIME_DIR")
+        .args([
+            "--base",
+            base.to_str().unwrap(),
+            "start",
+            "--res",
+            "640x480",
+        ])
+        .output()
+        .expect("run unbox start without XDG_RUNTIME_DIR");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "unbox start failed without XDG_RUNTIME_DIR:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let stop = Command::new(bin())
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["--base", base.to_str().unwrap(), "stop"])
+        .output()
+        .expect("run unbox stop without XDG_RUNTIME_DIR");
+    assert!(stop.status.success());
+}

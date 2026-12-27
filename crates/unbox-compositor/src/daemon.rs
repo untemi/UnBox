@@ -44,12 +44,13 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
     if config.paths.wayland_sock.exists() {
         let _ = fs::remove_file(&config.paths.wayland_sock);
     }
-    let wl_listener = ListeningSocket::bind(&config.paths.wayland_sock).map_err(|err| {
-        Error::Protocol(format!(
-            "failed to bind Wayland socket {}: {err}",
-            config.paths.wayland_sock.display()
-        ))
-    })?;
+    let wl_listener =
+        ListeningSocket::bind_absolute(config.paths.wayland_sock.clone()).map_err(|err| {
+            Error::Protocol(format!(
+                "failed to bind Wayland socket {}: {err}",
+                config.paths.wayland_sock.display()
+            ))
+        })?;
     let _ = fs::set_permissions(
         &config.paths.wayland_sock,
         fs::Permissions::from_mode(0o600),
