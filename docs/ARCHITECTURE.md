@@ -105,10 +105,13 @@ Host
   `session {action: "request_access"}` proposals against hard-blocked
   credential/system paths and canonicalizes symlinks before spawning
   `unbox internal-prompt` (`crates/unbox/src/prompt.rs`) directly on the host
-  desktop (`WindowLevel::AlwaysOnTop`, 500ms arming cooldown, optional one-click
-  `Safe COW` downgrade, 128-bit nonce verification, 60s auto-deny). Approved
-  capabilities update the daemon's `SandboxPolicy` and take effect on the next
-  `exec` launch without restarting the compositor.
+  desktop (using Wayland `zwlr_layer_shell_v1` `Layer::Overlay` with
+  `KeyboardInteractivity::Exclusive` so the approval card renders centered
+  above fullscreen applications, falling back to a `winit` always-on-top window
+  on X11 or compositors without layer-shell; 500ms arming cooldown, optional
+  one-click `Safe COW` downgrade, 128-bit nonce verification, 60s auto-deny).
+  Approved capabilities update the daemon's `SandboxPolicy` and take effect on
+  the next `exec` launch without restarting the compositor.
 - **No external binaries**: replaces `sway`, `grim`, `convert`, `import`,
   `xdotool`, `wl-copy`, `wl-paste`, and `xkbcli`.
 

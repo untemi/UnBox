@@ -2064,11 +2064,13 @@ dependencies = [
  "image",
  "rustix 1.1.6",
  "serde_json",
+ "smithay-client-toolkit",
  "softbuffer",
  "unbox-compositor",
  "unbox-core",
  "unbox-mcp",
  "unbox-sandbox",
+ "wayland-client",
  "winit",
 ]
 

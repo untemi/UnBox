@@ -58,9 +58,12 @@ model cannot damage the host system or read private host data.
      popup is shown.
    - The approval overlay (`unbox internal-prompt`) runs strictly on the host's
      real Wayland/X11 display (outside UnBox's headless compositor so sandboxed
-     apps and MCP input tools cannot see or click it), enforces a 500ms arming
-     cooldown before `Allow` activates, quarantines the agent's stated reason
-     as untrusted text, allows one-click `Safe COW` downgrade on `rw` requests,
+     apps and MCP input tools cannot see or click it), uses Wayland
+     `zwlr_layer_shell_v1` `Layer::Overlay` with exclusive keyboard focus when
+     supported so it renders above fullscreen applications (falling back to a
+     `winit` always-on-top window otherwise), enforces a 500ms arming cooldown
+     before `Allow` activates, quarantines the agent's stated reason as
+     untrusted text, allows one-click `Safe COW` downgrade on `rw` requests,
      binds responses with a 128-bit random nonce, rate-limits retries after
      denial, and fails closed (auto-deny) on timeout, window close, or error.
    - Flatpak manifest permissions and `flatpak run` permission-widening flags

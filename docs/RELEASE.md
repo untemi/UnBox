@@ -5,6 +5,12 @@
 Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
 agent runs:
 
+- **Wayland `Layer::Overlay` approval prompt above fullscreen apps**:
+  `unbox internal-prompt` now binds `zwlr_layer_shell_v1` (`Layer::Overlay`,
+  centered, `KeyboardInteractivity::Exclusive`, with a themed cursor) on
+  Wayland compositors so runtime access approval cards render on top of
+  fullscreen applications instead of behind them, falling back to `winit`
+  always-on-top on X11 or compositors without layer-shell.
 - **Turn-efficiency and pointer-lock ergonomics**:
   - Automatically suppress the frozen compositor cursor/crosshair overlay in
     `screenshot` and `after` captures while a Wayland client holds an active

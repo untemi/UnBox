@@ -3,16 +3,42 @@
 //!
 //! Runs strictly on the host desktop (`WAYLAND_DISPLAY` / `DISPLAY`) outside
 //! UnBox's headless compositor so sandboxed apps and MCP input tools can never
-//! see, focus, or click the prompt. Includes a 500ms arming cooldown before
-//! Allow buttons activate to prevent accidental keypress/clickjacking approval,
-//! and auto-denies on timeout or window close.
+//! see, focus, or click the prompt. On Wayland compositors that advertise
+//! `zwlr_layer_shell_v1`, renders on `Layer::Overlay` with exclusive keyboard
+//! interactivity so the prompt appears centered above fullscreen applications,
+//! falling back to a `winit` always-on-top window on X11 or compositors without
+//! layer-shell. Includes a 500ms arming cooldown before Allow buttons activate
+//! to prevent accidental keypress/clickjacking approval, and fails closed on
+//! timeout or window close.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::pointer::{
+    BTN_LEFT, CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
+};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::{
+    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm, registry_handlers,
+};
 use unbox_core::{AccessPromptDecision, AccessPromptResult, AccessPromptSpec, MountMode};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -42,6 +68,16 @@ fn decision_for_action(action: PromptAction, armed: bool) -> Option<AccessPrompt
     }
 }
 
+fn decision_for_evdev_key(evdev: u32, has_rw: bool, armed: bool) -> Option<AccessPromptDecision> {
+    match evdev {
+        1 | 49 => Some(AccessPromptDecision::Deny), // KEY_ESC | KEY_N
+        16 => Some(AccessPromptDecision::Cancel),   // KEY_Q
+        28 | 96 | 21 => armed.then_some(AccessPromptDecision::Allow), // KEY_ENTER | KEY_KPENTER | KEY_Y
+        46 => (has_rw && armed).then_some(AccessPromptDecision::AllowCow), // KEY_C
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PromptHitBox {
     x: i32,
@@ -58,6 +94,17 @@ impl PromptHitBox {
 }
 
 pub fn run_prompt(spec: AccessPromptSpec) -> Result<AccessPromptResult> {
+    // Prefer Wayland wlr-layer-shell Overlay layer so the approval card
+    // renders centered above fullscreen applications.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && let Ok(res) = run_wayland_layer_prompt(&spec)
+    {
+        return Ok(res);
+    }
+    run_winit_prompt(spec)
+}
+
+fn run_winit_prompt(spec: AccessPromptSpec) -> Result<AccessPromptResult> {
     let request_id = spec.request_id.clone();
     let event_loop = EventLoop::new().context("failed to initialize host display event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -72,6 +119,454 @@ pub fn run_prompt(spec: AccessPromptSpec) -> Result<AccessPromptResult> {
         request_id,
         decision,
     })
+}
+
+fn run_wayland_layer_prompt(spec: &AccessPromptSpec) -> Result<AccessPromptResult> {
+    let conn = Connection::connect_to_env().context("failed to connect to Wayland display")?;
+    let (globals, mut event_queue) =
+        registry_queue_init(&conn).context("failed to init Wayland registry")?;
+    let qh = event_queue.handle();
+
+    let compositor = CompositorState::bind(&globals, &qh).context("wl_compositor unavailable")?;
+    let layer_shell = LayerShell::bind(&globals, &qh).context("zwlr_layer_shell_v1 unavailable")?;
+    let shm = Shm::bind(&globals, &qh).context("wl_shm unavailable")?;
+
+    let win_w = CARD_W;
+    let win_h = compute_card_height(spec);
+
+    let surface = compositor.create_surface(&qh);
+    let layer =
+        layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("unbox-prompt"), None);
+    // Empty anchor + exclusive_zone(-1) centers the card across the active
+    // monitor above fullscreen windows and bars without reserving space.
+    layer.set_anchor(Anchor::empty());
+    layer.set_exclusive_zone(-1);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    layer.set_size(win_w, win_h);
+    layer.commit();
+
+    let pool = SlotPool::new((win_w as usize) * (win_h as usize) * 4 * 2, &shm)
+        .context("failed to create wl_shm pool")?;
+
+    let now = Instant::now();
+    let total_timeout = Duration::from_secs(spec.timeout_secs.max(5));
+    let mut app = LayerPromptApp {
+        registry_state: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+        compositor,
+        shm,
+        pool,
+        layer,
+        keyboard: None,
+        pointer: None,
+        spec: spec.clone(),
+        win_w,
+        win_h,
+        pixels: vec![0u32; (win_w as usize) * (win_h as usize)],
+        cursor_pos: (-1, -1),
+        hitboxes: Vec::new(),
+        opened_at: now,
+        last_render: now - Duration::from_secs(1),
+        configured: false,
+        needs_redraw: true,
+        decision: None,
+    };
+
+    let _ = event_queue.roundtrip(&mut app);
+
+    loop {
+        if app.decision.is_some() {
+            break;
+        }
+        let elapsed = app.opened_at.elapsed();
+        if elapsed >= total_timeout {
+            app.decision = Some(AccessPromptDecision::Timeout);
+            break;
+        }
+        if app.configured
+            && (app.needs_redraw || app.last_render.elapsed() >= Duration::from_millis(80))
+        {
+            app.draw();
+        }
+        let _ = conn.flush();
+
+        if let Some(guard) = conn.prepare_read() {
+            let until_tick = Duration::from_millis(80).saturating_sub(app.last_render.elapsed());
+            let until_timeout = total_timeout.saturating_sub(app.opened_at.elapsed());
+            let wait = until_tick.min(until_timeout);
+            let ts = Timespec {
+                tv_sec: wait.as_secs() as _,
+                tv_nsec: wait.subsec_nanos() as _,
+            };
+            let conn_fd = guard.connection_fd();
+            let mut fds = [PollFd::new(&conn_fd, PollFlags::IN)];
+            let _ = poll(&mut fds, Some(&ts));
+            let ready = fds[0].revents().contains(PollFlags::IN);
+            if ready {
+                if guard.read().is_err() {
+                    break;
+                }
+            } else {
+                drop(guard);
+            }
+        }
+        if event_queue.dispatch_pending(&mut app).is_err() {
+            break;
+        }
+    }
+
+    let decision = app.decision.unwrap_or(AccessPromptDecision::Cancel);
+    Ok(AccessPromptResult {
+        request_id: spec.request_id.clone(),
+        decision,
+    })
+}
+
+struct LayerPromptApp {
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    compositor: CompositorState,
+    shm: Shm,
+    pool: SlotPool,
+    layer: LayerSurface,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<ThemedPointer>,
+    spec: AccessPromptSpec,
+    win_w: u32,
+    win_h: u32,
+    pixels: Vec<u32>,
+    cursor_pos: (i32, i32),
+    hitboxes: Vec<PromptHitBox>,
+    opened_at: Instant,
+    last_render: Instant,
+    configured: bool,
+    needs_redraw: bool,
+    decision: Option<AccessPromptDecision>,
+}
+
+impl LayerPromptApp {
+    fn is_armed(&self) -> bool {
+        self.opened_at.elapsed() >= Duration::from_millis(ARMING_MS)
+    }
+
+    fn has_rw(&self) -> bool {
+        self.spec.mounts.iter().any(|m| m.mode == MountMode::Rw)
+    }
+
+    fn remaining_secs(&self) -> u64 {
+        let total = Duration::from_secs(self.spec.timeout_secs.max(5));
+        total
+            .saturating_sub(self.opened_at.elapsed())
+            .as_secs_f32()
+            .ceil() as u64
+    }
+
+    fn choose(&mut self, decision: AccessPromptDecision) {
+        if self.decision.is_none() {
+            self.decision = Some(decision);
+        }
+    }
+
+    fn draw(&mut self) {
+        let w = self.win_w;
+        let h = self.win_h;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let needed = (w as usize) * (h as usize);
+        if self.pixels.len() != needed {
+            self.pixels.resize(needed, 0);
+        }
+        let armed = self.is_armed();
+        let elapsed_ms = self.opened_at.elapsed().as_millis() as u64;
+        let total_ms = self.spec.timeout_secs.max(5) * 1000;
+        let rem_secs = self.remaining_secs();
+        let mut canvas = PixelCanvas::new(&mut self.pixels, w, h);
+        self.hitboxes = draw_prompt_card(
+            &mut canvas,
+            &self.spec,
+            self.cursor_pos,
+            armed,
+            rem_secs,
+            elapsed_ms,
+            total_ms,
+        );
+
+        let stride = (w * 4) as i32;
+        let Ok((buffer, shm_bytes)) =
+            self.pool
+                .create_buffer(w as i32, h as i32, stride, wl_shm::Format::Xrgb8888)
+        else {
+            return;
+        };
+        for (dst, &px) in shm_bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.pixels.iter())
+        {
+            *dst = (px | 0xFF00_0000).to_le_bytes();
+        }
+
+        let wl_surface = self.layer.wl_surface();
+        wl_surface.damage_buffer(0, 0, w as i32, h as i32);
+        if buffer.attach_to(wl_surface).is_ok() {
+            self.layer.commit();
+        }
+        self.last_render = Instant::now();
+        self.needs_redraw = false;
+    }
+}
+
+impl CompositorHandler for LayerPromptApp {
+    fn scale_factor_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_factor: i32,
+    ) {
+    }
+
+    fn transform_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_transform: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _time: u32,
+    ) {
+    }
+
+    fn surface_enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for LayerPromptApp {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn update_output(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+
+    fn output_destroyed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _output: wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl LayerShellHandler for LayerPromptApp {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
+        self.choose(AccessPromptDecision::Cancel);
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        if configure.new_size.0 > 0 && configure.new_size.1 > 0 {
+            self.win_w = configure.new_size.0;
+            self.win_h = configure.new_size.1;
+        }
+        self.configured = true;
+        self.needs_redraw = true;
+    }
+}
+
+impl SeatHandler for LayerPromptApp {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = Some(seat.get_keyboard(qh, ()));
+        }
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            let cursor_surface = self.compositor.create_surface(qh);
+            if let Ok(ptr) = self.seat_state.get_pointer_with_theme(
+                qh,
+                &seat,
+                self.shm.wl_shm(),
+                cursor_surface,
+                ThemeSpec::default(),
+            ) {
+                self.pointer = Some(ptr);
+            }
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Keyboard
+            && let Some(kb) = self.keyboard.take()
+        {
+            kb.release();
+        }
+        if capability == Capability::Pointer {
+            self.pointer = None;
+        }
+    }
+
+    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for LayerPromptApp {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_keyboard::Event::Key {
+            key,
+            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            ..
+        } = event
+            && let Some(decision) = decision_for_evdev_key(key, state.has_rw(), state.is_armed())
+        {
+            state.choose(decision);
+        }
+    }
+}
+
+impl PointerHandler for LayerPromptApp {
+    fn pointer_frame(
+        &mut self,
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            if &event.surface != self.layer.wl_surface() {
+                continue;
+            }
+            match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    self.cursor_pos = (
+                        event.position.0.round() as i32,
+                        event.position.1.round() as i32,
+                    );
+                    self.needs_redraw = true;
+                    if let Some(ref ptr) = self.pointer {
+                        let hovering_btn = self
+                            .hitboxes
+                            .iter()
+                            .any(|h| h.contains(self.cursor_pos.0, self.cursor_pos.1));
+                        let icon = if hovering_btn {
+                            CursorIcon::Pointer
+                        } else {
+                            CursorIcon::Default
+                        };
+                        let _ = ptr.set_cursor(conn, icon);
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.cursor_pos = (-1, -1);
+                    self.needs_redraw = true;
+                }
+                PointerEventKind::Press {
+                    button: BTN_LEFT, ..
+                } => {
+                    let (px, py) = (
+                        event.position.0.round() as i32,
+                        event.position.1.round() as i32,
+                    );
+                    self.cursor_pos = (px, py);
+                    if let Some(hit) = self.hitboxes.iter().find(|h| h.contains(px, py)).copied()
+                        && let Some(decision) = decision_for_action(hit.action, self.is_armed())
+                    {
+                        self.choose(decision);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ShmHandler for LayerPromptApp {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+delegate_compositor!(LayerPromptApp);
+delegate_output!(LayerPromptApp);
+delegate_shm!(LayerPromptApp);
+delegate_seat!(LayerPromptApp);
+delegate_pointer!(LayerPromptApp);
+delegate_layer!(LayerPromptApp);
+delegate_registry!(LayerPromptApp);
+
+impl ProvidesRegistryState for LayerPromptApp {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
 }
 
 struct PromptApp {
@@ -736,6 +1231,48 @@ mod tests {
         );
         assert_eq!(
             decision_for_action(PromptAction::AllowCow, true),
+            Some(AccessPromptDecision::AllowCow)
+        );
+    }
+
+    #[test]
+    fn layer_evdev_keys_map_actions_and_respect_arming_guard() {
+        // Esc (1), N (49), and Q (16) work immediately even before arming.
+        assert_eq!(
+            decision_for_evdev_key(1, true, false),
+            Some(AccessPromptDecision::Deny)
+        );
+        assert_eq!(
+            decision_for_evdev_key(49, false, false),
+            Some(AccessPromptDecision::Deny)
+        );
+        assert_eq!(
+            decision_for_evdev_key(16, true, false),
+            Some(AccessPromptDecision::Cancel)
+        );
+
+        // Allow (Enter=28, KP_Enter=96, Y=21) and Safe COW (C=46) are blocked while unarmed.
+        assert_eq!(decision_for_evdev_key(28, true, false), None);
+        assert_eq!(decision_for_evdev_key(96, true, false), None);
+        assert_eq!(decision_for_evdev_key(21, true, false), None);
+        assert_eq!(decision_for_evdev_key(46, true, false), None);
+
+        // Once armed, Enter/KP_Enter/Y allow; C downgrades to COW only when RW is requested.
+        assert_eq!(
+            decision_for_evdev_key(28, false, true),
+            Some(AccessPromptDecision::Allow)
+        );
+        assert_eq!(
+            decision_for_evdev_key(96, false, true),
+            Some(AccessPromptDecision::Allow)
+        );
+        assert_eq!(
+            decision_for_evdev_key(21, false, true),
+            Some(AccessPromptDecision::Allow)
+        );
+        assert_eq!(decision_for_evdev_key(46, false, true), None);
+        assert_eq!(
+            decision_for_evdev_key(46, true, true),
             Some(AccessPromptDecision::AllowCow)
         );
     }
