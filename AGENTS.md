@@ -35,9 +35,6 @@ cargo build --release --workspace --locked
 cargo install --path crates/unbox --locked --force
 ```
 
-Remove `target/` when an install or release build is complete so no build
-artifacts remain in the repository.
-
 ## Docs
 
 Update documentation in the same change as any behavior change:
