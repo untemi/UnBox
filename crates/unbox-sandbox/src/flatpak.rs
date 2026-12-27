@@ -1435,9 +1435,32 @@ pub fn apply_env(
     cmd: &mut std::process::Command,
     launch: &FlatpakLaunch,
     mounted: &MountedFlatpakEnv,
+    home: &Path,
     gpu: bool,
 ) {
     cmd.env("PATH", "/app/bin:/usr/bin:/bin");
+    cmd.env("FLATPAK_ID", &launch.app_id);
+
+    // Match standard Flatpak per-app XDG directory layout under
+    // `$HOME/.var/app/<app-id>` so mounted `--ro`/`--cow`/`--rw` Flatpak data
+    // directories are picked up automatically by every packaged app.
+    // Only pre-create subdirectories when `$HOME/.var/app/<app-id>` already
+    // exists (e.g. from a user mount) so an unused scratch `$HOME` stays clean.
+    let app_var_dir = home.join(".var/app").join(&launch.app_id);
+    let xdg_config = app_var_dir.join("config");
+    let xdg_data = app_var_dir.join("data");
+    let xdg_cache = app_var_dir.join("cache");
+    let xdg_state = app_var_dir.join(".local/state");
+    if app_var_dir.is_dir() {
+        for dir in [&xdg_config, &xdg_data, &xdg_cache, &xdg_state] {
+            let _ = fs::create_dir_all(dir);
+        }
+    }
+    cmd.env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_DATA_DIRS", "/app/share:/usr/share");
 
     let mut env_map: BTreeMap<String, String> = BTreeMap::new();
     let mut unset_keys: HashSet<String> = HashSet::new();
@@ -1616,5 +1639,65 @@ mod tests {
         assert_eq!(exts[0].versions, vec!["26.08", "1.4"]);
         assert_eq!(exts[0].merge_dirs, vec!["vulkan/icd.d", "lib/dri"]);
         assert_eq!(exts[0].add_ld_path, vec!["lib", "default/lib"]);
+    }
+
+    #[test]
+    fn apply_env_sets_flatpak_id_and_var_app_xdg_dirs() {
+        let root = temp_flatpak_root("env");
+        let roots = vec![root.clone()];
+        let launch = resolve_command_in_roots("org.example.Demo", &roots).expect("should resolve");
+        let home = root.join("fake-home");
+        fs::create_dir_all(&home).unwrap();
+        let mounted = MountedFlatpakEnv::default();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        apply_env(&mut cmd, &launch, &mounted, &home, true);
+
+        let envs: BTreeMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        let var_app = home.join(".var/app/org.example.Demo");
+        assert_eq!(
+            envs.get("FLATPAK_ID").map(String::as_str),
+            Some("org.example.Demo")
+        );
+        assert_eq!(
+            envs.get("XDG_CONFIG_HOME").map(PathBuf::from),
+            Some(var_app.join("config"))
+        );
+        assert_eq!(
+            envs.get("XDG_DATA_HOME").map(PathBuf::from),
+            Some(var_app.join("data"))
+        );
+        assert_eq!(
+            envs.get("XDG_CACHE_HOME").map(PathBuf::from),
+            Some(var_app.join("cache"))
+        );
+        assert_eq!(
+            envs.get("XDG_STATE_HOME").map(PathBuf::from),
+            Some(var_app.join(".local/state"))
+        );
+        assert_eq!(
+            envs.get("XDG_DATA_DIRS").map(String::as_str),
+            Some("/app/share:/usr/share")
+        );
+        // Empty scratch home should remain clean until the app writes or mounts `.var/app/<id>`.
+        assert!(!home.join(".var").exists());
+
+        // When `.var/app/<id>` is mounted/present, standard XDG subdirs are ensured.
+        fs::create_dir_all(&var_app).unwrap();
+        let mut cmd2 = std::process::Command::new("/bin/sh");
+        apply_env(&mut cmd2, &launch, &mounted, &home, true);
+        assert!(var_app.join("config").is_dir());
+        assert!(var_app.join("data").is_dir());
+        assert!(var_app.join("cache").is_dir());
+        assert!(var_app.join(".local/state").is_dir());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

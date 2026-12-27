@@ -137,5 +137,6 @@ Host
   replaces the host root mirror with the Flatpak runtime (`/usr`), app (`/app`),
   declared runtime/app extensions (GL, Vulkan, codecs, locales, themes),
   synthetic `/etc`, private `/var`, and read-only `/run/host/{fonts,share/icons}`
-  directly before `pivot_root`, avoiding nested `bwrap` while keeping every
-  UnBox sandbox layer active.
+  directly before `pivot_root`, sets standard `FLATPAK_ID` and per-app
+  `$HOME/.var/app/<app-id>` XDG environment paths, and avoids nested `bwrap`
+  while keeping every UnBox sandbox layer active.

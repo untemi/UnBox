@@ -443,7 +443,7 @@ fn run_pid1_child(
     if let (Some(fp), Some(mounted)) = (&flatpak_launch, &mounted_flatpak) {
         cmd.arg("-c").arg(&fp.inner_command);
         apply_clean_env(&mut cmd, spec, uid, false);
-        flatpak::apply_env(&mut cmd, fp, mounted, spec.policy.gpu);
+        flatpak::apply_env(&mut cmd, fp, mounted, &spec.host_home, spec.policy.gpu);
     } else {
         cmd.arg("-c").arg(&spec.command);
         apply_clean_env(&mut cmd, spec, uid, false);

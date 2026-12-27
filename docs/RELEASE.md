@@ -5,6 +5,19 @@
 Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
 agent runs:
 
+- **Flatpak XDG data mapping, background exec diagnostics, and persistent
+  auto-shot numbering**:
+  - `flatpak::apply_env` now sets `FLATPAK_ID`, `XDG_DATA_DIRS=/app/share:/usr/share`,
+    and standard per-app `XDG_{CONFIG,DATA,CACHE,STATE}_HOME` directories under
+    `$HOME/.var/app/<app-id>` so mounted `--ro`/`--cow`/`--rw` Flatpak data
+    directories work automatically for packaged apps.
+  - `exec {background: true, wait_window_ms: ...}` now returns trailing
+    `stderr` (plus nested-sandbox `hint` when applicable) and
+    `window_timed_out: true` whenever no window opens before exiting or timing
+    out, eliminating blind foreground debug retries.
+  - Daemon startup now initializes `shot_seq` from the highest existing
+    `shot-NNNN.{jpg,png}` in `<base>/shots` so `session {action: "start", fresh: true}`
+    never overwrites earlier captures.
 - **GPU-accelerated `egui` (`eframe` + `wgpu`) live preview viewer and TUI
   removal**: rewrote `unbox watch` / `unbox live` on `eframe` (`egui` + `wgpu`)
   with a dedicated background I/O thread (`unbox-watch-io`) so socket connects,

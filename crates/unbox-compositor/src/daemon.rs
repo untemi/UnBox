@@ -78,6 +78,7 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
 
     let mut state = UnboxCompositor::new(dh, config.resolution, config.policy.gpu)?;
     state.watch.set_shm_dir(config.paths.work.clone());
+    state.shot_seq = highest_existing_auto_shot_seq(&config.paths.shots);
     // Propagate effective GPU state so sandboxed apps never receive /dev/dri
     // when GLES failed and the compositor fell back to Pixman software rendering.
     if config.policy.gpu && !state.effective_gpu {
@@ -2984,20 +2985,47 @@ fn handle_exec(
                     !state.windows.is_empty(),
                 );
             }
+            let stderr_tail = err_path
+                .as_ref()
+                .and_then(|p| read_file_tail(p, 4096))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             if let Some(ref p) = err_path {
                 let _ = fs::remove_file(p);
             }
             if exited_zero {
-                return DaemonResponse::Ok {
-                    data: json!({
-                        "ok": true,
-                        "pid": pid,
-                        "background": true,
-                        "exited": true,
-                        "exit_code": 0,
-                    }),
-                };
+                let mut data = json!({
+                    "ok": true,
+                    "pid": pid,
+                    "background": true,
+                    "exited": true,
+                    "exit_code": 0,
+                });
+                if let Some(ref tail) = stderr_tail
+                    && let Some(obj) = data.as_object_mut()
+                {
+                    obj.insert("stderr".into(), json!(tail));
+                    if let Some(hint) = nested_sandbox_hint(tail) {
+                        obj.insert("hint".into(), json!(hint.trim()));
+                    }
+                }
+                return DaemonResponse::Ok { data };
             }
+            let mut data = json!({
+                "ok": true,
+                "pid": pid,
+                "background": true,
+                "window_timed_out": true,
+            });
+            if let Some(ref tail) = stderr_tail
+                && let Some(obj) = data.as_object_mut()
+            {
+                obj.insert("stderr".into(), json!(tail));
+                if let Some(hint) = nested_sandbox_hint(tail) {
+                    obj.insert("hint".into(), json!(hint.trim()));
+                }
+            }
+            return DaemonResponse::Ok { data };
         } else if let Some(ref p) = err_path {
             let _ = fs::remove_file(p);
         }
@@ -3463,6 +3491,32 @@ fn handle_wait(
         config,
         state,
     )
+}
+
+fn highest_existing_auto_shot_seq(shots_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(shots_dir) else {
+        return 0;
+    };
+    let mut max_seq = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix("shot-") else {
+            continue;
+        };
+        let Some((digits, ext)) = rest.split_once('.') else {
+            continue;
+        };
+        if !matches!(ext, "jpg" | "png") || digits.is_empty() {
+            continue;
+        }
+        if let Ok(seq) = digits.parse::<u64>() {
+            max_seq = max_seq.max(seq);
+        }
+    }
+    max_seq
 }
 
 fn next_auto_shot_name(
@@ -3958,5 +4012,27 @@ mod tests {
                 .is_some()
         );
         assert!(nested_sandbox_hint("normal syntax error in script").is_none());
+    }
+
+    #[test]
+    fn highest_existing_auto_shot_seq_preserves_counter_across_restarts() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "unbox-shot-seq-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(highest_existing_auto_shot_seq(&dir), 0);
+
+        fs::write(dir.join("shot-0001.jpg"), b"a").unwrap();
+        fs::write(dir.join("shot-0012.png"), b"b").unwrap();
+        fs::write(dir.join("shot-custom.png"), b"c").unwrap();
+        fs::write(dir.join("other-9999.jpg"), b"d").unwrap();
+        assert_eq!(highest_existing_auto_shot_seq(&dir), 12);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
