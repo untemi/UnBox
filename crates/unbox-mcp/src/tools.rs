@@ -146,12 +146,12 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "click",
-            "description": "Send pointer input (click, move, drag, scroll) directly to the embedded compositor (including Wayland relative pointer motion and pointer constraints). On action='move' or action='click', pass either absolute x/y or relative dx/dy deltas (with optional steps and duration_ms for smooth multi-step relative motion, including move+click in one call on pointer-locked surfaces); omitting x/y/dx/dy on action='click' clicks in place (including while pointer_constraint='locked', no dx: 0/dy: 0 needed). Pace profiles: 'compat' (default: 40ms hover, 50ms hold), 'fast' (0ms hover, 8ms hold), or 'slow' (80ms hover, 110ms hold for remote-rendered or frame-polled UIs). Optional wait_ms pauses after the input before settling/capturing after='changed_crop'|'region_crop'|'full'|'thumbnail' (all supporting true-screen-coordinate grid).",
+            "description": "Send pointer input (click, move, drag, drag_path, scroll, down, up) directly to the embedded compositor (including Wayland relative pointer motion and pointer constraints). On action='move' or action='click', pass either absolute x/y or relative dx/dy deltas (with optional steps and duration_ms for smooth multi-step relative motion, including move+click in one call on pointer-locked surfaces); omitting x/y/dx/dy on action='click' clicks in place (including while pointer_constraint='locked', no dx: 0/dy: 0 needed). Use action='drag_path' (or action='drag' with points) with points: [[x1, y1], [x2, y2], ...] to drag continuously across 2 to 200 waypoints without releasing the button. Pace profiles: 'compat' (default: 40ms hover, 50ms hold), 'fast' (0ms hover, 8ms hold), or 'slow' (80ms hover, 110ms hold for remote-rendered or frame-polled UIs). Optional wait_ms pauses after the input before settling/capturing after='changed_crop'|'region_crop'|'full'|'thumbnail' (all supporting true-screen-coordinate grid).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string", "description": SESSION_PROP_DESC },
-                    "action": { "type": "string", "enum": ["click", "move", "drag", "scroll", "down", "up"], "default": "click" },
+                    "action": { "type": "string", "enum": ["click", "move", "drag", "drag_path", "scroll", "down", "up"], "default": "click" },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "dx": { "type": "integer", "minimum": -10000, "maximum": 10000, "description": "Relative horizontal pointer delta in logical pixels for action='move', 'click', 'drag', 'down', or 'up' (mutually exclusive with x/y and to_x/to_y)." },
@@ -159,13 +159,25 @@ pub fn list_tools() -> Vec<Value> {
                     "steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Optional number of incremental steps to split relative dx/dy motion across on action='move', 'click', 'drag', 'down', or 'up'." },
                     "to_x": { "type": "integer" },
                     "to_y": { "type": "integer" },
+                    "points": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 200,
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "integer" },
+                            "minItems": 2,
+                            "maxItems": 2
+                        },
+                        "description": "Ordered [[x1, y1], [x2, y2], ...] waypoints for action='drag_path' (also accepted on action='drag'; mutually exclusive with x/y/to_x/to_y/dx/dy/steps)."
+                    },
                     "window": { "type": ["integer", "string"] },
                     "button": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1 },
                     "count": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1 },
                     "pace": { "type": "string", "enum": ["compat", "fast", "slow"], "default": "compat", "description": "Input timing profile: 'compat' for standard UIs, 'fast' for rapid bursts, 'slow' for remote-rendered or frame-polled UIs." },
                     "hover_ms": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Hover dwell before click/drag (defaults to 40 in compat, 0 in fast, 80 in slow)." },
                     "hold_ms": { "type": "integer", "minimum": 5, "maximum": 500, "description": "Button hold duration (defaults to 50 in compat, 8 in fast, 110 in slow)." },
-                    "duration_ms": { "type": "integer", "minimum": 10, "maximum": 2000, "description": "Duration in ms for drag (default 150) or multi-step relative move." },
+                    "duration_ms": { "type": "integer", "minimum": 10, "maximum": 5000, "description": "Duration in ms for drag (default 150), drag_path (scaled by point count), or multi-step relative move." },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction (preferred over raw scroll_dx/scroll_dy)." },
                     "amount": { "type": "integer", "minimum": 1, "maximum": 50, "default": 3, "description": "Scroll steps when direction is set." },
                     "scroll_dx": { "type": "integer", "default": 0, "description": "Raw horizontal scroll (+right, -left)." },
@@ -295,7 +307,7 @@ pub fn list_tools() -> Vec<Value> {
                     "session": { "type": "string", "description": SESSION_PROP_DESC },
                     "vars": { "type": "object", "description": "Optional key-value variables substituted into ${name} placeholders across steps." },
                     "step_delay_ms": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 0, "description": "Optional pause pumped between steps." },
-                    "compact": { "type": "boolean", "default": true, "description": "Keep response small with a per-step compact trace array plus labeled/informative step payloads and last screenshot metadata (set false for full per-step output)." },
+                    "compact": { "type": "boolean", "default": true, "description": "Keep response small: omits routine per-step click/type/wait/screenshot payloads even when labeled, while keeping trace (with labels), last_screenshot, data-bearing exec/clipboard/windows/sampled steps, and failed steps under continue_on_error (set false for full per-step output)." },
                     "continue_on_error": { "type": "boolean", "default": false, "description": "When true, record failed steps in results/trace and continue running remaining steps instead of aborting on the first error." },
                     "steps": {
                         "type": "array",
@@ -312,7 +324,7 @@ pub fn list_tools() -> Vec<Value> {
                                         { "type": "integer", "minimum": 0, "maximum": 500 },
                                         { "type": "array" }
                                     ],
-                                    "description": "Repeat nested steps N times (binding ${index}) or once per array item (binding object keys or ${item} + ${index})."
+                                    "description": "Repeat nested steps N times (binding ${index}) or once per array item (binding object keys or ${item} + ${index}), e.g. {\"label\": \"loop\", \"repeat\": 3, \"steps\": [{\"tool\": \"click\", \"args\": {\"x\": 100, \"y\": 200}}]} (no top-level tool/args on a repeat block)."
                                 },
                                 "steps": {
                                     "type": "array",

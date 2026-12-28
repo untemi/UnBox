@@ -1,5 +1,31 @@
 # Release notes
 
+## 2.3.2
+
+Multi-point pointer paths, truly compact batch output, session directory paths,
+and final settle re-check before `no_change:` errors:
+
+- **Multi-point `drag_path` action on `click`**:
+  - Added `PointerOp::DragPath` (`action: "drag_path"`, also normalized when
+    `points` is passed on `action: "drag"`) with `points: [[x1, y1], ...]`
+    (2 to 200 waypoints) to drag continuously across interpolated segments
+    without releasing the button, raising `duration_ms` max from `2000ms` to
+    `5000ms`.
+- **Truly compact `batch` responses (`compact: true`)**:
+  - Dropped routine labeled `click`/`type`/`wait`/`screenshot` entries from
+    `steps` when `compact: true` so large labeled batches do not overflow
+    inline output, keeping `trace` (with labels), `last_screenshot`,
+    data-bearing `exec`/`clipboard`/`windows`/sampled steps, non-shot
+    `changed` diffs, and failed steps under `continue_on_error`.
+  - Added a one-line `repeat` block example to `batch`'s schema description.
+- **Session directory paths in `session` `start` / `status`**:
+  - Returned `shots_dir`, `out_dir`, and `in_dir` from `DaemonRequest::Status`
+    and the `session start` fallback response.
+- **Final settle re-check on `expect_change`**:
+  - Added `flush_and_settle_frame` plus one final `compute_diff` before
+    failing `expect_change` with `no_change:` so late-arriving frame commits
+    are no longer misreported as unchanged.
+
 ## 2.3.1
 
 Error-path observation captures and clearer threshold diagnostics:

@@ -1631,6 +1631,19 @@ fn mcp_relative_pointer_move_and_batch_misplaced_key_validation() {
 
     let (started, _) = mcp.call("session", json!({"action": "start", "res": "800x600"}));
     assert_eq!(started["running"], true);
+    for key in ["shots_dir", "out_dir", "in_dir"] {
+        let dir = Path::new(
+            started[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing {key} in session start: {started}")),
+        );
+        assert!(dir.is_dir(), "{key} is not a directory: {}", dir.display());
+        assert!(
+            dir.starts_with(started["base"].as_str().unwrap()),
+            "{key} should live under base: {}",
+            dir.display()
+        );
+    }
 
     // Move to known absolute coordinates, then apply multi-step relative delta.
     mcp.call(
@@ -1886,6 +1899,50 @@ fn mcp_relative_pointer_move_and_batch_misplaced_key_validation() {
     );
     assert_eq!(nc_content[1]["type"], "image");
     assert_eq!(nc_content[1]["mimeType"], "image/jpeg");
+
+    // drag_path drags continuously across waypoints and leaves pointer at the final point.
+    let (dp, _) = mcp.call(
+        "click",
+        json!({
+            "action": "drag_path",
+            "points": [[100, 120], [180, 140], [220, 200]],
+            "duration_ms": 80
+        }),
+    );
+    assert_eq!(dp["ok"], true);
+    assert_eq!(dp["from"], json!([100, 120]));
+    assert_eq!(dp["to"], json!([220, 200]));
+    assert_eq!(dp["points"], 3);
+    let (dp_status, _) = mcp.call("session", json!({"action": "status"}));
+    assert_eq!(dp_status["pointer"], json!([220, 200]));
+
+    // compact: true omits routine labeled click/wait/screenshot payloads while keeping trace & last_screenshot.
+    let mut compact_steps = Vec::new();
+    for i in 0..5 {
+        compact_steps.push(json!({
+            "label": format!("mv-{i}"),
+            "tool": "click",
+            "args": {"action": "move", "x": 20 + i * 10, "y": 40, "pace": "fast"}
+        }));
+        compact_steps.push(json!({
+            "label": format!("wt-{i}"),
+            "tool": "wait",
+            "args": {"kind": "time", "ms": 5}
+        }));
+    }
+    compact_steps.push(json!({
+        "label": "final-shot",
+        "tool": "screenshot",
+        "args": {"format": "jpeg", "quality": 70}
+    }));
+    let (compact_batch, compact_img) = mcp.call("batch", json!({"steps": compact_steps}));
+    assert_eq!(compact_batch["ok"], true);
+    assert_eq!(compact_batch["steps"].as_array().unwrap().len(), 0);
+    let compact_trace = compact_batch["trace"].as_array().unwrap();
+    assert_eq!(compact_trace.len(), 11);
+    assert!(compact_trace[0].as_str().unwrap().contains("mv-0"));
+    assert!(Path::new(compact_batch["last_screenshot"]["path"].as_str().unwrap()).is_file());
+    assert!(compact_img.is_some());
 
     mcp.call("session", json!({"action": "stop"}));
 }

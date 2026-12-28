@@ -270,6 +270,9 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
                         "isolated": target.isolated,
                         "active_sessions": active_sessions,
                         "session_id": state.session_id,
+                        "shots_dir": state.paths.shots.display().to_string(),
+                        "out_dir": state.paths.out.display().to_string(),
+                        "in_dir": state.paths.input.display().to_string(),
                         "resolution": state.resolution.to_string(),
                         "width": state.resolution.width,
                         "height": state.resolution.height,
@@ -443,7 +446,7 @@ fn handle_screenshot(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, Tool
 }
 
 fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
-    let action = match args
+    let mut action = match args
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("click")
@@ -451,6 +454,7 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         "click" => PointerOp::Click,
         "move" => PointerOp::Move,
         "drag" => PointerOp::Drag,
+        "drag_path" => PointerOp::DragPath,
         "scroll" => PointerOp::Scroll,
         "down" => PointerOp::Down,
         "up" => PointerOp::Up,
@@ -516,6 +520,35 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
     let dx = opt_i32_range(args, "dx", -10_000, 10_000)?;
     let dy = opt_i32_range(args, "dy", -10_000, 10_000)?;
     let steps = opt_u64_range(args, "steps", 1, 200)?.map(|v| v as u32);
+    let points = parse_points(args.get("points"))?;
+    if !points.is_empty() && action == PointerOp::Drag {
+        action = PointerOp::DragPath;
+    }
+    if action == PointerOp::DragPath {
+        if points.is_empty() {
+            return Err(
+                "invalid_args: drag_path requires points: [[x1, y1], [x2, y2], ...]".into(),
+            );
+        }
+        if x.is_some()
+            || y.is_some()
+            || to_x.is_some()
+            || to_y.is_some()
+            || dx.is_some()
+            || dy.is_some()
+            || steps.is_some()
+        {
+            return Err(
+                "invalid_args: drag_path points are mutually exclusive with x/y/to_x/to_y/dx/dy/steps"
+                    .into(),
+            );
+        }
+    } else if !points.is_empty() {
+        return Err(
+            "invalid_args: points is only supported with action='drag_path' or action='drag'"
+                .into(),
+        );
+    }
     if dx.is_some() || dy.is_some() {
         if !matches!(
             action,
@@ -542,13 +575,14 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         steps,
         to_x,
         to_y,
+        points,
         window_id,
         window_query,
         button: opt_u64_range(args, "button", 1, 5)?.unwrap_or(1) as u8,
         count: opt_u64_range(args, "count", 1, 5)?.unwrap_or(1) as u32,
         hover_ms: opt_u64_range(args, "hover_ms", 0, 500)?,
         hold_ms: opt_u64_range(args, "hold_ms", 5, 500)?,
-        duration_ms: opt_u64_range(args, "duration_ms", 10, 2000)?,
+        duration_ms: opt_u64_range(args, "duration_ms", 10, 5000)?,
         scroll_dx,
         scroll_dy,
         modifiers,
@@ -1503,6 +1537,38 @@ fn parse_mark(val: Option<&Value>) -> Result<Option<MarkSpec>, String> {
     Ok(Some(MarkSpec::Point([x, y])))
 }
 
+fn parse_points(val: Option<&Value>) -> Result<Vec<[i32; 2]>, String> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "invalid_args: points must be an array of [x, y] pairs".to_string())?;
+    if arr.len() < 2 || arr.len() > 200 {
+        return Err("invalid_args: points must contain between 2 and 200 [x, y] pairs".into());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let pt = item
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| "invalid_args: each point must be [x, y]".to_string())?;
+        let x = pt[0]
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| "invalid_args: invalid point x".to_string())?;
+        let y = pt[1]
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| "invalid_args: invalid point y".to_string())?;
+        out.push([x, y]);
+    }
+    Ok(out)
+}
+
 fn parse_sample_points(val: Option<&Value>) -> Result<Vec<[i32; 2]>, String> {
     let Some(v) = val else {
         return Ok(Vec::new());
@@ -2027,6 +2093,60 @@ mod tests {
             }
             other => panic!("expected Pointer request, got {other:?}"),
         }
+
+        // drag_path and drag+points parsing & validation.
+        match build_click_request(&json!({
+            "action": "drag_path",
+            "points": [[10, 20], [50, 60], [90, 40]],
+            "duration_ms": 3000
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Pointer {
+                action,
+                points,
+                duration_ms,
+                ..
+            } => {
+                assert_eq!(action, PointerOp::DragPath);
+                assert_eq!(points, vec![[10, 20], [50, 60], [90, 40]]);
+                assert_eq!(duration_ms, Some(3000));
+            }
+            other => panic!("expected Pointer request, got {other:?}"),
+        }
+        match build_click_request(&json!({
+            "action": "drag",
+            "points": [[10, 20], [50, 60]]
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Pointer { action, points, .. } => {
+                assert_eq!(action, PointerOp::DragPath);
+                assert_eq!(points, vec![[10, 20], [50, 60]]);
+            }
+            other => panic!("expected Pointer request, got {other:?}"),
+        }
+        assert!(build_click_request(&json!({"action": "drag_path"})).is_err());
+        assert!(
+            build_click_request(&json!({"action": "drag_path", "points": [[10, 20]]})).is_err()
+        );
+        let too_many: Vec<Value> = (0..201).map(|i| json!([i, i])).collect();
+        assert!(build_click_request(&json!({"action": "drag_path", "points": too_many})).is_err());
+        assert!(
+            build_click_request(&json!({
+                "action": "drag_path",
+                "points": [[10, 20], [30, 40]],
+                "x": 10
+            }))
+            .is_err()
+        );
+        assert!(
+            build_click_request(&json!({
+                "action": "click",
+                "points": [[10, 20], [30, 40]]
+            }))
+            .is_err()
+        );
 
         // Wait min_change_pct and extended limits.
         match build_wait_request(&json!({

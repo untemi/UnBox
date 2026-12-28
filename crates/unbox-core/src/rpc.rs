@@ -168,6 +168,7 @@ pub enum PointerOp {
     Move,
     Click,
     Drag,
+    DragPath,
     Scroll,
     Down,
     Up,
@@ -288,6 +289,8 @@ pub enum DaemonRequest {
         steps: Option<u32>,
         to_x: Option<i32>,
         to_y: Option<i32>,
+        #[serde(default)]
+        points: Vec<[i32; 2]>,
         window_id: Option<u64>,
         window_query: Option<String>,
         button: u8,

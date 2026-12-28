@@ -656,6 +656,9 @@ fn dispatch_rpc_inner(
                 "windows": windows.len(),
                 "focused_window_id": state.focused_window_id,
                 "renderer": state.renderer.kind_name(),
+                "shots_dir": config.paths.shots.display().to_string(),
+                "out_dir": config.paths.out.display().to_string(),
+                "in_dir": config.paths.input.display().to_string(),
                 "policy": config.policy,
             });
             if let Some(obj) = data.as_object_mut() {
@@ -1042,6 +1045,7 @@ fn dispatch_rpc_inner(
             steps,
             to_x,
             to_y,
+            points,
             window_id,
             window_query,
             button,
@@ -1070,6 +1074,7 @@ fn dispatch_rpc_inner(
             steps,
             to_x,
             to_y,
+            &points,
             window_id,
             window_query.as_deref(),
             button,
@@ -1363,8 +1368,8 @@ fn handle_batch(
                 }
                 trace.push(format_batch_trace(idx, &tool, label.as_deref(), &data));
                 let keep = !compact
-                    || label.is_some()
                     || matches!(tool.as_str(), "exec" | "clipboard" | "windows")
+                    || data.get("samples").is_some()
                     || data.get("changed").is_some();
                 if keep {
                     let mut entry = json!({"step": idx, "tool": tool, "result": data});
@@ -1387,7 +1392,7 @@ fn handle_batch(
                 }
                 trace.push(format_batch_trace(idx, &tool, label.as_deref(), &data));
                 last_image = Some((data_base64, mime));
-                let keep = !compact || label.is_some();
+                let keep = !compact || data.get("samples").is_some();
                 if keep {
                     let mut entry = json!({"step": idx, "tool": tool, "result": data});
                     if let Some(lbl) = label
@@ -1410,10 +1415,8 @@ fn handle_batch(
                     last_screenshot_meta = Some(data.clone());
                 }
                 trace.push(format_batch_trace(idx, &tool, label.as_deref(), &data));
-                let keep = !compact
-                    || label.is_some()
-                    || data.get("changed").is_some()
-                    || data.get("shot_path").is_some();
+                let keep =
+                    !compact || (data.get("changed").is_some() && data.get("shot_path").is_none());
                 if keep {
                     let mut entry = json!({"step": idx, "tool": tool, "result": data});
                     if let Some(lbl) = label
@@ -1676,7 +1679,7 @@ fn apply_relative_move(
         (None, None) => 1,
     };
     let move_dur_ms = match duration_ms {
-        Some(dur) => dur.clamp(10, 2000),
+        Some(dur) => dur.clamp(10, 5000),
         None if step_count > 1 => match pace {
             InputPace::Fast => 0,
             InputPace::Compat => (step_count as u64 * 8).min(300),
@@ -1725,6 +1728,7 @@ fn handle_pointer(
     steps: Option<u32>,
     to_x: Option<i32>,
     to_y: Option<i32>,
+    points: &[[i32; 2]],
     window_id: Option<u64>,
     window_query: Option<&str>,
     button: u8,
@@ -2205,6 +2209,110 @@ fn handle_pointer(
             pump_wayland(display, wl_listener, state, last_frame_tick);
             Ok(json!({"ok": true, "from": [sx, sy], "to": [ex, ey], "button": button}))
         }
+        PointerOp::DragPath => {
+            if locked {
+                return Err(Error::InvalidArgument(
+                    "pointer is locked by the focused client; drag_path requires absolute coordinates".into(),
+                ));
+            }
+            if points.len() < 2 || points.len() > 200 {
+                return Err(Error::InvalidArgument(
+                    "drag_path requires between 2 and 200 [x, y] points".into(),
+                ));
+            }
+            if x.is_some()
+                || y.is_some()
+                || to_x.is_some()
+                || to_y.is_some()
+                || dx.is_some()
+                || dy.is_some()
+                || steps.is_some()
+            {
+                return Err(Error::InvalidArgument(
+                    "drag_path points are mutually exclusive with x/y/to_x/to_y/dx/dy/steps".into(),
+                ));
+            }
+            let btn = keys::mouse_button_code(button)?;
+            let pts: Vec<[i32; 2]> = points
+                .iter()
+                .map(|&[px, py]| [px + origin.0, py + origin.1])
+                .collect();
+            let first = pts[0];
+            let last = pts[pts.len() - 1];
+            state.pointer_move(first[0] as f64, first[1] as f64);
+            if resolved_hover > 0 {
+                pump_for(
+                    Duration::from_millis(resolved_hover),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+            } else {
+                pump_wayland(display, wl_listener, state, last_frame_tick);
+            }
+            if want_diff {
+                before = state.render_rgba(None).ok();
+                before_gen = state.frame_gen;
+            }
+            state.pointer_button(btn, true);
+            state.emit_event(AgentEventKind::DragStart {
+                x: first[0],
+                y: first[1],
+                to_x: last[0],
+                to_y: last[1],
+                button,
+            });
+            pump_wayland(display, wl_listener, state, last_frame_tick);
+
+            let seg_count = pts.len() - 1;
+            let lengths: Vec<f64> = pts
+                .windows(2)
+                .map(|w| ((w[1][0] - w[0][0]) as f64).hypot((w[1][1] - w[0][1]) as f64))
+                .collect();
+            let total_len: f64 = lengths.iter().sum();
+            let drag_dur_ms = duration_ms
+                .unwrap_or_else(|| ((seg_count as u64) * 40).clamp(150, 2000))
+                .clamp(10, 5000);
+            let total_steps = (drag_dur_ms / 8).clamp(seg_count as u64, 300) as usize;
+            let extra = total_steps.saturating_sub(seg_count);
+            let seg_steps: Vec<usize> = lengths
+                .iter()
+                .map(|&len| {
+                    if extra == 0 || total_len <= f64::EPSILON {
+                        1
+                    } else {
+                        1 + ((extra as f64) * (len / total_len)).round() as usize
+                    }
+                })
+                .collect();
+            let actual_steps: usize = seg_steps.iter().sum();
+            let step_delay =
+                Duration::from_millis((drag_dur_ms / actual_steps.max(1) as u64).max(2));
+
+            for (seg_idx, w) in pts.windows(2).enumerate() {
+                let a = w[0];
+                let b = w[1];
+                let n = seg_steps[seg_idx];
+                for s in 1..=n {
+                    let t = s as f64 / n as f64;
+                    let px = a[0] as f64 + (b[0] - a[0]) as f64 * t;
+                    let py = a[1] as f64 + (b[1] - a[1]) as f64 * t;
+                    state.pointer_move(px, py);
+                    pump_for(step_delay, display, wl_listener, state, last_frame_tick);
+                }
+            }
+            state.pointer_button(btn, false);
+            state.emit_event(AgentEventKind::DragEnd {
+                from: first,
+                to: last,
+                button,
+            });
+            pump_wayland(display, wl_listener, state, last_frame_tick);
+            Ok(
+                json!({"ok": true, "from": first, "to": last, "points": pts.len(), "button": button}),
+            )
+        }
         PointerOp::Down | PointerOp::Up => {
             let pressed = action == PointerOp::Down;
             let btn = keys::mouse_button_code(button)?;
@@ -2526,6 +2634,15 @@ fn finish_with_change_check(
                 && let Some(settled_stats) = compute_diff(settled_after)
             {
                 changed_stats = Some(settled_stats);
+            }
+        }
+
+        if expect_change && changed_stats.is_none() {
+            flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+            if let Ok(final_after) = state.render_screen_cached()
+                && let Some(stats) = compute_diff(final_after)
+            {
+                changed_stats = Some(stats);
             }
         }
 
