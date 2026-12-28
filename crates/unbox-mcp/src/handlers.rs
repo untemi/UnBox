@@ -27,13 +27,37 @@ impl ToolOutput {
     }
 }
 
+#[derive(Debug)]
+pub struct ToolError {
+    pub message: String,
+    pub image: Option<(String, String)>,
+}
+
+impl From<String> for ToolError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            image: None,
+        }
+    }
+}
+
+impl From<&str> for ToolError {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.to_string(),
+            image: None,
+        }
+    }
+}
+
 pub struct Context<'a> {
     pub sessions: &'a SessionManager,
     pub default_resolution: Resolution,
     pub default_policy: &'a SandboxPolicy,
 }
 
-pub fn dispatch(ctx: &Context<'_>, name: &str, args: &Value) -> Result<ToolOutput, String> {
+pub fn dispatch(ctx: &Context<'_>, name: &str, args: &Value) -> Result<ToolOutput, ToolError> {
     match name {
         "session" => handle_session(ctx, args),
         "exec" => handle_exec(ctx, args),
@@ -45,11 +69,11 @@ pub fn dispatch(ctx: &Context<'_>, name: &str, args: &Value) -> Result<ToolOutpu
         "clipboard" => handle_clipboard(ctx, args),
         "files" => handle_files(ctx, args),
         "batch" => handle_batch(ctx, args),
-        other => Err(format!("not_found: unknown tool '{other}'")),
+        other => Err(format!("not_found: unknown tool '{other}'").into()),
     }
 }
 
-fn send_daemon(base: &Path, req: &DaemonRequest) -> Result<ToolOutput, String> {
+fn send_daemon(base: &Path, req: &DaemonRequest) -> Result<ToolOutput, ToolError> {
     match session::send(base, req).map_err(|e| e.to_string())? {
         DaemonResponse::Ok { data } => Ok(ToolOutput::ok(data)),
         DaemonResponse::Image {
@@ -68,23 +92,32 @@ fn send_daemon(base: &Path, req: &DaemonRequest) -> Result<ToolOutput, String> {
             text: data,
             image: image_base64.zip(mime),
         }),
-        DaemonResponse::Err { code, message } => {
+        DaemonResponse::Err {
+            code,
+            message,
+            image_base64,
+            mime,
+        } => {
             let is_batch_report = message.starts_with('{')
                 && serde_json::from_str::<Value>(&message)
                     .ok()
                     .is_some_and(|v| {
                         v.get("failed_step").is_some() || v.get("validation_error_step").is_some()
                     });
-            if message.starts_with(&format!("{code}:")) || is_batch_report {
-                Err(message)
+            let formatted = if message.starts_with(&format!("{code}:")) || is_batch_report {
+                message
             } else {
-                Err(format!("{code}: {message}"))
-            }
+                format!("{code}: {message}")
+            };
+            Err(ToolError {
+                message: formatted,
+                image: image_base64.zip(mime),
+            })
         }
     }
 }
 
-fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
+fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -205,7 +238,7 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String>
                         Ok(st) => st,
                         Err(err) => {
                             ctx.sessions.finish_start(slot_id, is_new_slot, None);
-                            return Err(err.to_string());
+                            return Err(err.to_string().into());
                         }
                     };
                     let active_sessions =
@@ -278,7 +311,7 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String>
             let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
             send_daemon(&target.base, &req)
         }
-        other => Err(format!("invalid_args: unknown session action '{other}'")),
+        other => Err(format!("invalid_args: unknown session action '{other}'").into()),
     }
 }
 
@@ -311,13 +344,13 @@ fn send_for_session(
     ctx: &Context<'_>,
     args: &Value,
     req: &DaemonRequest,
-) -> Result<ToolOutput, String> {
+) -> Result<ToolOutput, ToolError> {
     let target = ctx.sessions.resolve(parse_session_selector(args))?;
     let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
     send_daemon(&target.base, req)
 }
 
-fn handle_exec(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
+fn handle_exec(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     let req = build_exec_request(args)?;
     send_for_session(ctx, args, &req)
 }
@@ -345,7 +378,7 @@ fn build_windows_request(args: &Value) -> Result<DaemonRequest, String> {
     })
 }
 
-fn handle_windows(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
+fn handle_windows(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     let req = build_windows_request(args)?;
     send_for_session(ctx, args, &req)
 }
@@ -404,7 +437,7 @@ fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
     })
 }
 
-fn handle_screenshot(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
+fn handle_screenshot(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     let req = build_screenshot_request(args)?;
     send_for_session(ctx, args, &req)
 }
@@ -531,7 +564,7 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
     })
 }
 
-fn handle_click(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
+fn handle_click(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     let req = build_click_request(args)?;
     send_for_session(ctx, args, &req)
 }
@@ -645,7 +678,7 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
     })
 }
 
-fn handle_type(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
+fn handle_type(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     let req = build_type_request(args)?;
     send_for_session(ctx, args, &req)
 }
@@ -759,7 +792,7 @@ fn build_assert_request(args: &Value) -> Result<DaemonRequest, String> {
     Ok(DaemonRequest::Assert(spec))
 }
 
-fn handle_wait(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
+fn handle_wait(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     let req = build_wait_request(args)?;
     send_for_session(ctx, args, &req)
 }
@@ -783,7 +816,7 @@ fn build_clipboard_request(args: &Value) -> Result<DaemonRequest, String> {
     }
 }
 
-fn handle_clipboard(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
+fn handle_clipboard(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     let req = build_clipboard_request(args)?;
     send_for_session(ctx, args, &req)
 }
@@ -792,7 +825,7 @@ const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_BATCH_STEPS: usize = 500;
 const MAX_REPEAT_DEPTH: usize = 4;
 
-fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
+fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     let target = ctx.sessions.resolve(parse_session_selector(args))?;
     let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let state = session::load_live(&target.base).map_err(|e| e.to_string())?;
@@ -887,7 +920,8 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
             if !matches!(encoding, "auto" | "utf8" | "base64") {
                 return Err(format!(
                     "invalid_args: unknown encoding '{encoding}' (expected auto, utf8, or base64)"
-                ));
+                )
+                .into());
             }
             let src = state.paths.out.join(name);
             let meta = fs::symlink_metadata(&src)
@@ -946,11 +980,11 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
                 },
             }
         }
-        other => Err(format!("invalid_args: unknown files action '{other}'")),
+        other => Err(format!("invalid_args: unknown files action '{other}'").into()),
     }
 }
 
-fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
+fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     let steps = args
         .get("steps")
         .and_then(Value::as_array)
@@ -975,9 +1009,9 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
     let mut expanded = Vec::new();
     expand_batch_steps(steps, &root_vars, 0, &mut expanded)?;
     if expanded.is_empty() || expanded.len() > MAX_BATCH_STEPS {
-        return Err(format!(
-            "invalid_args: batch requires 1 to {MAX_BATCH_STEPS} expanded steps"
-        ));
+        return Err(
+            format!("invalid_args: batch requires 1 to {MAX_BATCH_STEPS} expanded steps").into(),
+        );
     }
 
     let mut batch_steps = Vec::with_capacity(expanded.len());
@@ -1016,9 +1050,7 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, String> {
             "clipboard" => build_clipboard_request(&step_args),
             "assert" => build_assert_request(&step_args),
             other => {
-                return Err(format!(
-                    "invalid_args: step {idx} unsupported tool '{other}'"
-                ));
+                return Err(format!("invalid_args: step {idx} unsupported tool '{other}'").into());
             }
         }
         .map_err(|err| {

@@ -1816,14 +1816,76 @@ fn mcp_relative_pointer_move_and_batch_misplaced_key_validation() {
         }),
     );
     assert_eq!(wait_timeout["result"]["isError"], true);
-    let timeout_msg = wait_timeout["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
+    let wait_timeout_content = wait_timeout["result"]["content"].as_array().unwrap();
+    assert_eq!(wait_timeout_content.len(), 1);
+    let timeout_msg = wait_timeout_content[0]["text"].as_str().unwrap();
     assert!(timeout_msg.starts_with("timed_out:"), "got: {timeout_msg}");
     assert!(
         timeout_msg.contains("last observed: 0.00%"),
         "got: {timeout_msg}"
     );
+
+    // wait timeout with after='thumbnail' attaches the settled capture and saved shot path.
+    let wait_timeout_img = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "wait",
+            "arguments": {
+                "kind": "change",
+                "region": [0, 0, 200, 200],
+                "min_change_pct": 15.0,
+                "timeout_ms": 120,
+                "after": "thumbnail",
+                "grid": 100
+            }
+        }),
+    );
+    assert_eq!(wait_timeout_img["result"]["isError"], true);
+    let wait_err_content = wait_timeout_img["result"]["content"].as_array().unwrap();
+    let wait_err_msg = wait_err_content[0]["text"].as_str().unwrap();
+    assert!(
+        wait_err_msg.starts_with("timed_out:"),
+        "got: {wait_err_msg}"
+    );
+    let wait_shot_path = wait_err_msg
+        .split_once("(shot: ")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("missing shot path in: {wait_err_msg}"));
+    assert!(
+        Path::new(wait_shot_path).is_file(),
+        "missing saved timeout shot: {wait_shot_path}"
+    );
+    assert_eq!(wait_err_content[1]["type"], "image");
+    assert_eq!(wait_err_content[1]["mimeType"], "image/jpeg");
+
+    // click expect_change failure with after='region_crop' attaches the crop and saved shot path.
+    let no_change_img = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "click",
+            "arguments": {
+                "action": "click",
+                "expect_change": true,
+                "settle_ms": 60,
+                "region": [100, 80, 200, 120],
+                "after": "region_crop"
+            }
+        }),
+    );
+    assert_eq!(no_change_img["result"]["isError"], true);
+    let nc_content = no_change_img["result"]["content"].as_array().unwrap();
+    let nc_msg = nc_content[0]["text"].as_str().unwrap();
+    assert!(nc_msg.starts_with("no_change:"), "got: {nc_msg}");
+    let nc_shot_path = nc_msg
+        .split_once("(shot: ")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("missing shot path in: {nc_msg}"));
+    assert!(
+        Path::new(nc_shot_path).is_file(),
+        "missing saved no_change shot: {nc_shot_path}"
+    );
+    assert_eq!(nc_content[1]["type"], "image");
+    assert_eq!(nc_content[1]["mimeType"], "image/jpeg");
 
     mcp.call("session", json!({"action": "stop"}));
 }

@@ -801,7 +801,7 @@ impl WatchClient {
             .map_err(|err| Error::Protocol(format!("decode subscribe ack: {err}")))?;
         match resp {
             DaemonResponse::Ok { .. } => {}
-            DaemonResponse::Err { code, message } => {
+            DaemonResponse::Err { code, message, .. } => {
                 return Err(Error::Protocol(format!("{code}: {message}")));
             }
             _ => {

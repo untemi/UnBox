@@ -32,7 +32,7 @@ Workflow (bias toward fast, batched execution and minimal turns):
    - Use screenshot {mark: \"last\"} to inspect where your last click landed, screenshot {sample: [[x, y]], no_image: true} for fast exact RGB hex checks without transferring an image, and screenshot {if_changed: true} to skip encoding/saving when nothing changed.
 4. Fast, reliable input, waits & batching:
    - Pack multi-step GUI sequences into batch (up to 500 expanded steps, top-level vars + ${var} substitution, repeat blocks, lightweight assert steps for pixel_equals/window_exists/file_exists, step_delay_ms, optional continue_on_error: true, compact per-step trace, and optional final screenshot) instead of sending one tool call per click or key.
-   - click supports relative dx/dy (and optional steps/duration_ms) on action: \"move\", \"click\", \"drag\", \"down\", and \"up\" (so pointer-locked move+click or relative drags take one call); omitting x/y/dx/dy on click clicks in place while pointer-locked (no dx: 0, dy: 0 needed). Choose pace: \"compat\" (default), \"fast\" (rapid local bursts), or \"slow\" (80ms hover, 100-110ms key/button holds for remote-rendered or frame-polled UIs). On type {action: \"key\"}, pass hold_ms (up to 10000ms) for sustained key holds in a single call. To type a credential or secret from a host file without exposing its text to the model, use type {action: \"type\", text_file: \"...\"} (preapproved for /sandbox/in or --allow-type-file dirs; otherwise opens the host approval overlay). Pass x and y on type/hotkey when targeting a specific sub-panel in pointer-routed apps. Pass wait_ms + after: \"thumbnail\"|\"changed_crop\"|\"region_crop\"|\"full\" (with optional grid) on click/type, or after + grid directly on wait, to fuse waiting and observation into a single round trip. Use after: \"region_crop\" with region: [x, y, w, h] to verify a specific panel at full 1:1 resolution in the same turn. For animated spinners or video streams, use wait {kind: \"change\", region: [...], min_change_pct: 15, timeout_ms: 180000, after: \"thumbnail\"}.
+   - click supports relative dx/dy (and optional steps/duration_ms) on action: \"move\", \"click\", \"drag\", \"down\", and \"up\" (so pointer-locked move+click or relative drags take one call); omitting x/y/dx/dy on click clicks in place while pointer-locked (no dx: 0, dy: 0 needed). Choose pace: \"compat\" (default), \"fast\" (rapid local bursts), or \"slow\" (80ms hover, 100-110ms key/button holds for remote-rendered or frame-polled UIs). On type {action: \"key\"}, pass hold_ms (up to 10000ms) for sustained key holds in a single call. To type a credential or secret from a host file without exposing its text to the model, use type {action: \"type\", text_file: \"...\"} (preapproved for /sandbox/in or --allow-type-file dirs; otherwise opens the host approval overlay). Pass x and y on type/hotkey when targeting a specific sub-panel in pointer-routed apps. Pass wait_ms + after: \"thumbnail\"|\"changed_crop\"|\"region_crop\"|\"full\" (with optional grid) on click/type, or after + grid directly on wait, to fuse waiting and observation into a single round trip. Use after: \"region_crop\" with region: [x, y, w, h] to verify a specific panel at full 1:1 resolution in the same turn (note: after: \"full\" always saves 1:1 to shot_path, while host --max-inline-bytes still caps inline previews). For animated spinners or video streams, use wait {kind: \"change\", region: [...], min_change_pct: 15, timeout_ms: 180000, after: \"thumbnail\"} (min_change_pct is measured relative to region, so scope region tightly around a status area for subtle transitions). Wait timeouts and expect_change failures still save and attach the requested after capture (with shot path in the error message) so you can inspect the screen without an extra screenshot call.
    - Pass expect_change: true (optionally scoped with region: [x, y, w, h]) on critical buttons/tabs/dialogs to fail fast with no_change: instead of running downstream steps blindly (baseline is taken after hover settles; default settle_ms is 350ms and exits early on first pixel change).
    - Note: expect_change: true already waits for the screen change; do NOT immediately follow it with wait {kind: \"change\"} (use wait {kind: \"stable\", region: ...} if waiting for animations or UI updates to settle).
    - For scrolling, prefer click {action: \"scroll\", direction: \"up\"|\"down\"|\"left\"|\"right\", amount: 3}.
@@ -280,13 +280,22 @@ fn handle_request_inner(state: &ServerState, req: Request) -> Option<Response> {
                         json!({"content": content, "isError": false}),
                     ))
                 }
-                Err(err) => Some(Response::ok(
-                    id,
-                    json!({
-                        "content": [{"type": "text", "text": err}],
-                        "isError": true,
-                    }),
-                )),
+                Err(err) => {
+                    let image_block =
+                        apply_inline_image_policy_to_error(err.image, state.inline_images);
+                    let mut content = vec![json!({"type": "text", "text": err.message})];
+                    if let Some((data, mime)) = image_block {
+                        content.push(json!({
+                            "type": "image",
+                            "data": data,
+                            "mimeType": mime,
+                        }));
+                    }
+                    Some(Response::ok(
+                        id,
+                        json!({"content": content, "isError": true}),
+                    ))
+                }
             }
         }
         other => Some(Response::err(
@@ -337,6 +346,28 @@ fn apply_inline_image_policy(
                     (meta, None)
                 }
             }
+        }
+    }
+}
+
+fn apply_inline_image_policy_to_error(
+    image: Option<(String, String)>,
+    policy: InlineImagePolicy,
+) -> Option<(String, String)> {
+    let (data_b64, mime) = image?;
+    match policy {
+        InlineImagePolicy::Unlimited => Some((data_b64, mime)),
+        InlineImagePolicy::Disabled => None,
+        InlineImagePolicy::MaxBytes(limit) => {
+            let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&data_b64) else {
+                return Some((data_b64, mime));
+            };
+            if raw.len() <= limit {
+                return Some((data_b64, mime));
+            }
+            let preview = capture::encode_inline_preview_jpeg(&raw, limit)?;
+            let preview_b64 = base64::engine::general_purpose::STANDARD.encode(&preview);
+            Some((preview_b64, "image/jpeg".into()))
         }
     }
 }
@@ -449,5 +480,52 @@ mod tests {
         assert!(raw.len() <= 4096);
         assert_eq!(meta_capped["inline_preview"], true);
         assert_eq!(meta_capped["inline_bytes"], raw.len());
+    }
+
+    #[test]
+    fn inline_image_policy_applies_to_error_attachments() {
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(
+            unbox_compositor::capture::process_rgba(
+                vec![80u8; 4 * 320 * 180],
+                320,
+                180,
+                None,
+                1.0,
+                unbox_core::ImageFormat::Png,
+                80,
+                50,
+                None,
+                None,
+            )
+            .unwrap()
+            .bytes,
+        );
+
+        assert!(
+            apply_inline_image_policy_to_error(
+                Some((png_b64.clone(), "image/png".into())),
+                InlineImagePolicy::Disabled,
+            )
+            .is_none()
+        );
+
+        let (b64, mime) = apply_inline_image_policy_to_error(
+            Some((png_b64.clone(), "image/png".into())),
+            InlineImagePolicy::MaxBytes(4096),
+        )
+        .expect("capped error image should attach preview");
+        assert_eq!(mime, "image/jpeg");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert!(raw.len() <= 4096);
+
+        let (orig_b64, orig_mime) = apply_inline_image_policy_to_error(
+            Some((png_b64.clone(), "image/png".into())),
+            InlineImagePolicy::Unlimited,
+        )
+        .expect("unlimited error image should pass through");
+        assert_eq!(orig_mime, "image/png");
+        assert_eq!(orig_b64, png_b64);
     }
 }

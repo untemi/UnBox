@@ -451,6 +451,8 @@ fn handle_rpc_connection(
                     &DaemonResponse::Err {
                         code: "invalid_args".into(),
                         message: format!("malformed rpc request: {err}"),
+                        image_base64: None,
+                        mime: None,
                     },
                 ) {
                     return false;
@@ -533,7 +535,77 @@ fn err_resp(err: Error) -> DaemonResponse {
     DaemonResponse::Err {
         code: err.code().into(),
         message: err.to_string(),
+        image_base64: None,
+        mime: None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn err_resp_with_after(
+    err: Error,
+    after: AfterAction,
+    region: Option<Rect>,
+    fallback_full_when_unchanged: bool,
+    grid: u32,
+    config: &DaemonConfig,
+    state: &mut UnboxCompositor,
+) -> DaemonResponse {
+    if after == AfterAction::None
+        || (after == AfterAction::ChangedCrop && !fallback_full_when_unchanged)
+    {
+        return err_resp(err);
+    }
+    match attach_after_capture(
+        json!({}),
+        after,
+        None,
+        region,
+        fallback_full_when_unchanged,
+        0,
+        grid,
+        config,
+        state,
+    ) {
+        DaemonResponse::Batch {
+            data,
+            image_base64,
+            mime,
+        } => {
+            let mut message = err.to_string();
+            if let Some(path) = data.get("shot_path").and_then(serde_json::Value::as_str) {
+                message.push_str(&format!(" (shot: {path})"));
+            }
+            DaemonResponse::Err {
+                code: err.code().into(),
+                message,
+                image_base64,
+                mime,
+            }
+        }
+        _ => err_resp(err),
+    }
+}
+
+fn resolve_wait_after_region(
+    region: Option<Rect>,
+    window_id: Option<u64>,
+    window_query: Option<&str>,
+    state: &mut UnboxCompositor,
+) -> Option<Rect> {
+    region.map(|r| {
+        if (window_id.is_some() || window_query.is_some())
+            && let Ok(w) = state.resolve_window(window_id, window_query)
+        {
+            Rect {
+                x: r.x + w.x,
+                y: r.y + w.y,
+                width: r.width,
+                height: r.height,
+            }
+        } else {
+            r
+        }
+    })
 }
 
 fn dispatch_rpc(
@@ -1352,13 +1424,21 @@ fn handle_batch(
                     results.push(entry);
                 }
             }
-            DaemonResponse::Err { code, message } => {
+            DaemonResponse::Err {
+                code,
+                message,
+                image_base64,
+                mime,
+            } => {
                 let err_text = if message.starts_with(&format!("{code}:")) {
                     message
                 } else {
                     format!("{code}: {message}")
                 };
                 if continue_on_error {
+                    if let (Some(b64), Some(m)) = (image_base64, mime) {
+                        last_image = Some((b64, m));
+                    }
                     failed_steps += 1;
                     let lbl_tag = label
                         .as_deref()
@@ -1400,6 +1480,8 @@ fn handle_batch(
                     return DaemonResponse::Err {
                         code,
                         message: serde_json::to_string(&report).unwrap_or(err_text),
+                        image_base64,
+                        mime,
                     };
                 }
             }
@@ -2448,9 +2530,15 @@ fn finish_with_change_check(
         }
 
         if expect_change && changed_stats.is_none() {
-            return err_resp(Error::NoChange(
-                "action produced no visible screen change".into(),
-            ));
+            return err_resp_with_after(
+                Error::NoChange("action produced no visible screen change".into()),
+                after,
+                region,
+                false,
+                grid,
+                config,
+                state,
+            );
         }
         if let Some(obj) = data.as_object_mut() {
             obj.insert("changed".into(), json!(changed_stats.is_some()));
@@ -2559,7 +2647,7 @@ fn attach_after_capture(
                 };
                 (Some(rect), 1.0f32)
             } else if fallback_full_when_unchanged {
-                (None, 1.0f32)
+                (region, 1.0f32)
             } else {
                 return DaemonResponse::Ok { data };
             }
@@ -3964,6 +4052,7 @@ fn handle_wait(
             let mut last_checked_gen = state.frame_gen;
             let mut last_diff_at: Option<Instant> = None;
             let mut last_observed_pct = 0.0f64;
+            let mut peak_observed_pct = 0.0f64;
             let deadline = start + timeout;
             while Instant::now() < deadline {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
@@ -3993,6 +4082,7 @@ fn handle_wait(
                             channel_tol,
                         );
                         last_observed_pct = stats.map(|s| s.changed_pct).unwrap_or(0.0);
+                        peak_observed_pct = peak_observed_pct.max(last_observed_pct);
                         if let Some(stats) = stats
                             && stats.changed_pct >= threshold
                         {
@@ -4027,9 +4117,15 @@ fn handle_wait(
                 );
             }
             if threshold > 0.0 {
-                Err(Error::Timeout(format!(
-                    "timed out waiting for screen change >= {threshold:.2}% (last observed: {last_observed_pct:.2}%)"
-                )))
+                if (peak_observed_pct - last_observed_pct).abs() >= 0.01 {
+                    Err(Error::Timeout(format!(
+                        "timed out waiting for screen change >= {threshold:.2}% (last observed: {last_observed_pct:.2}%, peak: {peak_observed_pct:.2}%)"
+                    )))
+                } else {
+                    Err(Error::Timeout(format!(
+                        "timed out waiting for screen change >= {threshold:.2}% (last observed: {last_observed_pct:.2}%)"
+                    )))
+                }
             } else {
                 Err(Error::Timeout(
                     "timed out waiting for screen to change".into(),
@@ -4040,26 +4136,18 @@ fn handle_wait(
 
     let data = match wait_res {
         Ok(d) => d,
+        Err(err @ Error::Timeout(_)) if after != AfterAction::None => {
+            flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+            let after_region = resolve_wait_after_region(region, window_id, window_query, state);
+            return err_resp_with_after(err, after, after_region, true, grid, config, state);
+        }
         Err(err) => return err_resp(err),
     };
     if after == AfterAction::None {
         return DaemonResponse::Ok { data };
     }
     flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
-    let after_region = region.map(|r| {
-        if (window_id.is_some() || window_query.is_some())
-            && let Ok(w) = state.resolve_window(window_id, window_query)
-        {
-            Rect {
-                x: r.x + w.x,
-                y: r.y + w.y,
-                width: r.width,
-                height: r.height,
-            }
-        } else {
-            r
-        }
-    });
+    let after_region = resolve_wait_after_region(region, window_id, window_query, state);
     attach_after_capture(
         data,
         after,

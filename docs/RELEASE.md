@@ -1,5 +1,31 @@
 # Release notes
 
+## 2.3.1
+
+Error-path observation captures and clearer threshold diagnostics:
+
+- **Attach `after` captures on `wait` timeouts and `expect_change` failures**:
+  - Extended `DaemonResponse::Err` with optional `image_base64` and `mime`
+    fields so `wait` timeouts (`timed_out:`) and `click`/`type` `expect_change`
+    failures (`no_change:`) save the settled frame to `shots/shot-NNNN.jpg`,
+    append `(shot: <path>)` to the error text, and attach the image block on the
+    MCP `isError: true` response (subject to `--max-inline-bytes` and
+    `--no-inline-images`).
+  - `after: "changed_crop"` on `wait` now falls back to `region` when set (or
+    full screen otherwise) instead of returning only text; `click`/`type`
+    `changed_crop` remains image-free when nothing changed.
+  - Propagated error-attached images through `batch` on both early abort and
+    `continue_on_error: true`.
+- **Peak change diagnostics on `wait {kind: "change", min_change_pct: ...}`**:
+  - Timeout errors now include `peak: Y.YY%` alongside `last observed: X.XX%`
+    whenever the peak observed delta exceeds the final delta by at least
+    `0.01%`.
+- **Schema and documentation clarifications**:
+  - Noted that `min_change_pct` is measured relative to `region` (so tight
+    region scoping captures subtle UI transitions), and clarified that
+    `after: "full"` always saves 1:1 to `shot_path` while inline previews still
+    obey host `--max-inline-bytes`.
+
 ## 2.3.0
 
 Xwayland isolation, pointer-lock ergonomics, redacted `text_file` typing,

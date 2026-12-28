@@ -422,7 +422,7 @@ fn print_response(resp: DaemonResponse) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&meta)?);
             Ok(())
         }
-        DaemonResponse::Err { code, message } => bail!("{code}: {message}"),
+        DaemonResponse::Err { code, message, .. } => bail!("{code}: {message}"),
     }
 }
 

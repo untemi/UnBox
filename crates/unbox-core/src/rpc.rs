@@ -463,6 +463,10 @@ pub enum DaemonResponse {
     Err {
         code: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_base64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime: Option<String>,
     },
 }
 
