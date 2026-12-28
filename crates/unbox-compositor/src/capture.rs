@@ -383,14 +383,19 @@ fn encode(img: &RgbaImage, format: ImageFormat, quality: u8) -> Result<Vec<u8>> 
                 rgb.push(px[1]);
                 rgb.push(px[2]);
             }
-            let mut out = Cursor::new(Vec::with_capacity((pixels / 4).max(4096)));
-            let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
-            encoder
-                .encode(&rgb, w, h, ExtendedColorType::Rgb8)
-                .map_err(|err| Error::Protocol(format!("jpeg encode failed: {err}")))?;
-            Ok(out.into_inner())
+            encode_rgb_jpeg(&rgb, w, h, quality)
         }
     }
+}
+
+fn encode_rgb_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
+    let pixels = w as usize * h as usize;
+    let mut out = Cursor::new(Vec::with_capacity((pixels / 4).max(4096)));
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+    encoder
+        .encode(rgb, w, h, ExtendedColorType::Rgb8)
+        .map_err(|err| Error::Protocol(format!("jpeg encode failed: {err}")))?;
+    Ok(out.into_inner())
 }
 
 fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>) {
@@ -418,8 +423,8 @@ fn draw_grid(
     let w = img.width() as i32;
     let h = img.height() as i32;
     let step_i = step as i32;
-    let line = Rgba([255, 59, 48, 155]);
-    let sub_line = Rgba([255, 255, 255, 70]);
+    let line = Rgba([255, 59, 48, 105]);
+    let sub_line = Rgba([255, 255, 255, 48]);
     let label_bg = Rgba([0, 0, 0, 185]);
     let label_fg = Rgba([255, 214, 10, 255]);
 
@@ -435,10 +440,10 @@ fn draw_grid(
         }
     };
 
-    // Draw a subtle dashed half-step sub-grid when scaled step spacing is wide
-    // enough to stay readable without cluttering compact thumbnails.
+    // Draw a subtle dashed half-step sub-grid only when scaled step spacing is
+    // wide enough; compact thumbnails skip it to avoid cluttering busy UIs.
     let scaled_step_px = step as f32 * scale;
-    if step >= 40 && scaled_step_px >= 36.0 {
+    if step >= 40 && scaled_step_px >= 64.0 {
         let half = (step / 2) as i32;
         let mut wx = first_multiple(origin_x, half);
         while wx < origin_x + src_w {
@@ -622,22 +627,36 @@ pub fn encode_inline_preview_jpeg(raw_image_bytes: &[u8], max_bytes: usize) -> O
         return None;
     }
 
-    // Step smoothly down quality and scale until the JPEG fits inside `max_bytes`.
-    const CANDIDATES: &[(f32, u8)] = &[
-        (1.0, 60),
-        (0.75, 55),
-        (0.6, 50),
-        (0.5, 45),
-        (0.4, 42),
-        (0.33, 38),
-        (0.25, 34),
-        (0.2, 28),
-        (0.15, 22),
+    // Step smoothly down a fine scale ladder and binary-search the highest
+    // legible JPEG quality at the largest resolution that fits `max_bytes`.
+    const SCALES: &[(f32, u8)] = &[
+        (1.0, 42),
+        (0.85, 42),
+        (0.75, 40),
+        (0.65, 38),
+        (0.55, 36),
+        (0.5, 34),
+        (0.45, 32),
+        (0.4, 30),
+        (0.35, 28),
+        (0.3, 26),
+        (0.25, 22),
+        (0.2, 18),
+        (0.15, 14),
+        (0.12, 12),
+        (0.1, 10),
     ];
 
-    for &(scale, quality) in CANDIDATES {
-        let tw = ((w as f32 * scale).round() as u32).max(64).min(w);
-        let th = ((h as f32 * scale).round() as u32).max(36).min(h);
+    let mut prev_dims: Option<(u32, u32)> = None;
+    for &(scale, min_q) in SCALES {
+        let (min_w, min_h) = if scale < 0.15 { (32, 18) } else { (64, 36) };
+        let tw = ((w as f32 * scale).round() as u32).max(min_w).min(w);
+        let th = ((h as f32 * scale).round() as u32).max(min_h).min(h);
+        if prev_dims == Some((tw, th)) {
+            continue;
+        }
+        prev_dims = Some((tw, th));
+
         let resized;
         let target = if tw == w && th == h {
             &rgba
@@ -645,11 +664,38 @@ pub fn encode_inline_preview_jpeg(raw_image_bytes: &[u8], max_bytes: usize) -> O
             resized = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
             &resized
         };
-        if let Ok(bytes) = encode(target, ImageFormat::Jpeg, quality)
-            && bytes.len() <= max_bytes
-        {
-            return Some(bytes);
+        let mut rgb = Vec::with_capacity(tw as usize * th as usize * 3);
+        for px in target.as_raw().as_chunks::<4>().0 {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
         }
+
+        let Ok(mut best) = encode_rgb_jpeg(&rgb, tw, th, min_q) else {
+            continue;
+        };
+        if best.len() > max_bytes {
+            continue;
+        }
+
+        let mut lo = min_q + 1;
+        let mut hi = 82u8;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            match encode_rgb_jpeg(&rgb, tw, th, mid) {
+                Ok(cand) if cand.len() <= max_bytes => {
+                    best = cand;
+                    lo = mid + 1;
+                }
+                _ => {
+                    if mid == 0 {
+                        break;
+                    }
+                    hi = mid - 1;
+                }
+            }
+        }
+        return Some(best);
     }
     None
 }
@@ -844,6 +890,24 @@ mod tests {
     }
 
     #[test]
+    fn grid_skips_subgrid_on_compact_thumbnails_and_draws_at_full_scale() {
+        let mut thumb = RgbaImage::from_pixel(200, 100, Rgba([20, 20, 20, 255]));
+        draw_grid(&mut thumb, 100, 0, 0, 400, 200, 0.5);
+        // At scale=0.5, step=100 is 50px (<64px): half-step at x=25 (screen 50) is skipped.
+        // Sample y=10 (screen 20) to stay off the major horizontal line at y=50 (screen 100).
+        assert_eq!(thumb.get_pixel(25, 10), &Rgba([20, 20, 20, 255]));
+        // Major line at x=50 (screen 100) is tinted red.
+        let major_px = thumb.get_pixel(50, 10);
+        assert!(major_px[0] > 80 && major_px[0] > major_px[1]);
+
+        let mut full = RgbaImage::from_pixel(400, 200, Rgba([20, 20, 20, 255]));
+        draw_grid(&mut full, 100, 0, 0, 400, 200, 1.0);
+        // At scale=1.0, step=100 is 100px (>=64px): half-step dashed line at x=50 (y=0) is drawn.
+        let sub_px = full.get_pixel(50, 0);
+        assert!(sub_px[0] > 20 && sub_px[1] > 20 && sub_px[2] > 20);
+    }
+
+    #[test]
     fn inline_preview_jpeg_shrinks_large_capture_under_byte_cap() {
         let mut img = RgbaImage::new(640, 360);
         for (x, y, px) in img.enumerate_pixels_mut() {
@@ -858,6 +922,29 @@ mod tests {
         let preview = encode_inline_preview_jpeg(&full, 9_800).expect("preview should fit cap");
         assert!(preview.len() <= 9_800, "got {} bytes", preview.len());
         assert!(preview.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let decoded = image::load_from_memory(&preview).expect("decode preview");
+        assert!(
+            decoded.width() > 256 || preview.len() >= 8_000,
+            "expected preview to preserve resolution or utilize byte budget ({}x{}, {} bytes)",
+            decoded.width(),
+            decoded.height(),
+            preview.len()
+        );
         assert!(encode_inline_preview_jpeg(&full, 100).is_none());
+
+        // A slightly oversized crop stays at full 1.0x resolution via quality binary search.
+        let mut crop = RgbaImage::new(320, 120);
+        for (x, y, px) in crop.enumerate_pixels_mut() {
+            let v = ((x * 3 + y * 5) % 256) as u8;
+            *px = Rgba([v, v.wrapping_add(40), v.wrapping_add(80), 255]);
+        }
+        let crop_png = encode(&crop, ImageFormat::Png, 90).expect("encode crop png");
+        if crop_png.len() > 9_800 {
+            let crop_preview =
+                encode_inline_preview_jpeg(&crop_png, 9_800).expect("crop preview should fit cap");
+            assert!(crop_preview.len() <= 9_800);
+            let crop_dec = image::load_from_memory(&crop_preview).expect("decode crop preview");
+            assert_eq!((crop_dec.width(), crop_dec.height()), (320, 120));
+        }
     }
 }

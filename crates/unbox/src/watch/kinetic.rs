@@ -10,6 +10,8 @@ use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2};
 use super::camera::ViewportRect;
 
 const MAX_TRAIL_NODES: usize = 48;
+const MAX_RIPPLES: usize = 32;
+const MAX_SCROLLS: usize = 32;
 const TRAIL_TTL: Duration = Duration::from_millis(650);
 const RIPPLE_DURATION: Duration = Duration::from_millis(720);
 const SCROLL_DURATION: Duration = Duration::from_millis(550);
@@ -159,7 +161,7 @@ impl KineticOverlay {
         let waves = count.clamp(1, 3);
         for i in 0..waves {
             let stagger = Duration::from_millis(u64::from(i) * 85);
-            self.ripples.push(ClickRipple {
+            self.push_ripple(ClickRipple {
                 x: fx,
                 y: fy,
                 button,
@@ -169,7 +171,7 @@ impl KineticOverlay {
             });
         }
         if waves == 1 {
-            self.ripples.push(ClickRipple {
+            self.push_ripple(ClickRipple {
                 x: fx,
                 y: fy,
                 button,
@@ -197,7 +199,7 @@ impl KineticOverlay {
             to_y: to_y as f32,
             started_at: now,
         });
-        self.ripples.push(ClickRipple {
+        self.push_ripple(ClickRipple {
             x: x as f32,
             y: y as f32,
             button,
@@ -210,7 +212,7 @@ impl KineticOverlay {
     pub fn on_drag_end(&mut self, to: [i32; 2], button: u8, now: Instant) {
         self.set_pointer(to[0], to[1], now);
         self.active_drag = None;
-        self.ripples.push(ClickRipple {
+        self.push_ripple(ClickRipple {
             x: to[0] as f32,
             y: to[1] as f32,
             button,
@@ -222,6 +224,9 @@ impl KineticOverlay {
 
     pub fn on_scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32, now: Instant) {
         self.set_pointer(x, y, now);
+        if self.scrolls.len() >= MAX_SCROLLS {
+            self.scrolls.remove(0);
+        }
         self.scrolls.push(ScrollPulse {
             x: x as f32,
             y: y as f32,
@@ -483,6 +488,13 @@ impl KineticOverlay {
         }
         self.trail.push_back(TrailNode { x, y, at, dragging });
     }
+
+    fn push_ripple(&mut self, ripple: ClickRipple) {
+        if self.ripples.len() >= MAX_RIPPLES {
+            self.ripples.remove(0);
+        }
+        self.ripples.push(ripple);
+    }
 }
 
 #[inline]
@@ -604,5 +616,18 @@ mod tests {
             overlay.step(0.05, t_later);
         }
         assert!(!overlay.is_animating());
+    }
+
+    #[test]
+    fn kinetic_overlay_caps_ripples_and_scrolls_without_step() {
+        let t0 = Instant::now();
+        let mut overlay = KineticOverlay::new();
+        overlay.reset([20, 20]);
+        for i in 0..100 {
+            overlay.on_click(20 + i, 20, 1, 3, t0);
+            overlay.on_scroll(20 + i, 20, 0, -1, t0);
+        }
+        assert!(overlay.ripples.len() <= MAX_RIPPLES);
+        assert!(overlay.scrolls.len() <= MAX_SCROLLS);
     }
 }

@@ -3034,7 +3034,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "unbox"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -3056,7 +3056,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-compositor"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "base64",
  "image",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-core"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3081,7 +3081,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-mcp"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "base64",
  "serde",
@@ -3093,7 +3093,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-sandbox"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "landlock",
  "nix",
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "unbox-sys"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "libc",
  "smithay",

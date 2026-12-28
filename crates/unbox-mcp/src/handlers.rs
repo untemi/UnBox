@@ -458,6 +458,11 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
     let pace = parse_pace(args.get("pace"))?;
     let region = parse_region(args.get("region"))?;
     let after = parse_after(args.get("after"))?;
+    if after == AfterAction::RegionCrop && region.is_none() {
+        return Err(
+            "invalid_args: after='region_crop' requires region [x, y, width, height]".into(),
+        );
+    }
     let crop_pad = opt_u64_range(args, "crop_pad", 0, 200)?.unwrap_or(24) as u32;
     let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
     let check_change = args
@@ -563,6 +568,11 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
     let pace = parse_pace(args.get("pace"))?;
     let region = parse_region(args.get("region"))?;
     let after = parse_after(args.get("after"))?;
+    if after == AfterAction::RegionCrop && region.is_none() {
+        return Err(
+            "invalid_args: after='region_crop' requires region [x, y, width, height]".into(),
+        );
+    }
     let crop_pad = opt_u64_range(args, "crop_pad", 0, 200)?.unwrap_or(24) as u32;
     let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
     let x = opt_i32(args, "x")?;
@@ -652,6 +662,15 @@ fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
     let (window_id, window_query) = parse_window_selector(args.get("window"));
     let region = parse_region(args.get("region"))?;
     let after = parse_after(args.get("after"))?;
+    if after == AfterAction::RegionCrop && region.is_none() {
+        return Err(
+            "invalid_args: after='region_crop' requires region [x, y, width, height]".into(),
+        );
+    }
+    let min_change_pct = opt_f64_range(args, "min_change_pct", 0.0, 100.0)?;
+    if min_change_pct.is_some() && kind != WaitKind::Change {
+        return Err("invalid_args: min_change_pct is only supported with kind='change'".into());
+    }
     let crop_pad = opt_u64_range(args, "crop_pad", 0, 200)?.unwrap_or(24) as u32;
     let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
     Ok(DaemonRequest::Wait {
@@ -659,9 +678,10 @@ fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
         window_id,
         window_query,
         region,
-        timeout_ms: opt_u64_range(args, "timeout_ms", 50, 120_000)?.unwrap_or(5_000),
+        timeout_ms: opt_u64_range(args, "timeout_ms", 50, 300_000)?.unwrap_or(5_000),
         quiet_ms: opt_u64_range(args, "quiet_ms", 50, 10_000)?.unwrap_or(300),
-        ms: opt_u64_range(args, "ms", 0, 60_000)?.unwrap_or(500),
+        ms: opt_u64_range(args, "ms", 0, 180_000)?.unwrap_or(500),
+        min_change_pct,
         after,
         crop_pad,
         grid,
@@ -1370,10 +1390,11 @@ fn parse_after(val: Option<&Value>) -> Result<AfterAction, String> {
         Some(v) => match v.as_str() {
             Some("none") => Ok(AfterAction::None),
             Some("changed_crop") => Ok(AfterAction::ChangedCrop),
+            Some("region_crop") => Ok(AfterAction::RegionCrop),
             Some("full") => Ok(AfterAction::Full),
             Some("thumbnail") => Ok(AfterAction::Thumbnail),
             _ => Err(
-                "invalid_args: after must be 'none', 'changed_crop', 'full', or 'thumbnail'".into(),
+                "invalid_args: after must be 'none', 'changed_crop', 'region_crop', 'full', or 'thumbnail'".into(),
             ),
         },
     }
@@ -1546,6 +1567,18 @@ fn opt_f32_range(args: &Value, key: &str, min: f32, max: f32) -> Result<Option<f
             Some(n) if n.is_finite() && (min as f64..=max as f64).contains(&n) => {
                 Ok(Some(n as f32))
             }
+            _ => Err(format!(
+                "invalid_args: {key} must be a number between {min} and {max}"
+            )),
+        },
+    }
+}
+
+fn opt_f64_range(args: &Value, key: &str, min: f64, max: f64) -> Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(n) if n.is_finite() && (min..=max).contains(&n) => Ok(Some(n)),
             _ => Err(format!(
                 "invalid_args: {key} must be a number between {min} and {max}"
             )),
@@ -1905,14 +1938,94 @@ mod tests {
                 after,
                 grid,
                 crop_pad,
+                min_change_pct,
                 ..
             } => {
                 assert_eq!(after, AfterAction::Thumbnail);
                 assert_eq!(grid, 100);
                 assert_eq!(crop_pad, 32);
+                assert_eq!(min_change_pct, None);
             }
             other => panic!("expected Wait request, got {other:?}"),
         }
+
+        // after='region_crop' parses when region is present and fails fast when missing.
+        match build_click_request(&json!({
+            "action": "click",
+            "region": [10, 20, 100, 50],
+            "after": "region_crop"
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Pointer { after, region, .. } => {
+                assert_eq!(after, AfterAction::RegionCrop);
+                assert!(region.is_some());
+            }
+            other => panic!("expected Pointer request, got {other:?}"),
+        }
+        assert!(build_click_request(&json!({"after": "region_crop"})).is_err());
+        assert!(build_type_request(&json!({"text": "hi", "after": "region_crop"})).is_err());
+        assert!(build_wait_request(&json!({"kind": "time", "after": "region_crop"})).is_err());
+        match build_type_request(&json!({
+            "text": "hi",
+            "region": [0, 0, 80, 40],
+            "after": "region_crop"
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Keyboard { after, region, .. } => {
+                assert_eq!(after, AfterAction::RegionCrop);
+                assert!(region.is_some());
+            }
+            other => panic!("expected Keyboard request, got {other:?}"),
+        }
+
+        // Coordinate-less click parses cleanly (clicks in place when pointer is locked).
+        match build_click_request(&json!({"action": "click"})).unwrap() {
+            DaemonRequest::Pointer {
+                action,
+                x,
+                y,
+                dx,
+                dy,
+                ..
+            } => {
+                assert_eq!(action, PointerOp::Click);
+                assert_eq!((x, y, dx, dy), (None, None, None, None));
+            }
+            other => panic!("expected Pointer request, got {other:?}"),
+        }
+
+        // Wait min_change_pct and extended limits.
+        match build_wait_request(&json!({
+            "kind": "change",
+            "min_change_pct": 12.5,
+            "timeout_ms": 300_000,
+            "region": [0, 0, 200, 100],
+            "after": "region_crop"
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Wait {
+                kind,
+                min_change_pct,
+                timeout_ms,
+                after,
+                ..
+            } => {
+                assert_eq!(kind, WaitKind::Change);
+                assert_eq!(min_change_pct, Some(12.5));
+                assert_eq!(timeout_ms, 300_000);
+                assert_eq!(after, AfterAction::RegionCrop);
+            }
+            other => panic!("expected Wait request, got {other:?}"),
+        }
+        assert!(build_wait_request(&json!({"kind": "time", "ms": 180_000})).is_ok());
+        assert!(build_wait_request(&json!({"kind": "time", "ms": 180_001})).is_err());
+        assert!(build_wait_request(&json!({"kind": "change", "timeout_ms": 300_001})).is_err());
+        assert!(build_wait_request(&json!({"kind": "time", "min_change_pct": 10.0})).is_err());
+        assert!(build_wait_request(&json!({"kind": "change", "min_change_pct": -1.0})).is_err());
+        assert!(build_wait_request(&json!({"kind": "change", "min_change_pct": 101.0})).is_err());
     }
 
     #[test]

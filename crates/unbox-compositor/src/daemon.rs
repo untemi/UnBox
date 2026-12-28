@@ -1126,6 +1126,7 @@ fn dispatch_rpc_inner(
             timeout_ms,
             quiet_ms,
             ms,
+            min_change_pct,
             after,
             crop_pad,
             grid,
@@ -1137,6 +1138,7 @@ fn dispatch_rpc_inner(
             timeout_ms,
             quiet_ms,
             ms,
+            min_change_pct,
             after,
             crop_pad,
             grid,
@@ -1215,13 +1217,22 @@ fn handle_batch(
                 no_image: false,
                 ..
             } | DaemonRequest::Pointer {
-                after: AfterAction::ChangedCrop | AfterAction::Full | AfterAction::Thumbnail,
+                after: AfterAction::ChangedCrop
+                    | AfterAction::RegionCrop
+                    | AfterAction::Full
+                    | AfterAction::Thumbnail,
                 ..
             } | DaemonRequest::Keyboard {
-                after: AfterAction::ChangedCrop | AfterAction::Full | AfterAction::Thumbnail,
+                after: AfterAction::ChangedCrop
+                    | AfterAction::RegionCrop
+                    | AfterAction::Full
+                    | AfterAction::Thumbnail,
                 ..
             } | DaemonRequest::Wait {
-                after: AfterAction::ChangedCrop | AfterAction::Full | AfterAction::Thumbnail,
+                after: AfterAction::ChangedCrop
+                    | AfterAction::RegionCrop
+                    | AfterAction::Full
+                    | AfterAction::Thumbnail,
                 ..
             }
         )
@@ -2495,6 +2506,7 @@ fn finish_with_change_check(
         data,
         after,
         changed_stats.map(|s| s.bbox),
+        region,
         false,
         crop_pad,
         grid,
@@ -2508,6 +2520,7 @@ fn attach_after_capture(
     mut data: serde_json::Value,
     after: AfterAction,
     changed_box: Option<[u32; 4]>,
+    region: Option<Rect>,
     fallback_full_when_unchanged: bool,
     crop_pad: u32,
     grid: u32,
@@ -2551,6 +2564,14 @@ fn attach_after_capture(
                 return DaemonResponse::Ok { data };
             }
         }
+        AfterAction::RegionCrop => {
+            let Some(rect) = region else {
+                return err_resp(Error::InvalidArgument(
+                    "after='region_crop' requires region [x, y, width, height]".into(),
+                ));
+            };
+            (Some(rect), 1.0f32)
+        }
         AfterAction::Full => (None, 1.0f32),
         AfterAction::Thumbnail => (None, 0.5f32),
     };
@@ -2572,10 +2593,10 @@ fn attach_after_capture(
         })
     };
 
-    let after_quality = if after == AfterAction::Thumbnail {
-        70
-    } else {
-        75
+    let after_quality = match after {
+        AfterAction::Thumbnail => 70,
+        AfterAction::RegionCrop => 80,
+        AfterAction::Full | AfterAction::ChangedCrop | AfterAction::None => 75,
     };
     let encoded = match capture::process_rgba(
         rendered.rgba,
@@ -3705,6 +3726,7 @@ fn handle_wait(
     timeout_ms: u64,
     quiet_ms: u64,
     ms: u64,
+    min_change_pct: Option<f64>,
     after: AfterAction,
     crop_pad: u32,
     grid: u32,
@@ -3714,7 +3736,33 @@ fn handle_wait(
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
-    let timeout = Duration::from_millis(timeout_ms.clamp(50, 120_000));
+    if after == AfterAction::RegionCrop && region.is_none() {
+        return err_resp(Error::InvalidArgument(
+            "after='region_crop' requires region [x, y, width, height]".into(),
+        ));
+    }
+    if let Some(r) = region
+        && window_id.is_none()
+        && window_query.is_none()
+        && (after == AfterAction::RegionCrop || matches!(kind, WaitKind::Stable | WaitKind::Change))
+        && let Err(err) = validate_screen_region(r, state)
+    {
+        return err_resp(err);
+    }
+    if let Some(pct) = min_change_pct {
+        if kind != WaitKind::Change {
+            return err_resp(Error::InvalidArgument(
+                "min_change_pct is only supported with kind='change'".into(),
+            ));
+        }
+        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+            return err_resp(Error::InvalidArgument(
+                "min_change_pct must be between 0 and 100".into(),
+            ));
+        }
+    }
+
+    let timeout = Duration::from_millis(timeout_ms.clamp(50, 300_000));
     let start = Instant::now();
     let (wait_kind, wait_detail) = match kind {
         WaitKind::Time => ("time", format!("{ms}ms")),
@@ -3733,7 +3781,14 @@ fn handle_wait(
                 .unwrap_or_else(|| "any".into()),
         ),
         WaitKind::Stable => ("stable", format!("quiet {quiet_ms}ms")),
-        WaitKind::Change => ("change", format!("timeout {timeout_ms}ms")),
+        WaitKind::Change => (
+            "change",
+            if let Some(pct) = min_change_pct.filter(|&p| p > 0.0) {
+                format!("min {pct:.1}%, timeout {timeout_ms}ms")
+            } else {
+                format!("timeout {timeout_ms}ms")
+            },
+        ),
     };
     state.emit_event(AgentEventKind::Wait {
         kind: wait_kind.into(),
@@ -3742,7 +3797,7 @@ fn handle_wait(
     let mut changed_box: Option<[u32; 4]> = None;
     let wait_res: Result<serde_json::Value> = (|| match kind {
         WaitKind::Time => {
-            let wait = Duration::from_millis(ms.min(60_000));
+            let wait = Duration::from_millis(ms.min(180_000));
             pump_for(wait, display, wl_listener, state, last_frame_tick);
             Ok(json!({"ok": true, "elapsed_ms": start.elapsed().as_millis() as u64}))
         }
@@ -3897,18 +3952,26 @@ fn handle_wait(
             ))
         }
         WaitKind::Change => {
+            const CHANGE_NOISE_TOL: u8 = 4;
             let target_id = if window_id.is_some() || window_query.is_some() {
                 Some(state.resolve_window(window_id, window_query)?.id)
             } else {
                 None
             };
+            let threshold = min_change_pct.unwrap_or(0.0);
+            let channel_tol = if threshold > 0.0 { CHANGE_NOISE_TOL } else { 0 };
             let (base_rgba, base_w, base_h) = capture_scoped_rgba(state, target_id, region)?;
             let mut last_checked_gen = state.frame_gen;
+            let mut last_diff_at: Option<Instant> = None;
+            let mut last_observed_pct = 0.0f64;
             let deadline = start + timeout;
             while Instant::now() < deadline {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
-                if state.has_screen_changed_since(last_checked_gen) {
+                let due_for_diff = threshold <= 0.0
+                    || last_diff_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(100));
+                if state.has_screen_changed_since(last_checked_gen) && due_for_diff {
                     let cur_gen = state.frame_gen;
+                    last_diff_at = Some(Instant::now());
                     if let Ok((after_rgba, aw, ah)) = capture_scoped_rgba(state, target_id, region)
                     {
                         if aw != base_w || ah != base_h {
@@ -3918,12 +3981,22 @@ fn handle_wait(
                                 "ok": true,
                                 "changed": true,
                                 "changed_box": bbox,
+                                "changed_pct": 100.0,
                                 "elapsed_ms": start.elapsed().as_millis() as u64,
                             }));
                         }
-                        if let Some(mut bbox) =
-                            capture::diff_rgba_bbox(&base_rgba, &after_rgba, base_w, base_h)
+                        let stats = capture::diff_rgba_stats(
+                            &base_rgba,
+                            &after_rgba,
+                            base_w,
+                            base_h,
+                            channel_tol,
+                        );
+                        last_observed_pct = stats.map(|s| s.changed_pct).unwrap_or(0.0);
+                        if let Some(stats) = stats
+                            && stats.changed_pct >= threshold
                         {
+                            let mut bbox = stats.bbox;
                             if let Some(r) = region {
                                 bbox[0] += r.x as u32;
                                 bbox[1] += r.y as u32;
@@ -3933,6 +4006,7 @@ fn handle_wait(
                                 "ok": true,
                                 "changed": true,
                                 "changed_box": bbox,
+                                "changed_pct": stats.changed_pct,
                                 "elapsed_ms": start.elapsed().as_millis() as u64,
                             }));
                         }
@@ -3952,9 +4026,15 @@ fn handle_wait(
                     !state.windows.is_empty(),
                 );
             }
-            Err(Error::Timeout(
-                "timed out waiting for screen to change".into(),
-            ))
+            if threshold > 0.0 {
+                Err(Error::Timeout(format!(
+                    "timed out waiting for screen change >= {threshold:.2}% (last observed: {last_observed_pct:.2}%)"
+                )))
+            } else {
+                Err(Error::Timeout(
+                    "timed out waiting for screen to change".into(),
+                ))
+            }
         }
     })();
 
@@ -3966,10 +4046,25 @@ fn handle_wait(
         return DaemonResponse::Ok { data };
     }
     flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+    let after_region = region.map(|r| {
+        if (window_id.is_some() || window_query.is_some())
+            && let Ok(w) = state.resolve_window(window_id, window_query)
+        {
+            Rect {
+                x: r.x + w.x,
+                y: r.y + w.y,
+                width: r.width,
+                height: r.height,
+            }
+        } else {
+            r
+        }
+    });
     attach_after_capture(
         data,
         after,
         changed_box,
+        after_region,
         true,
         crop_pad,
         grid,

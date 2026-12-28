@@ -133,6 +133,9 @@ impl WatchSubscriber {
         }
         if self.write_offset == self.pending.len() {
             self.pending.clear();
+            if self.pending.capacity() > 64 * 1024 {
+                self.pending.shrink_to(64 * 1024);
+            }
             self.write_offset = 0;
             self.stalled_since = None;
         } else if self.write_offset >= 64 * 1024 {
@@ -392,6 +395,9 @@ impl WatchHub {
             }
             sub.flush_nonblocking()
         });
+        if self.subscribers.is_empty() {
+            self.cleanup_idle_buffers();
+        }
     }
 
     /// Process incoming watcher controls and flush pending writes.
@@ -401,6 +407,18 @@ impl WatchHub {
         }
         self.subscribers
             .retain_mut(|sub| sub.poll_controls() && sub.flush_nonblocking());
+        if self.subscribers.is_empty() {
+            self.cleanup_idle_buffers();
+        }
+    }
+
+    fn cleanup_idle_buffers(&mut self) {
+        self.shm_ring = None;
+        self.encoded_cache = None;
+        self.last_watch_rgba = Vec::new();
+        self.last_watch_dims = (0, 0);
+        self.last_watch_gen = 0;
+        self.last_changed_box = None;
     }
 
     /// Returns `true` if at least one active subscriber needs a frame for `frame_gen`.
@@ -450,6 +468,11 @@ impl WatchHub {
             self.last_changed_box = changed;
         } else if !need_diff {
             self.last_changed_box = None;
+            if !self.subscribers.iter().any(|s| s.follow) && !self.last_watch_rgba.is_empty() {
+                self.last_watch_rgba = Vec::new();
+                self.last_watch_dims = (0, 0);
+                self.last_watch_gen = 0;
+            }
         }
 
         let changed_box = if need_diff {
@@ -557,6 +580,9 @@ impl WatchHub {
         for idx in dead.into_iter().rev() {
             self.subscribers.remove(idx);
         }
+        if self.subscribers.is_empty() {
+            self.cleanup_idle_buffers();
+        }
     }
 
     fn publish_shm_slot(&mut self, rgba: &[u8]) -> Option<(String, usize, usize)> {
@@ -613,6 +639,7 @@ impl WatchHub {
             }
         }
         self.subscribers.clear();
+        self.cleanup_idle_buffers();
     }
 }
 
@@ -873,13 +900,22 @@ impl WatchClient {
         }
 
         let mut out = Vec::new();
-        while let Some(pos) = self.read_buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.read_buf.drain(..=pos).collect();
+        let mut start = 0usize;
+        while let Some(rel_pos) = self.read_buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel_pos;
+            let line = &self.read_buf[start..end];
+            start = end + 1;
             if line.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
-            if let Ok(msg) = serde_json::from_slice::<WatchMessage>(&line) {
+            if let Ok(msg) = serde_json::from_slice::<WatchMessage>(line) {
                 out.push(msg);
+            }
+        }
+        if start > 0 {
+            self.read_buf.drain(..start);
+            if self.read_buf.is_empty() && self.read_buf.capacity() > 256 * 1024 {
+                self.read_buf.shrink_to(65536);
             }
         }
 
@@ -1024,6 +1060,60 @@ mod tests {
 
         drop(reader);
         drop(hub);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_hub_releases_shm_ring_when_last_subscriber_disconnects() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "unbox-watch-shm-cleanup-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let (server, client_stream) = UnixStream::pair().unwrap();
+        let mut hub = WatchHub::default();
+        hub.set_shm_dir(dir.clone());
+        hub.add_subscriber(
+            server,
+            Vec::new(),
+            60,
+            1280,
+            720,
+            70,
+            true,
+            "s-shm-clean".into(),
+            8,
+            4,
+            "gles".into(),
+            1,
+            [4, 2],
+            1,
+            Vec::new(),
+        )
+        .unwrap();
+
+        let rgba = vec![128u8; 8 * 4 * 4];
+        hub.push_frames(&rgba, 8, 4, 1, [4, 2], 1, "gles", &[]);
+        let shm_path = hub
+            .shm_ring
+            .as_ref()
+            .expect("shm ring created")
+            .path
+            .clone();
+        assert!(shm_path.exists());
+
+        // Close client end and poll hub -> subscriber drops and SHM file is unlinked.
+        drop(client_stream);
+        hub.poll_and_drain();
+        assert!(!hub.has_subscribers());
+        assert!(hub.shm_ring.is_none());
+        assert!(!shm_path.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

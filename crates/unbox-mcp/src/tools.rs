@@ -118,7 +118,7 @@ pub fn list_tools() -> Vec<Value> {
                     "format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg" },
                     "quality": { "type": "integer", "minimum": 1, "maximum": 100, "default": 80 },
                     "scale": { "type": "number", "minimum": 0.1, "maximum": 4.0, "default": 1.0 },
-                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Pixel spacing in true screen coordinates for labeled coordinate grid (works at any scale, including compact 0.5x captures). Draws a faint half-step dashed sub-grid automatically when spacing permits." },
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Pixel spacing in true screen coordinates for labeled coordinate grid (works at any scale, including compact 0.5x captures). Draws a faint half-step dashed sub-grid automatically when scaled spacing is >= 64px." },
                     "mark": {
                         "oneOf": [
                             { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
@@ -146,7 +146,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "click",
-            "description": "Send pointer input (click, move, drag, scroll) directly to the embedded compositor (including Wayland relative pointer motion and pointer constraints). On action='move' or action='click', pass either absolute x/y or relative dx/dy deltas (with optional steps and duration_ms for smooth multi-step relative motion, including move+click in one call on pointer-locked surfaces). Pace profiles: 'compat' (default: 40ms hover, 50ms hold), 'fast' (0ms hover, 8ms hold), or 'slow' (80ms hover, 110ms hold for remote-rendered or frame-polled UIs). Optional wait_ms pauses after the input before settling/capturing after='changed_crop'|'full'|'thumbnail' (all supporting true-screen-coordinate grid).",
+            "description": "Send pointer input (click, move, drag, scroll) directly to the embedded compositor (including Wayland relative pointer motion and pointer constraints). On action='move' or action='click', pass either absolute x/y or relative dx/dy deltas (with optional steps and duration_ms for smooth multi-step relative motion, including move+click in one call on pointer-locked surfaces); omitting x/y/dx/dy on action='click' clicks in place (including while pointer_constraint='locked', no dx: 0/dy: 0 needed). Pace profiles: 'compat' (default: 40ms hover, 50ms hold), 'fast' (0ms hover, 8ms hold), or 'slow' (80ms hover, 110ms hold for remote-rendered or frame-polled UIs). Optional wait_ms pauses after the input before settling/capturing after='changed_crop'|'region_crop'|'full'|'thumbnail' (all supporting true-screen-coordinate grid).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -176,15 +176,15 @@ pub fn list_tools() -> Vec<Value> {
                         "items": { "type": "integer" },
                         "minItems": 4,
                         "maxItems": 4,
-                        "description": "Optional [x, y, width, height] screen region to scope change detection."
+                        "description": "Optional [x, y, width, height] screen region to scope change detection and after='region_crop'."
                     },
                     "check_change": { "type": "boolean", "default": false, "description": "Return whether pixels changed and changed_box [x, y, w, h]." },
                     "expect_change": { "type": "boolean", "default": false, "description": "Fail with no_change: if the action produces no visible screen change within settle_ms." },
                     "settle_ms": { "type": "integer", "minimum": 20, "maximum": 3000, "default": 350, "description": "Max wait for screen diff when check_change, expect_change, or after='changed_crop' is set." },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 0, "description": "Optional extra delay in ms pumped after input before settling and capturing the after image." },
-                    "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none", "description": "Attach a post-action observation image in the same response: 'changed_crop' crops around changed_box padded by crop_pad; 'thumbnail' returns a compact 0.5x JPEG (supports screen-aligned grid)." },
+                    "after": { "type": "string", "enum": ["none", "changed_crop", "region_crop", "full", "thumbnail"], "default": "none", "description": "Attach a post-action observation image in the same response: 'changed_crop' crops around changed_box padded by crop_pad; 'region_crop' returns a 1:1 crop of region (even when unchanged); 'thumbnail' returns a compact 0.5x JPEG (supports screen-aligned grid)." },
                     "crop_pad": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24, "description": "Padding in pixels around changed_box when after='changed_crop'." },
-                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after captures (works on changed_crop, full, and thumbnail)." }
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after captures (works on changed_crop, region_crop, full, and thumbnail)." }
                 }
             }
         }),
@@ -212,21 +212,21 @@ pub fn list_tools() -> Vec<Value> {
                         "items": { "type": "integer" },
                         "minItems": 4,
                         "maxItems": 4,
-                        "description": "Optional [x, y, width, height] screen region to scope change detection."
+                        "description": "Optional [x, y, width, height] screen region to scope change detection and after='region_crop'."
                     },
                     "check_change": { "type": "boolean", "default": false },
                     "expect_change": { "type": "boolean", "default": false },
                     "settle_ms": { "type": "integer", "minimum": 20, "maximum": 3000, "default": 350 },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 0, "description": "Optional extra delay in ms pumped after input before settling and capturing the after image." },
-                    "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none" },
+                    "after": { "type": "string", "enum": ["none", "changed_crop", "region_crop", "full", "thumbnail"], "default": "none" },
                     "crop_pad": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24 },
-                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after captures (works on changed_crop, full, and thumbnail)." }
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after captures (works on changed_crop, region_crop, full, and thumbnail)." }
                 }
             }
         }),
         json!({
             "name": "wait",
-            "description": "Wait for a duration ('time'), a window to open/close ('window'/'window_gone'), pixels to change ('change', returns changed_box), or pixels to stop changing ('stable'). Supports optional window and region scoping on 'stable' and 'change', plus optional fused post-wait observation via after ('full'|'thumbnail'|'changed_crop') and grid to avoid a separate screenshot call.",
+            "description": "Wait for a duration ('time'), a window to open/close ('window'/'window_gone'), pixels to change ('change', returns changed_box and changed_pct; supports min_change_pct to ignore animated spinners or video noise), or pixels to stop changing ('stable'). Supports optional window and region scoping on 'stable' and 'change', plus optional fused post-wait observation via after ('full'|'thumbnail'|'changed_crop'|'region_crop') and grid to avoid a separate screenshot call.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -243,12 +243,13 @@ pub fn list_tools() -> Vec<Value> {
                         "items": { "type": "integer" },
                         "minItems": 4,
                         "maxItems": 4,
-                        "description": "Optional [x, y, width, height] region to scope 'stable' or 'change' waits."
+                        "description": "Optional [x, y, width, height] region to scope 'stable' or 'change' waits and after='region_crop'."
                     },
-                    "ms": { "type": "integer", "minimum": 0, "maximum": 60000, "default": 500 },
-                    "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 120000, "default": 5000 },
+                    "ms": { "type": "integer", "minimum": 0, "maximum": 180000, "default": 500 },
+                    "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 300000, "default": 5000 },
                     "quiet_ms": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 300 },
-                    "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none", "description": "Attach a settled post-wait image in the same response ('thumbnail' returns a compact 0.5x JPEG; 'changed_crop' crops around changed_box on kind='change')." },
+                    "min_change_pct": { "type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "For kind='change': minimum percentage of pixels differing beyond noise tolerance (4/255) before resolving (e.g. 15 ignores small spinners or video jitter)." },
+                    "after": { "type": "string", "enum": ["none", "changed_crop", "region_crop", "full", "thumbnail"], "default": "none", "description": "Attach a settled post-wait image in the same response ('thumbnail' returns a compact 0.5x JPEG; 'region_crop' returns a 1:1 crop of region; 'changed_crop' crops around changed_box on kind='change')." },
                     "crop_pad": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24, "description": "Padding in pixels around changed_box when after='changed_crop'." },
                     "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Optional screen-aligned coordinate grid spacing (px) drawn on after captures." }
                 }

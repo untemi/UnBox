@@ -168,6 +168,7 @@ fn run_wayland_layer_prompt(spec: &AccessPromptSpec) -> Result<AccessPromptResul
         last_render: now - Duration::from_secs(1),
         configured: false,
         needs_redraw: true,
+        frame_pending: false,
         decision: None,
     };
 
@@ -182,10 +183,19 @@ fn run_wayland_layer_prompt(spec: &AccessPromptSpec) -> Result<AccessPromptResul
             app.decision = Some(AccessPromptDecision::Timeout);
             break;
         }
+        let max_pool_bytes = (app.win_w as usize)
+            .saturating_mul(app.win_h as usize)
+            .saturating_mul(4)
+            .saturating_mul(4)
+            .max(1024 * 1024);
+        let can_draw = !app.frame_pending
+            || (app.pool.len() <= max_pool_bytes
+                && app.last_render.elapsed() >= Duration::from_secs(1));
         if app.configured
+            && can_draw
             && (app.needs_redraw || app.last_render.elapsed() >= Duration::from_millis(80))
         {
-            app.draw();
+            app.draw(&qh);
         }
         let _ = conn.flush();
 
@@ -241,6 +251,7 @@ struct LayerPromptApp {
     last_render: Instant,
     configured: bool,
     needs_redraw: bool,
+    frame_pending: bool,
     decision: Option<AccessPromptDecision>,
 }
 
@@ -267,7 +278,7 @@ impl LayerPromptApp {
         }
     }
 
-    fn draw(&mut self) {
+    fn draw(&mut self, qh: &QueueHandle<Self>) {
         let w = self.win_w;
         let h = self.win_h;
         if w == 0 || h == 0 {
@@ -311,6 +322,8 @@ impl LayerPromptApp {
         let wl_surface = self.layer.wl_surface();
         wl_surface.damage_buffer(0, 0, w as i32, h as i32);
         if buffer.attach_to(wl_surface).is_ok() {
+            wl_surface.frame(qh, wl_surface.clone());
+            self.frame_pending = true;
             self.layer.commit();
         }
         self.last_render = Instant::now();
@@ -344,6 +357,7 @@ impl CompositorHandler for LayerPromptApp {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        self.frame_pending = false;
     }
 
     fn surface_enter(

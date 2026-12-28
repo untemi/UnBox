@@ -93,6 +93,7 @@ pub enum AfterAction {
     #[default]
     None,
     ChangedCrop,
+    RegionCrop,
     Full,
     Thumbnail,
 }
@@ -376,6 +377,8 @@ pub enum DaemonRequest {
         timeout_ms: u64,
         quiet_ms: u64,
         ms: u64,
+        #[serde(default)]
+        min_change_pct: Option<f64>,
         #[serde(default)]
         after: AfterAction,
         #[serde(default = "default_crop_pad")]

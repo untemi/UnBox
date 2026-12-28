@@ -1753,6 +1753,78 @@ fn mcp_relative_pointer_move_and_batch_misplaced_key_validation() {
     assert_eq!(typed_file["method"], "keys");
     assert!(!typed_file.to_string().contains("s3cr3t-pass"));
 
+    // after='region_crop' returns a 1:1 cropped JPEG of region even when unchanged.
+    let (rc_click, rc_click_img) = mcp.call(
+        "click",
+        json!({
+            "action": "click",
+            "region": [100, 80, 200, 120],
+            "after": "region_crop"
+        }),
+    );
+    assert_eq!(rc_click["ok"], true);
+    assert_eq!(rc_click["changed"], false);
+    assert_eq!(rc_click["shot_width"], 200);
+    assert_eq!(rc_click["shot_height"], 120);
+    assert_eq!(rc_click["crop_rect"], json!([100, 80, 200, 120]));
+    assert_eq!(
+        rc_click_img.expect("region_crop image attached")["mimeType"],
+        "image/jpeg"
+    );
+
+    let (rc_wait, rc_wait_img) = mcp.call(
+        "wait",
+        json!({
+            "kind": "time",
+            "ms": 20,
+            "region": [50, 60, 160, 90],
+            "after": "region_crop",
+            "grid": 50
+        }),
+    );
+    assert_eq!(rc_wait["ok"], true);
+    assert_eq!(rc_wait["shot_width"], 160);
+    assert_eq!(rc_wait["shot_height"], 90);
+    assert_eq!(rc_wait["crop_rect"], json!([50, 60, 160, 90]));
+    assert_eq!(
+        rc_wait_img.expect("wait region_crop image attached")["mimeType"],
+        "image/jpeg"
+    );
+
+    // after='region_crop' without region fails fast with invalid_args:.
+    for (tool, args) in [
+        ("click", json!({"action": "click", "after": "region_crop"})),
+        ("wait", json!({"kind": "time", "after": "region_crop"})),
+    ] {
+        let bad = mcp.rpc("tools/call", json!({"name": tool, "arguments": args}));
+        assert_eq!(bad["result"]["isError"], true);
+        let msg = bad["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(msg.starts_with("invalid_args:"), "got: {msg}");
+    }
+
+    // wait kind='change' with min_change_pct times out cleanly with last observed %.
+    let wait_timeout = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "wait",
+            "arguments": {
+                "kind": "change",
+                "region": [0, 0, 200, 200],
+                "min_change_pct": 15.0,
+                "timeout_ms": 120
+            }
+        }),
+    );
+    assert_eq!(wait_timeout["result"]["isError"], true);
+    let timeout_msg = wait_timeout["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(timeout_msg.starts_with("timed_out:"), "got: {timeout_msg}");
+    assert!(
+        timeout_msg.contains("last observed: 0.00%"),
+        "got: {timeout_msg}"
+    );
+
     mcp.call("session", json!({"action": "stop"}));
 }
 

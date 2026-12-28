@@ -1,10 +1,48 @@
 # Release notes
 
-## 2.2.0
+## 2.3.0
 
-Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
-agent runs:
+Xwayland isolation, pointer-lock ergonomics, redacted `text_file` typing,
+watch viewer reliability fixes, and sharper post-action captures:
 
+- **Region-cropped post-action captures, thresholded change waits, sharper
+  inline previews, and cleaner thumbnail grids**:
+  - Added `after: "region_crop"` on `click`, `type`, and `wait` to return a
+    1:1 cropped JPEG of the supplied `region` in the same turn even when
+    `changed` is false (failing fast with `invalid_args:` when `region` is
+    omitted).
+  - Added `min_change_pct` (0 to 100) on `wait {kind: "change"}` using
+    `diff_rgba_stats` with `4/255` noise tolerance and 100ms diff throttling so
+    animated spinners and video jitter do not resolve early, reporting the last
+    observed percentage on timeout. Raised `wait` limits to `ms` 180000 and
+    `timeout_ms` 300000 (within the 310s RPC socket read timeout).
+  - Upgraded `encode_inline_preview_jpeg` from a coarse 9-step fixed table to a
+    finer scale ladder with binary-searched JPEG quality at the highest fitting
+    resolution so tight `--max-inline-bytes` caps preserve sharper UI text.
+  - Softened `draw_grid` line alpha (`155` to `105`, sub-grid `70` to `48`) and
+    raised the half-step dashed sub-grid threshold from `36px` to `64px` so
+    compact `0.5x` thumbnails with `grid: 100` stay readable without dense
+    sub-grid clutter.
+  - Clarified and tested coordinate-less in-place `click {action: "click"}`
+    under pointer lock (omitting `x`/`y`/`dx`/`dy` clicks in place without
+    needing `dx: 0, dy: 0`).
+
+- **Bounded `unbox watch` frame mailbox, occlusion auto-pause, and buffer
+  lifecycle fixes**:
+  - Replaced the unbounded `mpsc::channel` between `unbox-watch-io` and the
+    `eframe` UI thread with a bounded, non-blocking, drop-oldest `WatchMailbox`
+    (single-slot latest-frame overwrite with at most 2 recycled RGBA buffers,
+    capped event queue preserving lifecycle transitions, and coalesced
+    `request_repaint` notifications), eliminating the OOM leak that occurred
+    when Wayland/Sway throttled rendering while hidden, locked, or DPMS-off.
+  - Added automatic UI-stall / occlusion backpressure so `unbox-watch-io`
+    pauses daemon streaming when `eframe::App::ui()` stops rendering for 750ms
+    or the viewport is occluded/minimized, and resumes immediately on wakeup.
+  - Released `WatchHub`'s SHM ring file, diff buffer, and JPEG cache when the
+    last subscriber disconnects, avoided per-line `Vec` allocations and
+    O(N^2) draining in `WatchClient::drain_messages`, capped `KineticOverlay`
+    ripples/scrolls, and added `wl_surface.frame` pacing with a pool cap to
+    `LayerPromptApp` in `unbox internal-prompt`.
 - **Optional built-in Xwayland + `X11Wm` support (`--xwayland` / MCP
   `xwayland: true`)**:
   - Enabled Smithay's `xwayland` module (`XWayland`, `X11Wm`,
@@ -46,6 +84,12 @@ agent runs:
   to `path` / `shot_path` and returning JSON metadata only), plus updated MCP
   `instructions` directing agents to read `path` / `shot_path` directly if a
   host offloads MCP image blocks.
+
+## 2.2.0
+
+Reliability, ergonomics, and self-documenting MCP instructions based on pure-GUI
+agent runs:
+
 - **Flatpak XDG data mapping, background exec diagnostics, and persistent
   auto-shot numbering**:
   - `flatpak::apply_env` now sets `FLATPAK_ID`, `XDG_DATA_DIRS=/app/share:/usr/share`,

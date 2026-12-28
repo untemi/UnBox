@@ -7,8 +7,8 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,16 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 const TEXT_DIM: Color32 = Color32::from_rgb(100, 116, 139);
 const TEXT_FAINT: Color32 = Color32::from_rgb(71, 85, 105);
 
+/// Hard upper bound on queued non-frame worker events while the UI thread is
+/// stalled or occluded. Older `AgentEvent`s are dropped first so session
+/// lifecycle transitions (`Connecting`/`Connected`/`Disconnected`) are preserved.
+const MAX_QUEUED_EVENTS: usize = 256;
+
+/// Pause daemon frame streaming if `eframe::App::ui()` has not run for this
+/// long (3x the 250ms visible idle repaint cadence), avoiding wasted GPU
+/// readback when the Sway window is hidden, occluded, locked, or DPMS-off.
+const UI_STALL_PAUSE_AFTER: Duration = Duration::from_millis(750);
+
 enum WorkerCmd {
     SelectSession(String),
     SetFollow(bool),
@@ -68,8 +78,19 @@ enum WorkerCmd {
     Shutdown,
 }
 
+struct FramePayload {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    src_width: u32,
+    src_height: u32,
+    pointer: [i32; 2],
+    windows: usize,
+    renderer: String,
+    changed_box: Option<[u32; 4]>,
+}
+
 enum WorkerEvent {
-    Sessions(Vec<RegisteredSession>),
     Connecting {
         session_id: String,
     },
@@ -86,18 +107,180 @@ enum WorkerEvent {
         pointer: [i32; 2],
         windows: usize,
     },
-    Frame {
-        rgba: Vec<u8>,
-        width: u32,
-        height: u32,
-        src_width: u32,
-        src_height: u32,
-        pointer: [i32; 2],
-        windows: usize,
-        renderer: String,
-        changed_box: Option<[u32; 4]>,
-    },
     Disconnected,
+}
+
+struct MailboxBatch {
+    sessions: Option<Vec<RegisteredSession>>,
+    events: VecDeque<WorkerEvent>,
+    frame: Option<FramePayload>,
+}
+
+struct WatchMailboxInner {
+    sessions: Option<Vec<RegisteredSession>>,
+    events: VecDeque<WorkerEvent>,
+    latest_frame: Option<FramePayload>,
+    spare_rgba: Vec<u8>,
+    repaint_pending: bool,
+    last_ui_tick: Instant,
+    ui_occluded: bool,
+    closed: bool,
+}
+
+/// Bounded, non-blocking, drop-oldest mailbox between `unbox-watch-io` and the
+/// `eframe` UI thread.
+///
+/// Guarantees O(1) frame memory (at most 2 RGBA buffers total, reused in-place)
+/// and bounded event memory even if Wayland/Sway stops firing frame callbacks
+/// for hours while the viewer window is hidden, locked, or DPMS-off.
+struct WatchMailbox {
+    inner: Mutex<WatchMailboxInner>,
+}
+
+impl WatchMailbox {
+    fn new(now: Instant) -> Self {
+        Self {
+            inner: Mutex::new(WatchMailboxInner {
+                sessions: None,
+                events: VecDeque::with_capacity(32),
+                latest_frame: None,
+                spare_rgba: Vec::new(),
+                repaint_pending: false,
+                last_ui_tick: now,
+                ui_occluded: false,
+                closed: false,
+            }),
+        }
+    }
+
+    fn close(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        inner.latest_frame = None;
+        inner.spare_rgba = Vec::new();
+        inner.events.clear();
+        inner.sessions = None;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
+    fn is_ui_stalled(&self, now: Instant) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.ui_occluded
+            || now.saturating_duration_since(inner.last_ui_tick) >= UI_STALL_PAUSE_AFTER
+    }
+
+    /// Coalesce session list updates to the latest snapshot. Returns
+    /// `Some(should_repaint)` or `None` if the UI has closed.
+    fn push_sessions(&self, list: Vec<RegisteredSession>) -> Option<bool> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return None;
+        }
+        inner.sessions = Some(list);
+        Some(mark_repaint_needed(&mut inner))
+    }
+
+    /// Enqueue a bounded non-frame event, dropping the oldest `AgentEvent` first
+    /// if the queue is at capacity. Lifecycle transitions clear any stale
+    /// pending frame from a previous session.
+    fn push_event(&self, ev: WorkerEvent) -> Option<bool> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return None;
+        }
+        if matches!(
+            ev,
+            WorkerEvent::Connecting { .. } | WorkerEvent::Disconnected
+        ) {
+            if let Some(old) = inner.latest_frame.take() {
+                store_spare_rgba(&mut inner.spare_rgba, old.rgba);
+            }
+            if matches!(ev, WorkerEvent::Disconnected) {
+                inner.spare_rgba = Vec::new();
+            }
+        }
+        if inner.events.len() >= MAX_QUEUED_EVENTS {
+            if let Some(pos) = inner
+                .events
+                .iter()
+                .position(|e| matches!(e, WorkerEvent::AgentEvent { .. }))
+            {
+                inner.events.remove(pos);
+            } else {
+                inner.events.pop_front();
+            }
+        }
+        inner.events.push_back(ev);
+        Some(mark_repaint_needed(&mut inner))
+    }
+
+    /// Overwrite the single pending frame slot in-place and return a reusable
+    /// RGBA buffer (either from the overwritten unconsumed frame or from the
+    /// UI-recycled spare slot) so steady-state streaming performs zero per-frame
+    /// heap allocations.
+    fn push_frame(&self, frame: FramePayload) -> Option<(Vec<u8>, bool)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return None;
+        }
+        let recycled = if let Some(old) = inner.latest_frame.replace(frame) {
+            old.rgba
+        } else {
+            std::mem::take(&mut inner.spare_rgba)
+        };
+        let should_repaint = mark_repaint_needed(&mut inner);
+        Some((recycled, should_repaint))
+    }
+
+    /// Drain all pending updates on the UI thread, record a live UI heartbeat,
+    /// and re-arm coalesced repaint notifications.
+    fn drain(&self, now: Instant, occluded: bool) -> MailboxBatch {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last_ui_tick = now;
+        inner.ui_occluded = occluded;
+        inner.repaint_pending = false;
+        MailboxBatch {
+            sessions: inner.sessions.take(),
+            events: std::mem::take(&mut inner.events),
+            frame: inner.latest_frame.take(),
+        }
+    }
+
+    /// Return a consumed RGBA buffer from the UI thread for reuse by the worker.
+    fn recycle_rgba(&self, mut buf: Vec<u8>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return;
+        }
+        buf.clear();
+        store_spare_rgba(&mut inner.spare_rgba, buf);
+    }
+
+    /// Check out the UI-recycled spare RGBA buffer before reading an SHM frame
+    /// so steady-state streaming reuses a single allocation.
+    fn take_spare_rgba(&self) -> Vec<u8> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut inner.spare_rgba)
+    }
+}
+
+fn mark_repaint_needed(inner: &mut WatchMailboxInner) -> bool {
+    if inner.repaint_pending {
+        false
+    } else {
+        inner.repaint_pending = true;
+        true
+    }
+}
+
+fn store_spare_rgba(spare: &mut Vec<u8>, mut candidate: Vec<u8>) {
+    candidate.clear();
+    if candidate.capacity() > spare.capacity() {
+        *spare = candidate;
+    }
 }
 
 struct WorkerConfig {
@@ -110,39 +293,53 @@ struct WorkerConfig {
 fn spawn_watch_worker(
     cfg: WorkerConfig,
     ctx: egui::Context,
-) -> (Sender<WorkerCmd>, Receiver<WorkerEvent>, JoinHandle<()>) {
+    mailbox: Arc<WatchMailbox>,
+) -> (Sender<WorkerCmd>, JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
-    let (ev_tx, ev_rx) = mpsc::channel();
 
     let handle = thread::Builder::new()
         .name("unbox-watch-io".into())
-        .spawn(move || run_watch_worker(cfg, ctx, cmd_rx, ev_tx))
+        .spawn(move || run_watch_worker(cfg, ctx, cmd_rx, mailbox))
         .expect("spawn unbox-watch-io thread");
 
-    (cmd_tx, ev_rx, handle)
+    (cmd_tx, handle)
 }
 
 fn run_watch_worker(
     cfg: WorkerConfig,
     ctx: egui::Context,
     cmd_rx: Receiver<WorkerCmd>,
-    ev_tx: Sender<WorkerEvent>,
+    mailbox: Arc<WatchMailbox>,
 ) {
-    let emit = |ev: WorkerEvent| -> bool {
-        let ok = ev_tx.send(ev).is_ok();
-        if ok {
-            ctx.request_repaint();
+    let emit_sessions = |list: Vec<RegisteredSession>| -> bool {
+        match mailbox.push_sessions(list) {
+            Some(true) => {
+                ctx.request_repaint();
+                true
+            }
+            Some(false) => true,
+            None => false,
         }
-        ok
+    };
+    let emit_event = |ev: WorkerEvent| -> bool {
+        match mailbox.push_event(ev) {
+            Some(true) => {
+                ctx.request_repaint();
+                true
+            }
+            Some(false) => true,
+            None => false,
+        }
     };
 
     let mut sessions = session::discover_sessions(&cfg.extra_bases);
-    if !emit(WorkerEvent::Sessions(sessions.clone())) {
+    if !emit_sessions(sessions.clone()) {
         return;
     }
 
     let mut follow_enabled = cfg.follow;
     let mut paused = false;
+    let mut auto_paused = false;
     let mut desired_session_id: Option<String> = if let Some(ref sel) = cfg.initial_selector {
         select_session_index(&sessions, sel).map(|i| sessions[i].state.session_id.clone())
     } else {
@@ -155,6 +352,10 @@ fn run_watch_worker(
     let mut shm_scratch: Vec<u8> = Vec::new();
 
     loop {
+        if mailbox.is_closed() {
+            return;
+        }
+
         // 1. Drain UI commands without blocking.
         let mut need_switch = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -178,14 +379,36 @@ fn run_watch_worker(
                     }
                 }
                 WorkerCmd::SetPaused(p) => {
+                    let prev_effective = paused || auto_paused;
                     paused = p;
-                    if let Some(ref mut c) = client {
+                    let next_effective = paused || auto_paused;
+                    if next_effective != prev_effective
+                        && let Some(ref mut c) = client
+                    {
                         let _ = c.send_control(&WatchControl {
-                            paused: Some(p),
+                            paused: Some(next_effective),
                             ..Default::default()
                         });
                     }
                 }
+            }
+        }
+
+        // 1b. Auto-pause daemon streaming when the UI thread stops rendering
+        // (hidden Sway workspace, scratchpad, screen lock, or DPMS-off), and
+        // immediately resume when the UI wakes up.
+        let want_auto_pause = mailbox.is_ui_stalled(Instant::now());
+        if want_auto_pause != auto_paused {
+            let prev_effective = paused || auto_paused;
+            auto_paused = want_auto_pause;
+            let next_effective = paused || auto_paused;
+            if next_effective != prev_effective
+                && let Some(ref mut c) = client
+            {
+                let _ = c.send_control(&WatchControl {
+                    paused: Some(next_effective),
+                    ..Default::default()
+                });
             }
         }
 
@@ -195,7 +418,7 @@ fn run_watch_worker(
             let discovered = session::discover_sessions(&cfg.extra_bases);
             if discovered != sessions {
                 sessions = discovered;
-                if !emit(WorkerEvent::Sessions(sessions.clone())) {
+                if !emit_sessions(sessions.clone()) {
                     return;
                 }
             }
@@ -226,7 +449,7 @@ fn run_watch_worker(
             if let Some(reg) = target {
                 let target_id = reg.state.session_id.clone();
                 desired_session_id = Some(target_id.clone());
-                if !emit(WorkerEvent::Connecting {
+                if !emit_event(WorkerEvent::Connecting {
                     session_id: target_id.clone(),
                 }) {
                     return;
@@ -248,7 +471,7 @@ fn run_watch_worker(
                                 ..Default::default()
                             });
                         }
-                        if paused {
+                        if paused || auto_paused {
                             let _ = new_client.send_control(&WatchControl {
                                 paused: Some(true),
                                 ..Default::default()
@@ -262,7 +485,7 @@ fn run_watch_worker(
                         } else {
                             "pixman".to_string()
                         };
-                        if !emit(WorkerEvent::Connected {
+                        if !emit_event(WorkerEvent::Connected {
                             session_id: target_id,
                             width: w,
                             height: h,
@@ -279,7 +502,7 @@ fn run_watch_worker(
                         let discovered = session::discover_sessions(&cfg.extra_bases);
                         if discovered != sessions {
                             sessions = discovered;
-                            if !emit(WorkerEvent::Sessions(sessions.clone())) {
+                            if !emit_sessions(sessions.clone()) {
                                 return;
                             }
                         }
@@ -290,7 +513,7 @@ fn run_watch_worker(
                             desired_session_id =
                                 sessions.first().map(|s| s.state.session_id.clone());
                         }
-                        if sessions.is_empty() && !emit(WorkerEvent::Disconnected) {
+                        if sessions.is_empty() && !emit_event(WorkerEvent::Disconnected) {
                             return;
                         }
                         retry_after = Instant::now() + Duration::from_millis(500);
@@ -304,7 +527,7 @@ fn run_watch_worker(
             let mut pfd = [PollFd::new(&*active_client, PollFlags::IN)];
             let wait = Timespec {
                 tv_sec: 0,
-                tv_nsec: 25_000_000, // 25ms max latency for UI commands
+                tv_nsec: 25_000_000, // 25ms max latency for UI commands / wakeups
             };
             let _ = poll(&mut pfd, Some(&wait));
 
@@ -328,7 +551,7 @@ fn run_watch_worker(
                                 ..
                             } => {
                                 active_session_id = Some(session_id.clone());
-                                if !emit(WorkerEvent::Connected {
+                                if !emit_event(WorkerEvent::Connected {
                                     session_id,
                                     width,
                                     height,
@@ -345,7 +568,7 @@ fn run_watch_worker(
                                 windows,
                                 ..
                             } => {
-                                if !emit(WorkerEvent::AgentEvent {
+                                if !emit_event(WorkerEvent::AgentEvent {
                                     event,
                                     pointer,
                                     windows,
@@ -360,12 +583,25 @@ fn run_watch_worker(
                     }
 
                     if !disconnected
+                        && !auto_paused
                         && let Some(frame_msg) = latest_frame
-                        && let Some(ev) =
-                            decode_frame_message(active_client, frame_msg, &mut shm_scratch)
-                        && !emit(ev)
                     {
-                        return;
+                        if shm_scratch.capacity() == 0 {
+                            shm_scratch = mailbox.take_spare_rgba();
+                        }
+                        if let Some(frame) =
+                            decode_frame_message(active_client, frame_msg, &mut shm_scratch)
+                        {
+                            match mailbox.push_frame(frame) {
+                                Some((recycled, should_repaint)) => {
+                                    shm_scratch = recycled;
+                                    if should_repaint {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                None => return,
+                            }
+                        }
                     }
                 }
                 Err(_) => {
@@ -375,9 +611,10 @@ fn run_watch_worker(
 
             if disconnected {
                 client = None;
+                shm_scratch = Vec::new();
                 let dead_id = active_session_id.take();
                 sessions = session::discover_sessions(&cfg.extra_bases);
-                if !emit(WorkerEvent::Sessions(sessions.clone())) {
+                if !emit_sessions(sessions.clone()) {
                     return;
                 }
                 if desired_session_id == dead_id
@@ -387,7 +624,7 @@ fn run_watch_worker(
                 {
                     desired_session_id = sessions.first().map(|s| s.state.session_id.clone());
                 }
-                if !emit(WorkerEvent::Disconnected) {
+                if !emit_event(WorkerEvent::Disconnected) {
                     return;
                 }
                 retry_after = Instant::now() + Duration::from_millis(200);
@@ -414,7 +651,7 @@ fn decode_frame_message(
     client: &mut WatchClient,
     msg: WatchMessage,
     shm_scratch: &mut Vec<u8>,
-) -> Option<WorkerEvent> {
+) -> Option<FramePayload> {
     match msg {
         WatchMessage::ShmFrame {
             width,
@@ -435,7 +672,7 @@ fn decode_frame_message(
                 && client.read_shm_frame(&shm_path, slot_offset, byte_len, shm_scratch)
             {
                 let rgba = std::mem::take(shm_scratch);
-                return Some(WorkerEvent::Frame {
+                return Some(FramePayload {
                     rgba,
                     width,
                     height,
@@ -467,7 +704,7 @@ fn decode_frame_message(
             let rgba_img = decoded.to_rgba8();
             let width = rgba_img.width();
             let height = rgba_img.height();
-            Some(WorkerEvent::Frame {
+            Some(FramePayload {
                 rgba: rgba_img.into_raw(),
                 width,
                 height,
@@ -492,7 +729,7 @@ enum ConnectionStatus {
 
 struct GuiWatchApp {
     cmd_tx: Sender<WorkerCmd>,
-    ev_rx: Receiver<WorkerEvent>,
+    mailbox: Arc<WatchMailbox>,
     worker: Option<JoinHandle<()>>,
 
     sessions: Vec<RegisteredSession>,
@@ -532,15 +769,17 @@ impl GuiWatchApp {
             fps: opts.fps,
             follow: opts.follow,
         };
-        let (cmd_tx, ev_rx, worker) = spawn_watch_worker(worker_cfg, cc.egui_ctx.clone());
-
         let now = Instant::now();
+        let mailbox = Arc::new(WatchMailbox::new(now));
+        let (cmd_tx, worker) =
+            spawn_watch_worker(worker_cfg, cc.egui_ctx.clone(), Arc::clone(&mailbox));
+
         let mut kinetic = KineticOverlay::new();
         kinetic.reset([640, 360]);
 
         Self {
             cmd_tx,
-            ev_rx,
+            mailbox,
             worker: Some(worker),
             sessions: Vec::new(),
             status: ConnectionStatus::Standby,
@@ -631,23 +870,28 @@ impl GuiWatchApp {
     }
 
     fn drain_worker_events(&mut self, ctx: &egui::Context, now: Instant) {
-        let mut pending_frame: Option<(Vec<u8>, u32, u32)> = None;
+        let occluded = ctx.input(|i| {
+            let vp = i.viewport();
+            vp.occluded == Some(true) || vp.minimized == Some(true)
+        });
+        let batch = self.mailbox.drain(now, occluded);
 
-        while let Ok(ev) = self.ev_rx.try_recv() {
-            match ev {
-                WorkerEvent::Sessions(list) => {
-                    self.sessions = list;
-                    if self.sessions.is_empty() {
-                        self.picker_cursor = 0;
-                    } else if let Some(idx) = self.active_session_idx() {
-                        self.picker_cursor = self.picker_cursor.min(self.sessions.len() - 1);
-                        if !self.show_picker {
-                            self.picker_cursor = idx;
-                        }
-                    } else {
-                        self.picker_cursor = self.picker_cursor.min(self.sessions.len() - 1);
-                    }
+        if let Some(list) = batch.sessions {
+            self.sessions = list;
+            if self.sessions.is_empty() {
+                self.picker_cursor = 0;
+            } else if let Some(idx) = self.active_session_idx() {
+                self.picker_cursor = self.picker_cursor.min(self.sessions.len() - 1);
+                if !self.show_picker {
+                    self.picker_cursor = idx;
                 }
+            } else {
+                self.picker_cursor = self.picker_cursor.min(self.sessions.len() - 1);
+            }
+        }
+
+        for ev in batch.events {
+            match ev {
                 WorkerEvent::Connecting { session_id } => {
                     if !matches!(self.status, ConnectionStatus::Connected(ref cur) if cur == &session_id)
                     {
@@ -767,37 +1011,6 @@ impl GuiWatchApp {
                         _ => {}
                     }
                 }
-                WorkerEvent::Frame {
-                    rgba,
-                    width,
-                    height,
-                    src_width,
-                    src_height,
-                    pointer,
-                    windows,
-                    renderer,
-                    changed_box,
-                } => {
-                    self.src_w = src_width.max(1);
-                    self.src_h = src_height.max(1);
-                    self.pointer = pointer;
-                    self.windows = windows;
-                    self.renderer = renderer;
-                    self.camera.set_desktop_size(self.src_w, self.src_h);
-                    self.kinetic.set_pointer(pointer[0], pointer[1], now);
-                    if let Some(bbox) = changed_box {
-                        self.kinetic.on_region(bbox, false, now);
-                        self.camera.focus_region(
-                            bbox[0] as f32,
-                            bbox[1] as f32,
-                            bbox[2] as f32,
-                            bbox[3] as f32,
-                            now,
-                        );
-                    }
-                    self.frame_times.push_back(now);
-                    pending_frame = Some((rgba, width, height));
-                }
                 WorkerEvent::Disconnected => {
                     self.status = ConnectionStatus::Standby;
                     self.texture = None;
@@ -807,19 +1020,49 @@ impl GuiWatchApp {
             }
         }
 
-        if let Some((rgba, w, h)) = pending_frame
-            && w > 0
-            && h > 0
-            && rgba.len() == w as usize * h as usize * 4
-        {
-            let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-            match self.texture {
-                Some(ref mut tex) => tex.set(image, TextureOptions::LINEAR),
-                None => {
-                    self.texture =
-                        Some(ctx.load_texture("unbox-live-frame", image, TextureOptions::LINEAR));
+        if let Some(frame) = batch.frame {
+            self.src_w = frame.src_width.max(1);
+            self.src_h = frame.src_height.max(1);
+            self.pointer = frame.pointer;
+            self.windows = frame.windows;
+            self.renderer = frame.renderer;
+            self.camera.set_desktop_size(self.src_w, self.src_h);
+            self.kinetic
+                .set_pointer(frame.pointer[0], frame.pointer[1], now);
+            if let Some(bbox) = frame.changed_box {
+                self.kinetic.on_region(bbox, false, now);
+                self.camera.focus_region(
+                    bbox[0] as f32,
+                    bbox[1] as f32,
+                    bbox[2] as f32,
+                    bbox[3] as f32,
+                    now,
+                );
+            }
+            if frame.width > 0
+                && frame.height > 0
+                && frame.rgba.len() == frame.width as usize * frame.height as usize * 4
+            {
+                if self.frame_times.len() >= 256 {
+                    self.frame_times.pop_front();
+                }
+                self.frame_times.push_back(now);
+                let image = ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.rgba,
+                );
+                match self.texture {
+                    Some(ref mut tex) => tex.set(image, TextureOptions::LINEAR),
+                    None => {
+                        self.texture = Some(ctx.load_texture(
+                            "unbox-live-frame",
+                            image,
+                            TextureOptions::LINEAR,
+                        ));
+                    }
                 }
             }
+            self.mailbox.recycle_rgba(frame.rgba);
         }
     }
 
@@ -1475,6 +1718,17 @@ impl eframe::App for GuiWatchApp {
     }
 
     fn on_exit(&mut self) {
+        self.mailbox.close();
+        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for GuiWatchApp {
+    fn drop(&mut self) {
+        self.mailbox.close();
         let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -1726,4 +1980,139 @@ pub fn run_gui_watch(opts: WatchOptions) -> Result<()> {
     )
     .map_err(|err| anyhow!("live preview GUI failed: {err}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_frame(buf: Vec<u8>, tag: u8) -> FramePayload {
+        let mut rgba = buf;
+        rgba.resize(1280 * 720 * 4, 0);
+        rgba[0] = tag;
+        FramePayload {
+            rgba,
+            width: 1280,
+            height: 720,
+            src_width: 1280,
+            src_height: 720,
+            pointer: [10, 20],
+            windows: 1,
+            renderer: "gles".into(),
+            changed_box: None,
+        }
+    }
+
+    #[test]
+    fn watch_mailbox_overwrites_frames_reuses_buffers_and_coalesces_repaints() {
+        let t0 = Instant::now();
+        let mailbox = WatchMailbox::new(t0);
+        let mut scratch = Vec::new();
+        let mut seen_ptrs = std::collections::HashSet::new();
+
+        // Simulate 300 stalled 1280x720 RGBA frames (~1.05 GiB if unbounded)
+        // arriving while the UI thread is not draining.
+        for i in 0u32..300 {
+            if scratch.capacity() == 0 {
+                scratch = mailbox.take_spare_rgba();
+            }
+            let frame = make_frame(std::mem::take(&mut scratch), (i & 0xFF) as u8);
+            seen_ptrs.insert(frame.rgba.as_ptr() as usize);
+            let (recycled, should_repaint) = mailbox.push_frame(frame).unwrap();
+            assert_eq!(should_repaint, i == 0, "repaint must coalesce while unread");
+            scratch = recycled;
+        }
+
+        // At most 2 backing allocations ever exist (active slot + worker scratch).
+        assert!(
+            seen_ptrs.len() <= 2,
+            "expected at most 2 reused frame buffers, saw {}",
+            seen_ptrs.len()
+        );
+
+        let batch = mailbox.drain(t0 + Duration::from_millis(50), false);
+        let frame = batch.frame.expect("latest frame present");
+        assert_eq!(frame.rgba[0], (299 & 0xFF) as u8);
+
+        // Recycling after UI upload lets the next push reuse the buffer and re-arms repaint.
+        let recycled_ptr = frame.rgba.as_ptr() as usize;
+        mailbox.recycle_rgba(frame.rgba);
+        let mut next_scratch = mailbox.take_spare_rgba();
+        assert_eq!(next_scratch.as_ptr() as usize, recycled_ptr);
+        let (_, should_repaint) = mailbox
+            .push_frame(make_frame(std::mem::take(&mut next_scratch), 42))
+            .unwrap();
+        assert!(should_repaint, "drain must re-arm repaint notifications");
+    }
+
+    #[test]
+    fn watch_mailbox_caps_events_and_clears_stale_frame_on_disconnect() {
+        let t0 = Instant::now();
+        let mailbox = WatchMailbox::new(t0);
+
+        assert_eq!(
+            mailbox.push_event(WorkerEvent::Connected {
+                session_id: "s-1".into(),
+                width: 1280,
+                height: 720,
+                renderer: "gles".into(),
+                windows: 1,
+                pointer: [0, 0],
+            }),
+            Some(true)
+        );
+        let _ = mailbox.push_frame(make_frame(Vec::new(), 7)).unwrap();
+
+        for seq in 1..=(MAX_QUEUED_EVENTS as u64 + 100) {
+            let _ = mailbox.push_event(WorkerEvent::AgentEvent {
+                event: AgentEvent {
+                    seq,
+                    ts_ms: seq * 10,
+                    event: AgentEventKind::Key {
+                        action: "tap".into(),
+                        label: "a".into(),
+                    },
+                },
+                pointer: [1, 2],
+                windows: 1,
+            });
+        }
+
+        // Lifecycle Connected event is preserved even after AgentEvent overflow.
+        let batch = mailbox.drain(t0 + Duration::from_millis(20), false);
+        assert_eq!(batch.events.len(), MAX_QUEUED_EVENTS);
+        assert!(matches!(
+            batch.events.front(),
+            Some(WorkerEvent::Connected { .. })
+        ));
+        assert!(batch.frame.is_some());
+
+        // Disconnect clears any pending frame from the dead session.
+        let _ = mailbox.push_frame(make_frame(Vec::new(), 9)).unwrap();
+        let _ = mailbox.push_event(WorkerEvent::Disconnected);
+        let batch2 = mailbox.drain(t0 + Duration::from_millis(40), false);
+        assert!(batch2.frame.is_none());
+        assert!(matches!(
+            batch2.events.back(),
+            Some(WorkerEvent::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn watch_mailbox_tracks_ui_stall_and_occlusion_state() {
+        let t0 = Instant::now();
+        let mailbox = WatchMailbox::new(t0);
+        assert!(!mailbox.is_ui_stalled(t0 + Duration::from_millis(100)));
+        assert!(mailbox.is_ui_stalled(t0 + UI_STALL_PAUSE_AFTER));
+
+        let t1 = t0 + Duration::from_secs(2);
+        let _ = mailbox.drain(t1, false);
+        assert!(!mailbox.is_ui_stalled(t1 + Duration::from_millis(10)));
+
+        let _ = mailbox.drain(t1 + Duration::from_millis(20), true);
+        assert!(mailbox.is_ui_stalled(t1 + Duration::from_millis(25)));
+
+        let _ = mailbox.drain(t1 + Duration::from_millis(30), false);
+        assert!(!mailbox.is_ui_stalled(t1 + Duration::from_millis(35)));
+    }
 }

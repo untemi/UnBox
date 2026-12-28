@@ -95,15 +95,22 @@ Host
   MCP/CLI RPCs. Local watchers opt into double-buffered host-only shared-memory
   streaming (`watch-fb-*.shm` mapped atomically via `unbox-sys::ShmWriter` /
   `ShmReader`, bypassing JPEG/base64 encode and decode completely, with JPEG
-  fallback for non-SHM subscribers) and skip full-frame diff scans unless
-  Skydive follow-cam is active. The live viewer (`crates/unbox/src/watch/`)
-  opens a GPU-accelerated `egui` (`eframe` + `wgpu` on Wayland/X11) native
-  Linux desktop window driven by a dedicated background I/O thread
-  (`unbox-watch-io`) so session discovery and stream connects never block the
-  UI, uploading SHM RGBA frames directly to a GPU texture with vector kinetic
-  overlays (`egui::Painter`), clickable session tabs/picker, a resizable
-  scrollable action ticker, and the toggleable spring follow-cam ("Skydive
-  mode").
+  fallback for non-SHM subscribers), skip full-frame diff scans unless Skydive
+  follow-cam is active, and automatically drop/unlink the SHM ring and scratch
+  buffers when the last watcher disconnects. The live viewer
+  (`crates/unbox/src/watch/`) opens a GPU-accelerated `egui` (`eframe` + `wgpu`
+  on Wayland/X11) native Linux desktop window driven by a dedicated background
+  I/O thread (`unbox-watch-io`) communicating over a bounded, drop-oldest shared
+  mailbox (`WatchMailbox`: single-slot latest-frame overwrite with 2 recycled
+  RGBA buffers, capped event queue, and coalesced repaint notifications) so
+  session discovery and stream connects never block the UI and Wayland
+  occluded/DPMS-off throttling can never queue unbounded frames. When the UI
+  stops rendering or is occluded, `unbox-watch-io` automatically sends
+  `WatchControl { paused: Some(true) }` to halt daemon readback and resumes
+  immediately on the next UI frame. The viewer uploads SHM RGBA frames directly
+  to a GPU texture with vector kinetic overlays (`egui::Painter`), clickable
+  session tabs/picker, a resizable scrollable action ticker, and the toggleable
+  spring follow-cam ("Skydive mode").
 - **Human-approved runtime access overlay**: `access.rs` validates runtime
   `session {action: "request_access"}` proposals against hard-blocked
   credential/system paths and canonicalizes symlinks before spawning
