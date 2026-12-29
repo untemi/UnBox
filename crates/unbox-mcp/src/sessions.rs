@@ -1,20 +1,23 @@
 //! Multi-session manager for `unbox-mcp`.
 //!
-//! Enables a single `unbox mcp` stdio process (for example when a host harness
-//! multiplexes multiple concurrent agent threads over one shared MCP server) to
-//! host multiple completely isolated UnBox sessions simultaneously without
-//! collisions, while remaining zero-config and backwards-compatible when only
-//! one session is active.
+//! Enforces strict capability-token isolation across both separate `unbox mcp`
+//! processes and multiplexed shared MCP servers:
+//! - A running UnBox daemon is never auto-adopted or overwritten by a new
+//!   agent or MCP process.
+//! - Display `name`s are purely cosmetic labels (for `unbox watch`) and never
+//!   act as lookup, attach, or replacement keys.
+//! - Callers can only target a session they started (or explicitly attach to an
+//!   existing running session by supplying its exact unguessable `session_id`).
+//! - Status and error responses never enumerate other callers' active sessions.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
 use unbox_compositor::session::{self, McpLease};
 use unbox_core::SessionState;
 
-/// Sanitize a user-supplied session label the same way `session::start_named`
-/// does so lookups and stored names always match.
+/// Sanitize a user-supplied session display label the same way
+/// `session::start_named` does.
 pub fn normalize_session_name(raw: Option<&str>) -> Option<String> {
     raw.and_then(|s| {
         let cleaned: String = s
@@ -40,6 +43,8 @@ pub fn parse_session_selector(args: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+use serde_json::Value;
+
 #[derive(Clone, Debug)]
 pub struct TargetSession {
     pub slot_id: Option<u64>,
@@ -62,40 +67,6 @@ pub enum StartPlan {
     },
 }
 
-#[derive(Clone, Debug)]
-pub struct SessionSummary {
-    pub session_id: Option<String>,
-    pub name: Option<String>,
-    pub base: PathBuf,
-    pub isolated: bool,
-    pub resolution: Option<String>,
-    pub starting: bool,
-}
-
-impl SessionSummary {
-    pub fn to_json(&self) -> Value {
-        let mut obj = json!({
-            "base": self.base.display().to_string(),
-            "isolated": self.isolated,
-        });
-        if let Some(map) = obj.as_object_mut() {
-            if let Some(ref id) = self.session_id {
-                map.insert("session_id".into(), json!(id));
-            }
-            if let Some(ref name) = self.name {
-                map.insert("name".into(), json!(name));
-            }
-            if let Some(ref res) = self.resolution {
-                map.insert("resolution".into(), json!(res));
-            }
-            if self.starting {
-                map.insert("starting".into(), json!(true));
-            }
-        }
-        obj
-    }
-}
-
 pub enum StatusPlan {
     Empty {
         root_base: PathBuf,
@@ -106,11 +77,10 @@ pub enum StatusPlan {
         active_sessions: usize,
     },
     Multiple {
-        summaries: Vec<SessionSummary>,
+        active_count: usize,
     },
     NotFound {
         selector: String,
-        summaries: Vec<SessionSummary>,
     },
 }
 
@@ -135,38 +105,10 @@ impl SessionSlot {
             op_lock: Arc::clone(&self.op_lock),
         }
     }
-
-    fn summary(&self) -> SessionSummary {
-        let loaded = session::load(&self.base).ok().flatten();
-        let (session_id, name, resolution) = match loaded {
-            Some(ref st) if session::is_alive(st) => (
-                Some(st.session_id.clone()),
-                st.name.clone().or_else(|| self.name.clone()),
-                Some(st.resolution.to_string()),
-            ),
-            _ => (self.session_id.clone(), self.name.clone(), None),
-        };
-        SessionSummary {
-            session_id,
-            name,
-            base: self.base.clone(),
-            isolated: self.isolated,
-            resolution,
-            starting: self.starting,
-        }
-    }
-
-    fn label(&self) -> String {
-        match (&self.name, &self.session_id) {
-            (Some(n), Some(id)) => format!("\"{n}\" ({id})"),
-            (Some(n), None) => format!("\"{n}\" (starting)"),
-            (None, Some(id)) => id.clone(),
-            (None, None) => self.base.display().to_string(),
-        }
-    }
 }
 
 struct Inner {
+    preferred_base: PathBuf,
     root_base: PathBuf,
     root_isolated: bool,
     root_lease: Option<McpLease>,
@@ -183,6 +125,7 @@ impl SessionManager {
     pub fn new(base: PathBuf) -> Self {
         Self {
             inner: Mutex::new(Inner {
+                preferred_base: base.clone(),
                 root_base: base,
                 root_isolated: false,
                 root_lease: None,
@@ -194,13 +137,14 @@ impl SessionManager {
     }
 
     /// Acquire the primary kernel `flock` lease for this MCP process so
-    /// separate `unbox mcp` OS processes automatically isolate from each other.
+    /// separate `unbox mcp` OS processes automatically isolate from each other
+    /// and never collide with an already-running daemon on `preferred_base`.
     pub fn acquire_root_lease(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.root_lease.is_some() {
             return;
         }
-        if let Ok(lease) = session::acquire_mcp_lease(&inner.root_base) {
+        if let Ok(lease) = session::acquire_mcp_lease(&inner.preferred_base) {
             inner.root_base = lease.base.clone();
             inner.root_isolated = lease.isolated;
             inner.root_lease = Some(lease);
@@ -220,30 +164,9 @@ impl SessionManager {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune_dead_locked(&mut inner);
 
-        // If `root_base` isn't tracked yet but has a live daemon started
-        // previously (e.g. before this MCP process connected), decide whether
-        // to adopt it or let `fresh: true` replace it.
-        if !has_root_slot(&inner.slots)
-            && let Ok(Some(ext)) = session::load(&inner.root_base)
-            && session::is_alive(&ext)
-        {
-            let should_adopt = if selector.is_some() {
-                true
-            } else if fresh && inner.slots.is_empty() {
-                // Single-agent `fresh: true` on startup should replace an
-                // abandoned daemon on root_base rather than spawning a second one.
-                false
-            } else {
-                true
-            };
-            if should_adopt {
-                adopt_root_locked(&mut inner, &ext);
-            }
-        }
-
-        // Case 1: explicit `session` selector provided.
+        // Case 1: explicit capability `session_id` provided.
         if let Some(sel) = selector {
-            if let Some(idx) = find_slot(&inner.slots, sel) {
+            if let Some(idx) = find_or_attach_exact_id_locked(&mut inner, sel) {
                 let target = inner.slots[idx].target();
                 if fresh {
                     let slot_id = inner.slots[idx].slot_id;
@@ -266,34 +189,12 @@ impl SessionManager {
                 });
             }
             return Err(format!(
-                "no_session: unknown session '{sel}' (active: {}); omit 'session' (and pass 'name' if desired) to start a new session",
-                describe_active(&inner.slots)
+                "no_session: unknown session '{sel}'; omit 'session' to start a new isolated session"
             ));
         }
 
-        // Case 2: matching named slot already exists in this MCP server.
-        if let Some(ref wanted_name) = clean_name
-            && let Some(idx) = find_slot_by_name(&inner.slots, wanted_name)
-        {
-            let target = inner.slots[idx].target();
-            if fresh {
-                let slot_id = inner.slots[idx].slot_id;
-                inner.slots[idx].starting = true;
-                return Ok(StartPlan::Start {
-                    target,
-                    slot_id,
-                    replace_existing: true,
-                    name: Some(wanted_name.clone()),
-                    is_new_slot: false,
-                });
-            }
-            return Ok(StartPlan::Attach {
-                target,
-                active_sessions: inner.slots.len(),
-            });
-        }
-
-        // Case 3: backwards-compatible single unnamed attach (`fresh: false`).
+        // Case 2: backwards-compatible single unnamed attach (`fresh: false`) to
+        // this MCP server's own sole session.
         if !fresh && clean_name.is_none() && inner.slots.len() == 1 {
             let target = inner.slots[0].target();
             return Ok(StartPlan::Attach {
@@ -302,9 +203,10 @@ impl SessionManager {
             });
         }
 
-        // Case 4: allocate a fresh slot (reuse root_base if free, otherwise
-        // lease a brand-new isolated sub-base so concurrent agents never collide).
-        if !has_root_slot(&inner.slots) {
+        // Case 3: always allocate a brand-new isolated slot. Never reuse a base
+        // that currently hosts a live daemon (including one left running by an
+        // earlier process), and never collide on display `name`.
+        if !has_root_slot(&inner.slots) && !session::has_live_session(&inner.root_base) {
             let slot_id = alloc_slot_id(&mut inner);
             let slot = SessionSlot {
                 slot_id,
@@ -322,13 +224,13 @@ impl SessionManager {
             Ok(StartPlan::Start {
                 target,
                 slot_id,
-                replace_existing: fresh,
+                replace_existing: false,
                 name: clean_name,
                 is_new_slot: true,
             })
         } else {
-            let lease =
-                session::acquire_isolated_mcp_lease(&inner.root_base).map_err(|e| e.to_string())?;
+            let lease = session::acquire_isolated_mcp_lease(&inner.preferred_base)
+                .map_err(|e| e.to_string())?;
             let slot_id = alloc_slot_id(&mut inner);
             let slot = SessionSlot {
                 slot_id,
@@ -346,7 +248,7 @@ impl SessionManager {
             Ok(StartPlan::Start {
                 target,
                 slot_id,
-                replace_existing: true,
+                replace_existing: false,
                 name: clean_name,
                 is_new_slot: true,
             })
@@ -354,7 +256,7 @@ impl SessionManager {
     }
 
     /// Record the outcome of a planned `start` operation. Returns the total
-    /// number of active sessions managed by this MCP process.
+    /// number of active sessions tracked by this MCP process.
     pub fn finish_start(
         &self,
         slot_id: u64,
@@ -388,58 +290,44 @@ impl SessionManager {
         session::reap_daemon_children();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune_dead_locked(&mut inner);
-        adopt_live_root_if_untracked(&mut inner);
 
         if let Some(sel) = selector {
-            if let Some(idx) = find_slot(&inner.slots, sel) {
+            if let Some(idx) = find_or_attach_exact_id_locked(&mut inner, sel) {
                 return Ok(inner.slots[idx].target());
             }
-            return Err(format!(
-                "no_session: unknown session '{sel}' (active: {})",
-                describe_active(&inner.slots)
-            ));
+            return Err(format!("no_session: unknown session '{sel}'"));
         }
 
         match inner.slots.len() {
-            0 => Ok(TargetSession {
-                slot_id: None,
-                base: inner.root_base.clone(),
-                isolated: inner.root_isolated,
-                op_lock: Arc::clone(&inner.root_op_lock),
-            }),
+            0 => Err(
+                "no_session: no active session; call session {action: \"start\"} first".into(),
+            ),
             1 => Ok(inner.slots[0].target()),
-            _ => Err(format!(
-                "invalid_args: multiple active sessions in this MCP server ({}); pass session: \"<session_id or name>\" to target yours",
-                describe_active(&inner.slots)
-            )),
+            _ => Err(
+                "invalid_args: multiple active sessions on this MCP server; pass the session_id returned by your session start".into(),
+            ),
         }
     }
 
     /// Resolve a target session for `session {action: "stop"}`.
-    /// Returns `Ok(None)` when an explicit `session` selector is already gone
-    /// (idempotent stop without touching other sessions).
+    /// Returns `Ok(None)` when no matching session is active (idempotent stop
+    /// without touching any other session).
     pub fn resolve_stop(&self, selector: Option<&str>) -> Result<Option<TargetSession>, String> {
         session::reap_daemon_children();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune_dead_locked(&mut inner);
-        adopt_live_root_if_untracked(&mut inner);
 
         if let Some(sel) = selector {
-            return Ok(find_slot(&inner.slots, sel).map(|idx| inner.slots[idx].target()));
+            return Ok(find_or_attach_exact_id_locked(&mut inner, sel)
+                .map(|idx| inner.slots[idx].target()));
         }
 
         match inner.slots.len() {
-            0 => Ok(Some(TargetSession {
-                slot_id: None,
-                base: inner.root_base.clone(),
-                isolated: inner.root_isolated,
-                op_lock: Arc::clone(&inner.root_op_lock),
-            })),
+            0 => Ok(None),
             1 => Ok(Some(inner.slots[0].target())),
-            _ => Err(format!(
-                "invalid_args: multiple active sessions in this MCP server ({}); pass session: \"<session_id or name>\" so you only stop your own session",
-                describe_active(&inner.slots)
-            )),
+            _ => Err(
+                "invalid_args: multiple active sessions on this MCP server; pass your session_id so you only stop your own session".into(),
+            ),
         }
     }
 
@@ -457,10 +345,9 @@ impl SessionManager {
         session::reap_daemon_children();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune_dead_locked(&mut inner);
-        adopt_live_root_if_untracked(&mut inner);
 
         if let Some(sel) = selector {
-            if let Some(idx) = find_slot(&inner.slots, sel) {
+            if let Some(idx) = find_or_attach_exact_id_locked(&mut inner, sel) {
                 return StatusPlan::Single {
                     target: inner.slots[idx].target(),
                     active_sessions: inner.slots.len(),
@@ -468,7 +355,6 @@ impl SessionManager {
             }
             return StatusPlan::NotFound {
                 selector: sel.to_string(),
-                summaries: inner.slots.iter().map(SessionSlot::summary).collect(),
             };
         }
 
@@ -481,8 +367,8 @@ impl SessionManager {
                 target: inner.slots[0].target(),
                 active_sessions: 1,
             },
-            _ => StatusPlan::Multiple {
-                summaries: inner.slots.iter().map(SessionSlot::summary).collect(),
+            count => StatusPlan::Multiple {
+                active_count: count,
             },
         }
     }
@@ -503,30 +389,6 @@ fn has_root_slot(slots: &[SessionSlot]) -> bool {
     slots.iter().any(|s| s.is_root)
 }
 
-fn adopt_root_locked(inner: &mut Inner, state: &SessionState) {
-    let slot_id = alloc_slot_id(inner);
-    inner.slots.push(SessionSlot {
-        slot_id,
-        base: inner.root_base.clone(),
-        isolated: inner.root_isolated,
-        is_root: true,
-        session_id: Some(state.session_id.clone()),
-        name: state.name.clone(),
-        starting: false,
-        _lease: None,
-        op_lock: Arc::clone(&inner.root_op_lock),
-    });
-}
-
-fn adopt_live_root_if_untracked(inner: &mut Inner) {
-    if !has_root_slot(&inner.slots)
-        && let Ok(Some(ext)) = session::load(&inner.root_base)
-        && session::is_alive(&ext)
-    {
-        adopt_root_locked(inner, &ext);
-    }
-}
-
 fn prune_dead_locked(inner: &mut Inner) {
     inner.slots.retain(|slot| {
         if slot.starting {
@@ -539,61 +401,34 @@ fn prune_dead_locked(inner: &mut Inner) {
     });
 }
 
-fn find_slot(slots: &[SessionSlot], selector: &str) -> Option<usize> {
-    // 1. Exact session_id match.
-    if let Some(idx) = slots
-        .iter()
-        .position(|s| s.session_id.as_deref() == Some(selector))
-    {
-        return Some(idx);
-    }
-    // 2. Exact name match.
-    if let Some(idx) = slots
-        .iter()
-        .position(|s| s.name.as_deref() == Some(selector))
-    {
-        return Some(idx);
-    }
-    // 3. Unique case-insensitive name match.
-    let mut matches = slots.iter().enumerate().filter(|(_, s)| {
-        s.name
-            .as_deref()
-            .is_some_and(|n| n.eq_ignore_ascii_case(selector))
-    });
-    let first = matches.next()?;
-    if matches.next().is_none() {
-        Some(first.0)
-    } else {
-        None
-    }
-}
-
-fn find_slot_by_name(slots: &[SessionSlot], name: &str) -> Option<usize> {
-    if let Some(idx) = slots.iter().position(|s| s.name.as_deref() == Some(name)) {
-        return Some(idx);
-    }
-    let mut matches = slots.iter().enumerate().filter(|(_, s)| {
-        s.name
-            .as_deref()
-            .is_some_and(|n| n.eq_ignore_ascii_case(name))
-    });
-    let first = matches.next()?;
-    if matches.next().is_none() {
-        Some(first.0)
-    } else {
-        None
-    }
-}
-
-fn describe_active(slots: &[SessionSlot]) -> String {
-    if slots.is_empty() {
-        return "none".to_string();
-    }
+fn find_slot_by_exact_id(slots: &[SessionSlot], selector: &str) -> Option<usize> {
     slots
         .iter()
-        .map(SessionSlot::label)
-        .collect::<Vec<_>>()
-        .join(", ")
+        .position(|s| s.session_id.as_deref() == Some(selector))
+}
+
+/// Find a tracked slot by exact `session_id`, or attach to a live external
+/// session across the host if (and only if) the caller presented its exact
+/// unguessable `session_id`.
+fn find_or_attach_exact_id_locked(inner: &mut Inner, selector: &str) -> Option<usize> {
+    if let Some(idx) = find_slot_by_exact_id(&inner.slots, selector) {
+        return Some(idx);
+    }
+    let extra = [inner.preferred_base.clone(), inner.root_base.clone()];
+    let reg = session::find_live_by_exact_id(selector, &extra)?;
+    let slot_id = alloc_slot_id(inner);
+    inner.slots.push(SessionSlot {
+        slot_id,
+        base: reg.state.paths.base.clone(),
+        isolated: true,
+        is_root: false,
+        session_id: Some(reg.state.session_id.clone()),
+        name: reg.state.name.clone(),
+        starting: false,
+        _lease: None,
+        op_lock: Arc::new(Mutex::new(())),
+    });
+    Some(inner.slots.len() - 1)
 }
 
 #[cfg(test)]
@@ -630,6 +465,9 @@ mod tests {
             .unwrap()
             .trim()
             .to_string();
+        let paths = SessionPaths::for_session(base, session_id);
+        fs::create_dir_all(&paths.work).unwrap();
+        fs::write(&paths.ctl_sock, b"").unwrap();
         let state = SessionState {
             session_id: session_id.to_string(),
             name: name.map(str::to_string),
@@ -638,7 +476,7 @@ mod tests {
             daemon_start: start,
             resolution: Resolution::DEFAULT,
             policy: SandboxPolicy::default(),
-            paths: SessionPaths::for_session(base, session_id),
+            paths,
         };
         fs::create_dir_all(base).unwrap();
         fs::write(
@@ -650,88 +488,117 @@ mod tests {
     }
 
     #[test]
-    fn shared_mcp_server_isolates_multiple_named_sessions_and_rejects_ambiguous_calls() {
+    fn shared_mcp_server_enforces_capability_session_ids_and_hides_siblings() {
         let root = temp_dir("unbox-multi-mcp");
         let mgr = SessionManager::new(root.clone());
         mgr.acquire_root_lease();
 
-        // Agent 1 starts session "fast-low" -> gets root_base.
-        let (slot1, base1) = match mgr.plan_start(None, Some("fast-low"), true).unwrap() {
+        // Agent 1 starts session with display label "browser" -> gets root_base.
+        let (slot1, base1) = match mgr.plan_start(None, Some("browser"), true).unwrap() {
             StartPlan::Start {
                 target, slot_id, ..
             } => (slot_id, target.base),
             StartPlan::Attach { .. } => panic!("expected Start for agent 1"),
         };
-        let st1 = write_live_fake_state(&base1, "s-aaa-1", Some("fast-low"));
+        let st1 = write_live_fake_state(&base1, "s-aaa-capability-1", Some("browser"));
         assert_eq!(mgr.finish_start(slot1, true, Some(&st1)), 1);
 
         // Single-session mode: omitting `session` routes cleanly to Agent 1.
         let resolved = mgr.resolve(None).unwrap();
         assert_eq!(resolved.base, base1);
 
-        // Agent 2 starts session "normal-low" with fresh=true -> MUST NOT touch Agent 1;
-        // gets a brand-new isolated sub-base!
-        let (slot2, base2, iso2) = match mgr.plan_start(None, Some("normal-low"), true).unwrap() {
+        // Agent 2 starts with the EXACT SAME display label "browser" -> MUST NOT
+        // attach to or replace Agent 1; gets a brand-new isolated sub-base!
+        let (slot2, base2, iso2) = match mgr.plan_start(None, Some("browser"), false).unwrap() {
             StartPlan::Start {
                 target, slot_id, ..
             } => (slot_id, target.base, target.isolated),
-            StartPlan::Attach { .. } => panic!("expected Start for agent 2"),
+            StartPlan::Attach { .. } => {
+                panic!("same display name must never attach to sibling session")
+            }
         };
         assert!(iso2);
         assert_ne!(base2, base1);
-        let st2 = write_live_fake_state(&base2, "s-bbb-2", Some("normal-low"));
+        let st2 = write_live_fake_state(&base2, "s-bbb-capability-2", Some("browser"));
         assert_eq!(mgr.finish_start(slot2, true, Some(&st2)), 2);
 
-        // Agent 3 starts session "normal-max" with fresh=true -> gets a 3rd distinct base!
-        let (slot3, base3, iso3) = match mgr.plan_start(None, Some("normal-max"), true).unwrap() {
-            StartPlan::Start {
-                target, slot_id, ..
-            } => (slot_id, target.base, target.isolated),
-            StartPlan::Attach { .. } => panic!("expected Start for agent 3"),
-        };
-        assert!(iso3);
-        assert_ne!(base3, base1);
-        assert_ne!(base3, base2);
-        let st3 = write_live_fake_state(&base3, "s-ccc-3", Some("normal-max"));
-        assert_eq!(mgr.finish_start(slot3, true, Some(&st3)), 3);
-
-        // Multi-session safety: omitting `session` MUST fail fast with an ambiguity error.
+        // Multi-session safety: omitting `session` MUST fail fast WITHOUT leaking
+        // any sibling session_id or display name.
         let ambig = mgr.resolve(None).unwrap_err();
         assert!(ambig.contains("multiple active sessions"), "got: {ambig}");
+        assert!(!ambig.contains("s-aaa-capability-1"));
+        assert!(!ambig.contains("s-bbb-capability-2"));
+        assert!(!ambig.contains("browser"));
+
         let ambig_stop = mgr.resolve_stop(None).unwrap_err();
         assert!(
             ambig_stop.contains("multiple active sessions"),
             "got: {ambig_stop}"
         );
+        assert!(!ambig_stop.contains("s-aaa-capability-1"));
 
-        // Explicit `session` by name OR session_id routes to the exact right base.
-        assert_eq!(mgr.resolve(Some("fast-low")).unwrap().base, base1);
-        assert_eq!(mgr.resolve(Some("s-bbb-2")).unwrap().base, base2);
-        assert_eq!(mgr.resolve(Some("NORMAL-MAX")).unwrap().base, base3);
+        // Display name is NOT an authorized selector; only exact session_id works.
+        assert!(mgr.resolve(Some("browser")).is_err());
+        assert_eq!(mgr.resolve(Some("s-aaa-capability-1")).unwrap().base, base1);
+        assert_eq!(mgr.resolve(Some("s-bbb-capability-2")).unwrap().base, base2);
 
-        // Status without selector reports all 3 sessions cleanly.
+        // Status without selector reports count only (no sibling IDs/names).
         match mgr.plan_status(None) {
-            StatusPlan::Multiple { summaries } => assert_eq!(summaries.len(), 3),
+            StatusPlan::Multiple { active_count } => assert_eq!(active_count, 2),
             _ => panic!("expected Multiple status"),
         }
 
-        // Stopping Agent 1 removes only slot 1; Agent 2 & 3 stay isolated.
-        let stop1 = mgr.resolve_stop(Some("fast-low")).unwrap().unwrap();
+        // Stopping Agent 1 by exact session_id removes only slot 1.
+        let stop1 = mgr
+            .resolve_stop(Some("s-aaa-capability-1"))
+            .unwrap()
+            .unwrap();
         assert_eq!(stop1.base, base1);
         let _ = fs::remove_file(base1.join("session.json"));
         mgr.remove_slot(stop1.slot_id);
-        assert_eq!(mgr.active_count(), 2);
-
-        // Stopping Agent 2 leaves only Agent 3 -> omitting `session` becomes unambiguous again!
-        let stop2 = mgr.resolve_stop(Some("s-bbb-2")).unwrap().unwrap();
-        let _ = fs::remove_file(base2.join("session.json"));
-        mgr.remove_slot(stop2.slot_id);
         assert_eq!(mgr.active_count(), 1);
-        assert_eq!(mgr.resolve(None).unwrap().base, base3);
+        assert_eq!(mgr.resolve(None).unwrap().base, base2);
 
-        // Idempotent stop on already-stopped session returns Ok(None) without touching Agent 3.
-        assert!(mgr.resolve_stop(Some("fast-low")).unwrap().is_none());
+        // Idempotent stop on already-stopped or unknown selector never touches Agent 2.
+        assert!(
+            mgr.resolve_stop(Some("s-aaa-capability-1"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(mgr.resolve_stop(Some("browser")).unwrap().is_none());
         assert_eq!(mgr.active_count(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_mcp_process_never_adopts_live_daemon_unless_exact_session_id_supplied() {
+        let root = temp_dir("unbox-no-adopt");
+        let existing = write_live_fake_state(&root, "s-dead-mcp-owner-1", Some("kept-open"));
+
+        // A brand-new MCP process starts against `root`, where `existing` is still
+        // running without an MCP owner lock.
+        let mgr = SessionManager::new(root.clone());
+        mgr.acquire_root_lease();
+
+        // Must NOT see, resolve, or stop the pre-existing session implicitly.
+        assert!(matches!(mgr.plan_status(None), StatusPlan::Empty { .. }));
+        assert!(mgr.resolve(None).is_err());
+        assert!(mgr.resolve_stop(None).unwrap().is_none());
+
+        // Starting a new session allocates an isolated base without clobbering `existing`.
+        let (slot1, base1) = match mgr.plan_start(None, None, false).unwrap() {
+            StartPlan::Start {
+                target, slot_id, ..
+            } => (slot_id, target.base),
+            StartPlan::Attach { .. } => panic!("must never auto-attach to external live daemon"),
+        };
+        assert_ne!(base1, root);
+        mgr.finish_start(slot1, true, None);
+
+        // Supplying the exact unguessable session_id explicitly attaches cleanly.
+        let attached = mgr.resolve(Some(&existing.session_id)).unwrap();
+        assert_eq!(attached.base, root);
 
         let _ = fs::remove_dir_all(&root);
     }

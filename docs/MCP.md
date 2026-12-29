@@ -22,9 +22,9 @@ concurrent isolated sessions over one shared MCP process).
 
 - Initial sandbox policy is declared only by the host user (`--ro`, `--cow`, `--rw`, `--allow-type-file`, `--net`, `--gpu`, `--no-gpu`, `--xwayland`, `--allow-32bit`, `--max-procs`, `--no-sandbox`). GPU passthrough (`/dev/dri` + GLES/dmabuf) is automatic when usable, falling back to Pixman CPU rendering.
 - No MCP tool can self-approve host mounts, enable networking, or disable sandboxing. `session {action: "request_access"}` opens a host-side always-on-top approval overlay (`unbox internal-prompt`) with a sensitive-path blocklist, 500ms arming cooldown, 60s auto-deny, and one-click `Safe COW` downgrade for `rw`.
-- Sessions detach cleanly and persist across callers until `session {action: "stop"}` or `unbox stop` (with exited daemon children reaped cleanly).
-- Concurrent MCP servers hold exclusive `flock` leases (`mcp-owner.lock`), and concurrent sessions on a shared MCP server automatically lease isolated sub-bases (`<base>/agents/mcp-<pid>[-N]`) with concurrent worker-thread dispatch.
-- Every tool accepts optional `session` (`session_id` or `name`); omitting it works with 0 or 1 active sessions and fails fast when 2+ sessions are live.
+- Sessions detach cleanly and persist across callers until stopped by the user (`unbox stop <session_id>`, `unbox watch` STOP button) or explicit `session {action: "stop"}` (with exited daemon children reaped cleanly).
+- Strict session isolation: each `session {action: "start"}` generates an unguessable 96-bit `session_id` on an isolated base and never adopts or overwrites another live daemon. Display `name`s are for `unbox watch` only (never lookup/attach keys). `status` and errors never enumerate sibling sessions.
+- Every tool accepts optional `session` (exact `session_id`); omitting it works only for a single session owned by this MCP process, fails fast when 2+ sessions are live, and allows explicit cross-process re-attach only when the exact `session_id` is supplied.
 
 ## Common Validation Rules
 
@@ -51,14 +51,14 @@ concurrent isolated sessions over one shared MCP process).
 
 ### `session`
 
-- **Args:** `session`; `action`: `status` (default), `start`, `stop`, `resize`, `request_access`; `width` (320 to 3840), `height` (240 to 2160), or `res` (`WIDTHxHEIGHT`); `name` (max 32 chars); `fresh` (false); `xwayland` (optional bool).
+- **Args:** `session` (exact `session_id`); `action`: `status` (default), `start`, `stop`, `resize`, `request_access`; `width` (320 to 3840), `height` (240 to 2160), or `res` (`WIDTHxHEIGHT`); `name` (display label for `unbox watch`, max 32 chars); `fresh` (false); `xwayland` (optional bool).
 - **`request_access` args:** `reason` (required), `net` (false), `mounts` (`[{source, mode?: "ro"|"cow"|"rw", target?}]`, max 8).
-- **Behavior:** `start` attaches unless `fresh: true` or a distinct `name` leases a new isolated base (returns `session_id`, `name`, `base`, `shots_dir`, `out_dir`, `in_dir`, `isolated`, `active_sessions`, and `xwayland`). `request_access` returns `approved`, `status` (`"approved"`, `"denied"`, `"timed_out"`, `"cancelled"`), and `decision`; grants apply on the next `exec`. `stop` is idempotent for named sessions.
+- **Behavior:** `start` creates a fresh isolated session (unless an exact `session_id` is passed to attach/restart), returning `session_id`, `stop_command` (`unbox stop <session_id>`), `name`, `base`, `shots_dir`, `out_dir`, `in_dir`, `isolated`, `active_sessions`, and `xwayland`. `request_access` returns `approved`, `status` (`"approved"`, `"denied"`, `"timed_out"`, `"cancelled"`), and `decision`; grants apply on the next `exec`. `stop` is idempotent for missing sessions.
 
 ### `exec`
 
-- **Args:** `command` (required); `background` (false); `timeout_ms` (30000, 100 to 300000); `cwd`; `wait_window_ms` (default 3000 if `background`, else 0; max 15000).
-- **Behavior:** Runs binaries or packaged Linux app IDs (Flatpak runs natively without nested `bwrap`). Background launches wait for the first non-blank frame and fail fast with stderr if the process exits non-zero before opening a window.
+- **Args:** `command` (required); `background` (false); `timeout_ms` (30000, 100 to 300000); `cwd`; `wait_window_ms` (default 10000 if `background`, else 0; max 15000); `maximize` (default `true` if `background`); `after` (`none`, `changed_crop`, `full`, `thumbnail`); `grid` (0, 0 to 1000).
+- **Behavior:** Runs binaries or packaged Linux app IDs (Flatpak runs natively without nested `bwrap`). Background launches wait up to `wait_window_ms` for the first non-blank painted frame, auto-maximize the new window when `maximize: true`, attach optional `after` + `grid` captures, and fail fast with stderr (plus a generic nested-sandbox hint when applicable) if the process exits non-zero before opening a window.
 
 ### `windows`
 
@@ -108,7 +108,7 @@ concurrent isolated sessions over one shared MCP process).
 - **Behavior:**
   - `stable` waits for commits to stop for `quiet_ms` (waiting briefly for an initial post-input commit when called right after input) and reports `commits_seen` and `frame_age_ms`.
   - `change` supports `min_change_pct` (`4/255` noise tolerance, 100ms diff throttle on video streams) and reports last/peak observed `%` on timeout.
-  - `since_last_shot: true` diffs against the raw framebuffer from the last `screenshot` or `after` capture returned to the agent (falling back to current frame if none matches), reporting `baseline: "last_shot"|"now"` and resolving immediately with `already_changed: true` if a fast loading screen finished before `wait` started.
+  - `since_last_shot` (optional bool, `change` only): when omitted, automatically diffs against the last `screenshot`/`after` capture if no input occurred since (otherwise diffs against `now`). Pass `true`/`false` to override explicitly; reports `baseline: "last_shot"|"now"` and `already_changed: true` when an earlier transition already finished.
   - Optional `after` and `grid` attach a settled capture on both success and `timed_out:`.
 
 ### `clipboard`

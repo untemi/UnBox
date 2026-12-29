@@ -458,6 +458,7 @@ pub struct UnboxCompositor {
     pub last_shot_dims: (u32, u32),
     pub last_shot_origin: [i32; 2],
     pub last_observed_frame: Option<ObservedFrame>,
+    pub input_since_last_shot: bool,
     pub frame_gen: u64,
     pub last_commit_at: Instant,
     pub last_input_at: Option<Instant>,
@@ -609,6 +610,7 @@ impl UnboxCompositor {
             last_shot_dims: (0, 0),
             last_shot_origin: [0, 0],
             last_observed_frame: None,
+            input_since_last_shot: false,
             frame_gen: 1,
             last_commit_at: Instant::now(),
             last_input_at: None,
@@ -818,6 +820,7 @@ impl UnboxCompositor {
             height,
             rgba: rgba.to_vec(),
         });
+        self.input_since_last_shot = false;
     }
 
     pub fn pointer_constraint_kind(&self) -> Option<&'static str> {
@@ -1010,6 +1013,7 @@ impl UnboxCompositor {
     pub fn mark_input(&mut self) {
         self.last_input_at = Some(Instant::now());
         self.last_input_frame_gen = self.frame_gen;
+        self.input_since_last_shot = true;
     }
 
     pub fn frame_age_ms(&self) -> u64 {

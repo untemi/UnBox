@@ -173,23 +173,16 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
                 "base": root_base.display().to_string(),
                 "isolated": root_isolated,
                 "policy": ctx.default_policy,
-                "sessions": [],
             }))),
-            StatusPlan::NotFound {
-                selector,
-                summaries,
-            } => Ok(ToolOutput::ok(json!({
+            StatusPlan::NotFound { selector } => Ok(ToolOutput::ok(json!({
                 "running": false,
                 "session": selector,
-                "active_count": summaries.len(),
-                "sessions": summaries.iter().map(|s| s.to_json()).collect::<Vec<_>>(),
             }))),
-            StatusPlan::Multiple { summaries } => Ok(ToolOutput::ok(json!({
+            StatusPlan::Multiple { active_count } => Ok(ToolOutput::ok(json!({
                 "running": true,
                 "multiple": true,
-                "active_count": summaries.len(),
-                "sessions": summaries.iter().map(|s| s.to_json()).collect::<Vec<_>>(),
-                "hint": "Pass session: \"<session_id or name>\" on every tool call when multiple sessions are active.",
+                "active_count": active_count,
+                "hint": "Pass the session_id returned by your session start on every tool call.",
             }))),
             StatusPlan::Single {
                 target,
@@ -206,6 +199,10 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
                             obj.insert("base".into(), json!(target.base.display().to_string()));
                             obj.insert("isolated".into(), json!(target.isolated));
                             obj.insert("active_sessions".into(), json!(active_sessions));
+                            obj.insert(
+                                "stop_command".into(),
+                                json!(format!("unbox stop {}", state.session_id)),
+                            );
                         }
                         Ok(out)
                     }
@@ -235,8 +232,14 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
                     let mut out = send_daemon(&target.base, &DaemonRequest::Status)?;
                     if let Some(obj) = out.text.as_object_mut() {
                         obj.insert("attached".into(), json!(true));
-                        if let Some(ref name) = state.as_ref().and_then(|s| s.name.clone()) {
-                            obj.insert("name".into(), json!(name));
+                        if let Some(ref st) = state {
+                            if let Some(ref name) = st.name {
+                                obj.insert("name".into(), json!(name));
+                            }
+                            obj.insert(
+                                "stop_command".into(),
+                                json!(format!("unbox stop {}", st.session_id)),
+                            );
                         }
                         obj.insert("base".into(), json!(target.base.display().to_string()));
                         obj.insert("isolated".into(), json!(target.isolated));
@@ -244,7 +247,7 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
                         if active_sessions > 1 {
                             obj.insert(
                                 "multi_session_hint".into(),
-                                json!("Multiple sessions are active on this MCP server; pass session: \"<session_id or name>\" on every subsequent tool call."),
+                                json!("Multiple sessions are active on this MCP server; pass session: \"<session_id>\" on every subsequent tool call."),
                             );
                         }
                     }
@@ -290,13 +293,17 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
                             if let Some(ref n) = state.name {
                                 obj.insert("name".into(), json!(n));
                             }
+                            obj.insert(
+                                "stop_command".into(),
+                                json!(format!("unbox stop {}", state.session_id)),
+                            );
                             obj.insert("base".into(), json!(target.base.display().to_string()));
                             obj.insert("isolated".into(), json!(target.isolated));
                             obj.insert("active_sessions".into(), json!(active_sessions));
                             if active_sessions > 1 {
                                 obj.insert(
                                     "multi_session_hint".into(),
-                                    json!("Multiple sessions are active on this MCP server; pass session: \"<session_id or name>\" on every subsequent tool call."),
+                                    json!("Multiple sessions are active on this MCP server; pass session: \"<session_id>\" on every subsequent tool call."),
                                 );
                             }
                         }
@@ -309,6 +316,7 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
                         "isolated": target.isolated,
                         "active_sessions": active_sessions,
                         "session_id": state.session_id,
+                        "stop_command": format!("unbox stop {}", state.session_id),
                         "shots_dir": state.paths.shots.display().to_string(),
                         "out_dir": state.paths.out.display().to_string(),
                         "in_dir": state.paths.input.display().to_string(),
@@ -324,7 +332,7 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
                         if active_sessions > 1 {
                             obj.insert(
                                 "multi_session_hint".into(),
-                                json!("Multiple sessions are active on this MCP server; pass session: \"<session_id or name>\" on every subsequent tool call."),
+                                json!("Multiple sessions are active on this MCP server; pass session: \"<session_id>\" on every subsequent tool call."),
                             );
                         }
                     }
@@ -368,6 +376,9 @@ fn build_exec_request(args: &Value) -> Result<DaemonRequest, String> {
             "timeout_ms",
             "cwd",
             "wait_window_ms",
+            "maximize",
+            "after",
+            "grid",
         ],
     )?;
     let command = args
@@ -376,14 +387,20 @@ fn build_exec_request(args: &Value) -> Result<DaemonRequest, String> {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "invalid_args: command is required".to_string())?
         .to_string();
-    let background = args
-        .get("background")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let background = opt_bool(args, "background")?.unwrap_or(false);
     let timeout_ms = opt_u64_range(args, "timeout_ms", 100, 300_000)?.unwrap_or(30_000);
     let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_string);
     let wait_window_ms = opt_u64_range(args, "wait_window_ms", 0, 15_000)?
-        .unwrap_or(if background { 3_000 } else { 0 });
+        .unwrap_or(if background { 10_000 } else { 0 });
+    let maximize = opt_bool(args, "maximize")?.unwrap_or(background);
+    let after = parse_after(args.get("after"))?;
+    if after == AfterAction::RegionCrop {
+        return Err(
+            "invalid_args: exec does not support after='region_crop' (use 'thumbnail', 'full', or 'changed_crop')"
+                .into(),
+        );
+    }
+    let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
 
     Ok(DaemonRequest::Exec {
         command,
@@ -391,6 +408,9 @@ fn build_exec_request(args: &Value) -> Result<DaemonRequest, String> {
         timeout_ms,
         cwd,
         wait_window_ms,
+        maximize,
+        after,
+        grid,
     })
 }
 
@@ -915,8 +935,8 @@ fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
     if min_change_pct.is_some() && kind != WaitKind::Change {
         return Err("invalid_args: min_change_pct is only supported with kind='change'".into());
     }
-    let since_last_shot = opt_bool(args, "since_last_shot")?.unwrap_or(false);
-    if since_last_shot && kind != WaitKind::Change {
+    let since_last_shot = opt_bool(args, "since_last_shot")?;
+    if since_last_shot.is_some() && kind != WaitKind::Change {
         return Err("invalid_args: since_last_shot is only supported with kind='change'".into());
     }
     let crop_pad = opt_u64_range(args, "crop_pad", 0, 200)?.unwrap_or(24) as u32;
@@ -2554,7 +2574,7 @@ mod tests {
             } => {
                 assert_eq!(kind, WaitKind::Change);
                 assert_eq!(min_change_pct, Some(12.5));
-                assert!(since_last_shot);
+                assert_eq!(since_last_shot, Some(true));
                 assert_eq!(timeout_ms, 300_000);
                 assert_eq!(after, AfterAction::RegionCrop);
             }
@@ -2569,6 +2589,33 @@ mod tests {
         assert!(build_wait_request(&json!({"kind": "change", "since_last_shot": "yes"})).is_err());
         assert!(build_wait_request(&json!({"kind": "change", "min_change_pct": -1.0})).is_err());
         assert!(build_wait_request(&json!({"kind": "change", "min_change_pct": 101.0})).is_err());
+
+        // Exec defaults for background GUI launches: 10s wait, auto-maximize, optional after+grid.
+        match build_exec_request(&json!({
+            "command": "demo-app",
+            "background": true,
+            "after": "thumbnail",
+            "grid": 100
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Exec {
+                background,
+                wait_window_ms,
+                maximize,
+                after,
+                grid,
+                ..
+            } => {
+                assert!(background);
+                assert_eq!(wait_window_ms, 10_000);
+                assert!(maximize);
+                assert_eq!(after, AfterAction::Thumbnail);
+                assert_eq!(grid, 100);
+            }
+            other => panic!("expected Exec request, got {other:?}"),
+        }
+        assert!(build_exec_request(&json!({"command": "demo", "after": "region_crop"})).is_err());
     }
 
     #[test]

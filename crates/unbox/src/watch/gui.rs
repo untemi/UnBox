@@ -54,6 +54,7 @@ const ACCENT_CYAN: Color32 = Color32::from_rgb(0, 245, 212);
 const ACCENT_SKY: Color32 = Color32::from_rgb(56, 189, 248);
 const ACCENT_VIOLET: Color32 = Color32::from_rgb(192, 132, 252);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+const ACCENT_RED: Color32 = Color32::from_rgb(248, 113, 113);
 
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(248, 250, 252);
 const TEXT_BODY: Color32 = Color32::from_rgb(203, 213, 225);
@@ -73,6 +74,7 @@ const UI_STALL_PAUSE_AFTER: Duration = Duration::from_millis(750);
 
 enum WorkerCmd {
     SelectSession(String),
+    StopSession { session_id: String, base: PathBuf },
     SetFollow(bool),
     SetPaused(bool),
     Shutdown,
@@ -369,6 +371,29 @@ fn run_watch_worker(
                         retry_after = Instant::now();
                     }
                 }
+                WorkerCmd::StopSession { session_id, base } => {
+                    let was_active = active_session_id.as_deref() == Some(session_id.as_str())
+                        || desired_session_id.as_deref() == Some(session_id.as_str());
+                    if was_active {
+                        client = None;
+                        active_session_id = None;
+                        desired_session_id = None;
+                        paused = false;
+                        if !emit_event(WorkerEvent::Disconnected) {
+                            return;
+                        }
+                    }
+                    let _ = session::stop(&base);
+                    sessions = session::discover_sessions(&cfg.extra_bases);
+                    last_discovery = Instant::now();
+                    if !emit_sessions(sessions.clone()) {
+                        return;
+                    }
+                    if was_active && let Some(next) = sessions.first() {
+                        desired_session_id = Some(next.state.session_id.clone());
+                        retry_after = Instant::now();
+                    }
+                }
                 WorkerCmd::SetFollow(enabled) => {
                     follow_enabled = enabled;
                     if let Some(ref mut c) = client {
@@ -639,6 +664,23 @@ fn run_watch_worker(
                         paused = false;
                         retry_after = Instant::now();
                     }
+                    WorkerCmd::StopSession { session_id, base } => {
+                        if desired_session_id.as_deref() == Some(session_id.as_str()) {
+                            desired_session_id = None;
+                        }
+                        let _ = session::stop(&base);
+                        sessions = session::discover_sessions(&cfg.extra_bases);
+                        last_discovery = Instant::now();
+                        if !emit_sessions(sessions.clone()) {
+                            return;
+                        }
+                        if desired_session_id.is_none()
+                            && let Some(next) = sessions.first()
+                        {
+                            desired_session_id = Some(next.state.session_id.clone());
+                            retry_after = Instant::now();
+                        }
+                    }
                     WorkerCmd::SetFollow(enabled) => follow_enabled = enabled,
                     WorkerCmd::SetPaused(p) => paused = p,
                 }
@@ -856,6 +898,24 @@ impl GuiWatchApp {
         self.frame_times.clear();
         self.status = ConnectionStatus::Connecting(target_id.clone());
         let _ = self.cmd_tx.send(WorkerCmd::SelectSession(target_id));
+    }
+
+    fn stop_session_by_idx(&mut self, idx: usize) {
+        let Some(reg) = self.sessions.get(idx) else {
+            return;
+        };
+        let session_id = reg.state.session_id.clone();
+        let base = reg.state.paths.base.clone();
+        if self.active_session_id() == Some(session_id.as_str()) {
+            self.status = ConnectionStatus::Standby;
+            self.texture = None;
+            self.ticker.clear();
+            self.frame_times.clear();
+            self.paused = false;
+        }
+        let _ = self
+            .cmd_tx
+            .send(WorkerCmd::StopSession { session_id, base });
     }
 
     fn toggle_follow(&mut self, now: Instant) {
@@ -1285,6 +1345,14 @@ impl GuiWatchApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
+                        if let Some(idx) = active_idx
+                            && toggle_pill(ui, "STOP", true, ACCENT_RED)
+                                .on_hover_text("Stop active UnBox session (closes sandbox & apps)")
+                                .clicked()
+                        {
+                            self.stop_session_by_idx(idx);
+                        }
+
                         let sessions_lbl = format!("SESSIONS({})", self.sessions.len());
                         if toggle_pill(ui, &sessions_lbl, self.show_picker, ACCENT_SKY)
                             .on_hover_text("Open session picker [l]")
@@ -1525,6 +1593,7 @@ impl GuiWatchApp {
 
         let active_idx = self.active_session_idx();
         let mut chosen_idx: Option<usize> = None;
+        let mut stop_idx: Option<usize> = None;
         let mut close_requested = false;
 
         let modal_w = (ctx.content_rect().width() - 80.0).clamp(480.0, 960.0);
@@ -1583,7 +1652,30 @@ impl GuiWatchApp {
                                 let full_base = reg.state.paths.base.display().to_string();
 
                                 let desired = vec2(ui.available_width(), 28.0);
-                                let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+                                let mut row_stopped = false;
+                                let (rect, resp) = ui
+                                    .horizontal(|ui| {
+                                        let stop_w = 56.0;
+                                        let row_w = (desired.x - stop_w - 6.0).max(120.0);
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            vec2(row_w, desired.y),
+                                            Sense::click(),
+                                        );
+                                        if toggle_pill(ui, "STOP", true, ACCENT_RED)
+                                            .on_hover_text(format!(
+                                                "Stop session {}",
+                                                reg.state.display_name()
+                                            ))
+                                            .clicked()
+                                        {
+                                            row_stopped = true;
+                                        }
+                                        (rect, resp)
+                                    })
+                                    .inner;
+                                if row_stopped {
+                                    stop_idx = Some(i);
+                                }
                                 let row_painter = ui.painter().with_clip_rect(rect);
                                 let bg = if is_sel {
                                     BG_ROW_SELECTED
@@ -1668,7 +1760,9 @@ impl GuiWatchApp {
                 );
             });
 
-        if let Some(idx) = chosen_idx {
+        if let Some(idx) = stop_idx {
+            self.stop_session_by_idx(idx);
+        } else if let Some(idx) = chosen_idx {
             self.select_session_by_idx(idx);
         } else if close_requested || response.should_close() {
             self.show_picker = false;

@@ -15,8 +15,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "batch",
 ];
 
-const SESSION_PROP_DESC: &str =
-    "Session id or name from session start (required when multiple sessions are active).";
+const SESSION_PROP_DESC: &str = "Exact session_id from session start (required when multiple sessions are active or attaching across processes).";
 
 pub fn list_tools() -> Vec<Value> {
     vec![
@@ -35,8 +34,8 @@ pub fn list_tools() -> Vec<Value> {
                     "width": { "type": "integer", "minimum": 320, "maximum": 3840 },
                     "height": { "type": "integer", "minimum": 240, "maximum": 2160 },
                     "res": { "type": "string", "description": "WIDTHxHEIGHT shorthand (e.g. '1280x720'); overridden by width/height." },
-                    "name": { "type": "string", "description": "Session label (max 32 chars)." },
-                    "fresh": { "type": "boolean", "default": false, "description": "Start a clean desktop without attaching to an existing session." },
+                    "name": { "type": "string", "description": "Display label for unbox watch (max 32 chars; not an auth selector)." },
+                    "fresh": { "type": "boolean", "default": false, "description": "Start a clean desktop (with session_id, restarts that session)." },
                     "xwayland": { "type": "boolean", "description": "Start an isolated headless Xwayland + X11 WM for X11-only apps." },
                     "reason": { "type": "string", "description": "Required for request_access: reason shown to the human." },
                     "net": { "type": "boolean", "default": false, "description": "For request_access: request outbound network." },
@@ -59,7 +58,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "exec",
-            "description": "Run a shell command or launch a GUI app inside the sandbox. Set background=true for GUI apps (waits for first non-blank frame when wait_window_ms > 0).",
+            "description": "Run a shell command or launch a GUI app inside the sandbox. Set background=true for GUI apps (waits up to 10s for first painted frame, auto-maximizes by default, and supports fused after capture).",
             "inputSchema": {
                 "type": "object",
                 "required": ["command"],
@@ -69,7 +68,10 @@ pub fn list_tools() -> Vec<Value> {
                     "background": { "type": "boolean", "default": false },
                     "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000, "default": 30000 },
                     "cwd": { "type": "string" },
-                    "wait_window_ms": { "type": "integer", "minimum": 0, "maximum": 15000 }
+                    "wait_window_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "description": "Wait up to N ms for a new painted window (default 10000 when background=true, else 0)." },
+                    "maximize": { "type": "boolean", "description": "Auto-maximize newly opened window (default true when background=true)." },
+                    "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none", "description": "Attach settled post-launch JPEG capture." },
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Screen-aligned grid spacing (px) on after capture." }
                 }
             }
         }),
@@ -274,7 +276,7 @@ pub fn list_tools() -> Vec<Value> {
                     "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 300000, "default": 5000 },
                     "quiet_ms": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 300 },
                     "min_change_pct": { "type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "For kind='change': minimum % pixels differing (>4/255, relative to region)." },
-                    "since_last_shot": { "type": "boolean", "default": false, "description": "For kind='change': diff against the last screenshot/after capture instead of now (resolves immediately with already_changed=true if transition already finished)." },
+                    "since_last_shot": { "type": "boolean", "description": "For kind='change': diff against the last screenshot/after capture instead of now (auto-enabled when no input occurred since the last capture; pass false to force diffing against now)." },
                     "after": { "type": "string", "enum": ["none", "changed_crop", "region_crop", "full", "thumbnail"], "default": "none", "description": "Attach settled post-wait JPEG (also saved/attached on timed_out:)." },
                     "crop_pad": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24 },
                     "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0 }

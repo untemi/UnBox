@@ -29,6 +29,12 @@ use crate::capture;
 use crate::keys;
 use crate::state::{ShotCacheKey, UnboxCompositor, new_client_data};
 
+const POINTER_LOCK_HINT: &str = "Pointer is locked (cursor overlay hidden). Use click with relative dx/dy (large moves auto-step), omit coords on click to click in place, and pass grid: 100 to gauge deltas.";
+
+fn pointer_lock_hint_for(constraint: Option<&str>) -> Option<&'static str> {
+    (constraint == Some("locked")).then_some(POINTER_LOCK_HINT)
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DaemonConfig {
     pub session_id: String,
@@ -863,6 +869,8 @@ fn dispatch_rpc_inner(
                     unchanged,
                     pointer: reported_pointer,
                     pointer_constraint: pointer_constraint.map(str::to_string),
+                    pointer_lock_hint: pointer_lock_hint_for(pointer_constraint)
+                        .map(str::to_string),
                     frame_age_ms: Some(state.frame_age_ms()),
                     path: None,
                     samples,
@@ -1008,6 +1016,7 @@ fn dispatch_rpc_inner(
                 unchanged,
                 pointer: reported_pointer,
                 pointer_constraint: pointer_constraint.map(str::to_string),
+                pointer_lock_hint: pointer_lock_hint_for(pointer_constraint).map(str::to_string),
                 frame_age_ms: Some(state.frame_age_ms()),
                 path: saved,
                 samples,
@@ -1188,12 +1197,18 @@ fn dispatch_rpc_inner(
             timeout_ms,
             cwd,
             wait_window_ms,
+            maximize,
+            after,
+            grid,
         } => handle_exec(
             command,
             background,
             timeout_ms,
             cwd,
             wait_window_ms,
+            maximize,
+            after,
+            grid,
             config,
             display,
             wl_listener,
@@ -2972,6 +2987,9 @@ fn attach_after_capture(
         }
         if let Some(c) = pointer_constraint {
             obj.insert("pointer_constraint".into(), json!(c));
+            if let Some(hint) = pointer_lock_hint_for(pointer_constraint) {
+                obj.insert("pointer_lock_hint".into(), json!(hint));
+            }
         }
         obj.insert("frame_age_ms".into(), json!(state.frame_age_ms()));
         obj.insert("shot_width".into(), json!(encoded.width));
@@ -3931,12 +3949,21 @@ fn handle_exec(
     timeout_ms: u64,
     cwd: Option<String>,
     wait_window_ms: u64,
+    maximize: bool,
+    after: AfterAction,
+    grid: u32,
     config: &DaemonConfig,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
+    if after == AfterAction::RegionCrop {
+        return err_resp(Error::InvalidArgument(
+            "exec does not support after='region_crop' (use 'thumbnail', 'full', or 'changed_crop')"
+                .into(),
+        ));
+    }
     let exe = match unbox_sandbox::ns::current_exe_path() {
         Ok(p) => p,
         Err(err) => return err_resp(Error::Protocol(format!("current_exe failed: {err}"))),
@@ -4006,6 +4033,10 @@ fn handle_exec(
                 pump_wayland(display, wl_listener, state, last_frame_tick);
                 let wins = state.list_windows();
                 if let Some(new_win) = wins.into_iter().find(|w| !existing_ids.contains(&w.id)) {
+                    let maximized = maximize && state.maximize_window_by_id(new_win.id).is_ok();
+                    if maximized {
+                        pump_wayland(display, wl_listener, state, last_frame_tick);
+                    }
                     // Wait within the remaining budget (up to 4s after window creation)
                     // until the window commits a non-zero, non-uniform painted frame so
                     // the caller's first screenshot is not an uninitialized blank surface.
@@ -4056,9 +4087,22 @@ fn handle_exec(
                     let updated = state
                         .resolve_window(Some(new_win.id), None)
                         .unwrap_or(new_win);
-                    return DaemonResponse::Ok {
-                        data: json!({"ok": true, "pid": pid, "background": true, "window": updated}),
-                    };
+                    let mut data = json!({
+                        "ok": true,
+                        "pid": pid,
+                        "background": true,
+                        "window": updated,
+                    });
+                    if maximized && let Some(obj) = data.as_object_mut() {
+                        obj.insert("maximized".into(), json!(true));
+                    }
+                    if after != AfterAction::None {
+                        flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+                        return attach_after_capture(
+                            data, after, None, None, true, 24, grid, config, state,
+                        );
+                    }
+                    return DaemonResponse::Ok { data };
                 }
                 // Check if the spawned process already terminated before opening a window.
                 if !exited_zero
@@ -4146,14 +4190,23 @@ fn handle_exec(
                     obj.insert("hint".into(), json!(hint.trim()));
                 }
             }
+            if after != AfterAction::None {
+                flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+                return attach_after_capture(
+                    data, after, None, None, true, 24, grid, config, state,
+                );
+            }
             return DaemonResponse::Ok { data };
         } else if let Some(ref p) = err_path {
             let _ = fs::remove_file(p);
         }
 
-        return DaemonResponse::Ok {
-            data: json!({"ok": true, "pid": pid, "background": true}),
-        };
+        let data = json!({"ok": true, "pid": pid, "background": true});
+        if after != AfterAction::None {
+            flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+            return attach_after_capture(data, after, None, None, true, 24, grid, config, state);
+        }
+        return DaemonResponse::Ok { data };
     }
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -4355,7 +4408,7 @@ fn handle_wait(
     quiet_ms: u64,
     ms: u64,
     min_change_pct: Option<f64>,
-    since_last_shot: bool,
+    since_last_shot: Option<bool>,
     after: AfterAction,
     crop_pad: u32,
     grid: u32,
@@ -4390,7 +4443,7 @@ fn handle_wait(
             ));
         }
     }
-    if since_last_shot && kind != WaitKind::Change {
+    if since_last_shot.is_some() && kind != WaitKind::Change {
         return err_resp(Error::InvalidArgument(
             "since_last_shot is only supported with kind='change'".into(),
         ));
@@ -4594,7 +4647,8 @@ fn handle_wait(
             };
             let threshold = min_change_pct.unwrap_or(0.0);
             let channel_tol = if threshold > 0.0 { CHANGE_NOISE_TOL } else { 0 };
-            let (base_rgba, base_w, base_h, used_last_shot) = if since_last_shot {
+            let want_last_shot = since_last_shot.unwrap_or(!state.input_since_last_shot);
+            let (base_rgba, base_w, base_h, used_last_shot) = if want_last_shot {
                 let from_last = state
                     .last_observed_frame
                     .as_ref()
@@ -4649,7 +4703,9 @@ fn handle_wait(
                                 "changed_pct": 100.0,
                                 "elapsed_ms": start.elapsed().as_millis() as u64,
                             });
-                            if since_last_shot && let Some(obj) = resp.as_object_mut() {
+                            if (since_last_shot.is_some() || used_last_shot)
+                                && let Some(obj) = resp.as_object_mut()
+                            {
                                 obj.insert(
                                     "baseline".into(),
                                     json!(if used_last_shot { "last_shot" } else { "now" }),
@@ -4685,7 +4741,9 @@ fn handle_wait(
                                 "changed_pct": stats.changed_pct,
                                 "elapsed_ms": start.elapsed().as_millis() as u64,
                             });
-                            if since_last_shot && let Some(obj) = resp.as_object_mut() {
+                            if (since_last_shot.is_some() || used_last_shot)
+                                && let Some(obj) = resp.as_object_mut()
+                            {
                                 obj.insert(
                                     "baseline".into(),
                                     json!(if used_last_shot { "last_shot" } else { "now" }),
@@ -5538,7 +5596,7 @@ mod tests {
             300,
             500,
             Some(15.0),
-            true,
+            None,
             AfterAction::Thumbnail,
             24,
             0,
@@ -5566,8 +5624,8 @@ mod tests {
         }
 
         // Because the previous wait attached an `after` capture, `last_observed_frame`
-        // now matches the current screen, so a second `since_last_shot` wait without
-        // new commits must time out rather than false-positive.
+        // now matches the current screen, so a second wait without new commits must
+        // time out rather than false-positive.
         let resp2 = handle_wait(
             WaitKind::Change,
             None,
@@ -5577,7 +5635,7 @@ mod tests {
             300,
             500,
             Some(5.0),
-            true,
+            Some(true),
             AfterAction::None,
             24,
             0,
@@ -5590,6 +5648,34 @@ mod tests {
         assert!(
             matches!(resp2, DaemonResponse::Err { ref code, .. } if code == "timed_out"),
             "expected timed_out when screen matches updated last_observed_frame, got {resp2:?}"
+        );
+
+        // Once mutating input occurs after the last capture, omitted `since_last_shot`
+        // automatically diffs against `now` rather than the stale pre-input capture.
+        state.record_observed_frame(None, res.width, res.height, &prev_white);
+        state.mark_input();
+        let resp3 = handle_wait(
+            WaitKind::Change,
+            None,
+            None,
+            None,
+            80,
+            300,
+            500,
+            Some(15.0),
+            None,
+            AfterAction::None,
+            24,
+            0,
+            &config,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut last_frame_tick,
+        );
+        assert!(
+            matches!(resp3, DaemonResponse::Err { ref code, .. } if code == "timed_out"),
+            "expected timed_out when input happened since last capture, got {resp3:?}"
         );
 
         let _ = fs::remove_dir_all(&base);

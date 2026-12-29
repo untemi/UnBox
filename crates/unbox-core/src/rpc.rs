@@ -217,6 +217,8 @@ pub struct ScreenshotMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer_constraint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_lock_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_age_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -380,6 +382,12 @@ pub enum DaemonRequest {
         timeout_ms: u64,
         cwd: Option<String>,
         wait_window_ms: u64,
+        #[serde(default)]
+        maximize: bool,
+        #[serde(default)]
+        after: AfterAction,
+        #[serde(default)]
+        grid: u32,
     },
     Wait {
         kind: WaitKind,
@@ -393,7 +401,7 @@ pub enum DaemonRequest {
         #[serde(default)]
         min_change_pct: Option<f64>,
         #[serde(default)]
-        since_last_shot: bool,
+        since_last_shot: Option<bool>,
         #[serde(default)]
         after: AfterAction,
         #[serde(default = "default_crop_pad")]

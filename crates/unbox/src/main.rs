@@ -133,8 +133,15 @@ enum Command {
     /// Start a headless UnBox session.
     Start(PolicyArgs),
 
-    /// Stop the running session and wipe ephemeral state.
-    Stop,
+    /// Stop a running session and wipe ephemeral state.
+    Stop {
+        /// Optional session ID, prefix, or display name (searches all active sessions).
+        session: Option<String>,
+
+        /// Stop all running UnBox sessions across the host.
+        #[arg(long, conflicts_with = "session")]
+        all: bool,
+    },
 
     /// Show session status.
     Status,
@@ -260,9 +267,53 @@ fn main() -> Result<()> {
             let state = session::start(&base, args.res, policy)?;
             println!("{}", serde_json::to_string_pretty(&state)?);
         }
-        Command::Stop => {
-            let stopped = session::stop(&base)?;
-            println!("{}", serde_json::json!({"stopped": stopped}));
+        Command::Stop {
+            session: selector,
+            all,
+        } => {
+            if all {
+                let extra = explicit_base.into_iter().collect::<Vec<_>>();
+                let live = session::discover_sessions(&extra);
+                let mut stopped_ids = Vec::new();
+                for reg in live {
+                    if session::stop(&reg.state.paths.base).unwrap_or(false) {
+                        stopped_ids.push(reg.state.session_id);
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "stopped": stopped_ids.len(),
+                        "sessions": stopped_ids,
+                    })
+                );
+            } else if let Some(sel) = selector {
+                let extra = explicit_base.into_iter().collect::<Vec<_>>();
+                let live = session::discover_sessions(&extra);
+                if let Some(idx) = watch::select_session_index(&live, &sel) {
+                    let target = &live[idx].state;
+                    let stopped = session::stop(&target.paths.base)?;
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "stopped": stopped,
+                            "session_id": target.session_id,
+                            "base": target.paths.base.display().to_string(),
+                        })
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "stopped": false,
+                            "session": sel,
+                        })
+                    );
+                }
+            } else {
+                let stopped = session::stop(&base)?;
+                println!("{}", serde_json::json!({"stopped": stopped}));
+            }
         }
         Command::Status => match session::load(&base)? {
             Some(state) if session::is_alive(&state) => {
@@ -286,6 +337,9 @@ fn main() -> Result<()> {
                     timeout_ms,
                     cwd: None,
                     wait_window_ms: if bg { wait_window_ms } else { 0 },
+                    maximize: false,
+                    after: unbox_core::AfterAction::None,
+                    grid: 0,
                 },
             )?;
             print_response(resp)?;

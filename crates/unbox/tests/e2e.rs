@@ -503,18 +503,32 @@ fn v21_computer_use_ergonomics_and_session_persistence() {
     let base = temp_dir("unbox-e2e-v21");
     let _guard = SessionGuard { base: base.clone() };
 
-    // 1. Start session in one short-lived MCP process, exit it, then attach from a second MCP process
-    {
+    // 1. Start session in one short-lived MCP process and exit it.
+    // A second MCP process must NOT implicitly adopt or see the detached daemon,
+    // and must attach only when given the exact unguessable session_id.
+    let detached_sid = {
         let mut mcp1 = McpClient::spawn(&base);
         let (started, _) = mcp1.call("session", json!({"action": "start"}));
         assert_eq!(started["running"], true);
-    }
+        let sid = started["session_id"].as_str().unwrap().to_string();
+        assert_eq!(started["stop_command"], format!("unbox stop {sid}"));
+        sid
+    };
 
     let mut mcp = McpClient::spawn(&base);
-    let (status, _) = mcp.call("session", json!({"action": "status"}));
+    let (blind_status, _) = mcp.call("session", json!({"action": "status"}));
+    assert_eq!(
+        blind_status["running"], false,
+        "new MCP process must not implicitly see or hijack a detached daemon"
+    );
+
+    let (status, _) = mcp.call(
+        "session",
+        json!({"action": "status", "session": detached_sid}),
+    );
     assert_eq!(
         status["running"], true,
-        "detached daemon must persist after first mcp process exits"
+        "detached daemon must persist and allow explicit attach via exact session_id"
     );
 
     // 2. Scroll direction translates cleanly to negative dy for 'up'
@@ -1443,15 +1457,16 @@ fn shared_mcp_server_isolates_multiple_concurrent_named_sessions() {
 
     let (s1, _) = mcp.call(
         "session",
-        json!({"action": "start", "res": "640x480", "fresh": true, "name": "agent-alpha"}),
+        json!({"action": "start", "res": "640x480", "name": "agent-alpha"}),
     );
+    // Same display name on a second concurrent start must STILL get a separate isolated session!
     let (s2, _) = mcp.call(
         "session",
-        json!({"action": "start", "res": "640x480", "fresh": true, "name": "agent-beta"}),
+        json!({"action": "start", "res": "640x480", "name": "agent-alpha"}),
     );
     let (s3, _) = mcp.call(
         "session",
-        json!({"action": "start", "res": "640x480", "fresh": true, "name": "agent-gamma"}),
+        json!({"action": "start", "res": "640x480", "name": "agent-gamma"}),
     );
 
     let base1 = PathBuf::from(s1["base"].as_str().unwrap());
@@ -1468,7 +1483,7 @@ fn shared_mcp_server_isolates_multiple_concurrent_named_sessions() {
     assert_ne!(base1, base3);
     assert_ne!(base2, base3);
     assert_eq!(s1["name"], "agent-alpha");
-    assert_eq!(s2["name"], "agent-beta");
+    assert_eq!(s2["name"], "agent-alpha");
     assert_eq!(s3["name"], "agent-gamma");
     assert_eq!(s3["active_sessions"], 3);
 
@@ -1477,61 +1492,58 @@ fn shared_mcp_server_isolates_multiple_concurrent_named_sessions() {
     let sid3 = s3["session_id"].as_str().unwrap().to_string();
     assert_ne!(sid1, sid2);
     assert_ne!(sid2, sid3);
+    assert_eq!(s1["stop_command"], format!("unbox stop {sid1}"));
 
-    // Omitting `session` while multiple sessions are live must fail fast (never hijack).
+    // Omitting `session` while multiple sessions are live must fail fast WITHOUT leaking IDs/names.
     let ambig_exec = mcp.rpc(
         "tools/call",
         json!({"name": "exec", "arguments": {"command": "echo hi"}}),
     );
     assert_eq!(ambig_exec["result"]["isError"], true);
-    assert!(
-        ambig_exec["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("multiple active sessions")
-    );
+    let ambig_text = ambig_exec["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ambig_text.contains("multiple active sessions"));
+    assert!(!ambig_text.contains(&sid1));
+    assert!(!ambig_text.contains("agent-alpha"));
+
     let ambig_stop = mcp.rpc(
         "tools/call",
         json!({"name": "session", "arguments": {"action": "stop"}}),
     );
     assert_eq!(ambig_stop["result"]["isError"], true);
 
-    // `session {action: "status"}` without `session` lists all 3 active sessions.
+    // `session {action: "status"}` without `session` reports count only (never leaks sibling IDs).
     let (multi_status, _) = mcp.call("session", json!({"action": "status"}));
     assert_eq!(multi_status["multiple"], true);
     assert_eq!(multi_status["active_count"], 3);
+    assert!(multi_status.get("sessions").is_none());
 
-    // Route tool calls strictly to each session by name and by session_id with zero cross-talk.
+    // Display name is NOT an authorized selector; only exact capability session_id works.
+    let by_name_err = mcp.rpc(
+        "tools/call",
+        json!({"name": "clipboard", "arguments": {"session": "agent-alpha", "action": "read"}}),
+    );
+    assert_eq!(by_name_err["result"]["isError"], true);
+
+    // Route tool calls strictly to each session by exact session_id with zero cross-talk.
     mcp.call(
         "clipboard",
-        json!({"session": "agent-alpha", "action": "write", "text": "alpha-secret"}),
+        json!({"session": sid1, "action": "write", "text": "alpha-secret"}),
     );
     mcp.call(
         "clipboard",
         json!({"session": sid2, "action": "write", "text": "beta-secret"}),
     );
-    let (c1, _) = mcp.call(
-        "clipboard",
-        json!({"session": "agent-alpha", "action": "read"}),
-    );
-    let (c2, _) = mcp.call(
-        "clipboard",
-        json!({"session": "agent-beta", "action": "read"}),
-    );
-    let (c3, _) = mcp.call(
-        "clipboard",
-        json!({"session": "agent-gamma", "action": "read"}),
-    );
+    let (c1, _) = mcp.call("clipboard", json!({"session": sid1, "action": "read"}));
+    let (c2, _) = mcp.call("clipboard", json!({"session": sid2, "action": "read"}));
+    let (c3, _) = mcp.call("clipboard", json!({"session": sid3, "action": "read"}));
     assert_eq!(c1["text"], "alpha-secret");
     assert_eq!(c2["text"], "beta-secret");
     assert_eq!(c3["text"], "");
 
-    // Stop each session independently; stopping one never disturbs the others.
-    let (stop1, _) = mcp.call(
-        "session",
-        json!({"action": "stop", "session": "agent-alpha"}),
-    );
-    assert_eq!(stop1["stopped"], true);
+    // Stop session 1 via CLI `unbox stop <sid1>` and verify sessions 2 & 3 stay alive!
+    let cli_stop = run_unbox(&base, &["stop", &sid1]);
+    assert_eq!(cli_stop["stopped"], true);
+    assert_eq!(cli_stop["session_id"], sid1);
 
     let (st2_alive, _) = mcp.call("session", json!({"action": "status", "session": sid2}));
     assert_eq!(st2_alive["running"], true);

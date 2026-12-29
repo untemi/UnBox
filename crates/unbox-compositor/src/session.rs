@@ -224,16 +224,44 @@ fn try_lock_mcp_base(base: &Path) -> Result<Option<File>> {
     }
 }
 
+/// Look up a currently live session across the host by exact `session_id`
+/// (never prefix or display name). Used for explicit capability-token attach.
+pub fn find_live_by_exact_id(
+    session_id: &str,
+    extra_bases: &[PathBuf],
+) -> Option<RegisteredSession> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    discover_sessions(extra_bases)
+        .into_iter()
+        .find(|reg| reg.state.session_id == trimmed)
+}
+
+/// Return true if `base` currently hosts a live UnBox compositor daemon.
+pub fn has_live_session(base: &Path) -> bool {
+    load(base)
+        .ok()
+        .flatten()
+        .is_some_and(|st| is_alive(&st) && st.paths.ctl_sock.exists())
+}
+
 /// Acquire an exclusive MCP lease on `preferred_base`, or automatically
-/// allocate a dedicated isolated sub-base if another live MCP server currently
-/// owns `preferred_base`.
+/// allocate a dedicated isolated sub-base if another live MCP server owns
+/// `preferred_base` or a live daemon is already running there.
 pub fn acquire_mcp_lease(preferred_base: &Path) -> Result<McpLease> {
-    if let Some(file) = try_lock_mcp_base(preferred_base)? {
-        return Ok(McpLease {
-            base: preferred_base.to_path_buf(),
-            isolated: false,
-            file,
-        });
+    if !has_live_session(preferred_base)
+        && let Some(file) = try_lock_mcp_base(preferred_base)?
+    {
+        if !has_live_session(preferred_base) {
+            return Ok(McpLease {
+                base: preferred_base.to_path_buf(),
+                isolated: false,
+                file,
+            });
+        }
+        let _ = flock(&file, FlockOperation::Unlock);
     }
     acquire_isolated_mcp_lease(preferred_base)
 }
@@ -241,13 +269,14 @@ pub fn acquire_mcp_lease(preferred_base: &Path) -> Result<McpLease> {
 /// Always allocate and lock a dedicated isolated sub-base under
 /// `<preferred_base>/agents/mcp-<pid>[-N]` (or a short `/tmp/unbox-m-<uid>`
 /// fallback to stay below Linux `SUN_LEN`). Used both when another MCP server
-/// owns `preferred_base` and when a single shared MCP server hosts multiple
-/// concurrent agent sessions.
+/// or live daemon occupies `preferred_base` and when a single shared MCP
+/// server hosts multiple concurrent agent sessions.
 pub fn acquire_isolated_mcp_lease(preferred_base: &Path) -> Result<McpLease> {
     // Keep Unix domain socket paths (<base>/<session_id>/wayland-0) safely
-    // under Linux SUN_LEN (107 bytes + NUL). When `<preferred_base>/agents/...`
-    // would get too long, fall back to a short per-user private runtime dir.
-    const MAX_ISOLATED_BASE_LEN: usize = 72;
+    // under Linux SUN_LEN (107 bytes + NUL). With 26-char `s-<24 hex>` IDs
+    // plus `/wayland-0` (10 bytes), capping the base at 66 bytes keeps the
+    // full socket path <= 103 bytes.
+    const MAX_ISOLATED_BASE_LEN: usize = 66;
     let pid = std::process::id();
     let preferred_agents = preferred_base.join("agents");
     let agents_dir = if preferred_agents
@@ -269,12 +298,18 @@ pub fn acquire_isolated_mcp_lease(preferred_base: &Path) -> Result<McpLease> {
             format!("mcp-{pid}-{suffix}")
         };
         let candidate = agents_dir.join(name);
+        if has_live_session(&candidate) {
+            continue;
+        }
         if let Some(file) = try_lock_mcp_base(&candidate)? {
-            return Ok(McpLease {
-                base: candidate,
-                isolated: true,
-                file,
-            });
+            if !has_live_session(&candidate) {
+                return Ok(McpLease {
+                    base: candidate,
+                    isolated: true,
+                    file,
+                });
+            }
+            let _ = flock(&file, FlockOperation::Unlock);
         }
     }
     Err(Error::Protocol(
@@ -727,12 +762,23 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
 }
 
 fn alloc_session_id() -> String {
+    use std::io::Read as _;
+    let mut buf = [0u8; 12];
+    if let Ok(mut f) = File::open("/dev/urandom")
+        && f.read_exact(&mut buf).is_ok()
+    {
+        let mut out = String::with_capacity(2 + buf.len() * 2);
+        out.push_str("s-");
+        for b in buf {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        return out;
+    }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    // 48 bits of nanosecond timestamp (~8.9 years) keeps socket paths well
-    // below Linux's 107-byte SUN_LEN limit even under nested base directories.
     let low48 = (nanos & 0xffff_ffff_ffff) as u64;
     format!("s-{low48:012x}-{}", std::process::id())
 }
