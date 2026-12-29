@@ -22,7 +22,10 @@ use egui::{
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use unbox_compositor::session;
 use unbox_compositor::watch::WatchClient;
-use unbox_core::{AgentEvent, AgentEventKind, RegisteredSession, WatchControl, WatchMessage};
+use unbox_core::{
+    AgentEvent, AgentEventKind, HumanControlAction, RegisteredSession, WatchControl, WatchInput,
+    WatchMessage,
+};
 
 use super::camera::{SkydiveCamera, ViewportRect};
 use super::font;
@@ -75,6 +78,8 @@ const UI_STALL_PAUSE_AFTER: Duration = Duration::from_millis(750);
 enum WorkerCmd {
     SelectSession(String),
     StopSession { session_id: String, base: PathBuf },
+    SendInput(WatchInput),
+    SendHumanAction(HumanControlAction),
     SetFollow(bool),
     SetPaused(bool),
     Shutdown,
@@ -108,6 +113,11 @@ enum WorkerEvent {
         event: AgentEvent,
         pointer: [i32; 2],
         windows: usize,
+    },
+    HumanRequest {
+        active: bool,
+        reason: Option<String>,
+        timeout_ms: Option<u64>,
     },
     Disconnected,
 }
@@ -394,6 +404,22 @@ fn run_watch_worker(
                         retry_after = Instant::now();
                     }
                 }
+                WorkerCmd::SendInput(input) => {
+                    if let Some(ref mut c) = client {
+                        let _ = c.send_control(&WatchControl {
+                            input: Some(input),
+                            ..Default::default()
+                        });
+                    }
+                }
+                WorkerCmd::SendHumanAction(action) => {
+                    if let Some(ref mut c) = client {
+                        let _ = c.send_control(&WatchControl {
+                            human_action: Some(action),
+                            ..Default::default()
+                        });
+                    }
+                }
                 WorkerCmd::SetFollow(enabled) => {
                     follow_enabled = enabled;
                     if let Some(ref mut c) = client {
@@ -573,6 +599,7 @@ fn run_watch_worker(
                                 renderer,
                                 windows,
                                 pointer,
+                                human_request,
                                 ..
                             } => {
                                 active_session_id = Some(session_id.clone());
@@ -583,6 +610,28 @@ fn run_watch_worker(
                                     renderer,
                                     windows,
                                     pointer,
+                                }) {
+                                    return;
+                                }
+                                if let Some(req) = human_request
+                                    && !emit_event(WorkerEvent::HumanRequest {
+                                        active: true,
+                                        reason: Some(req.reason),
+                                        timeout_ms: Some(req.timeout_ms),
+                                    })
+                                {
+                                    return;
+                                }
+                            }
+                            WatchMessage::HumanRequest {
+                                active,
+                                reason,
+                                timeout_ms,
+                            } => {
+                                if !emit_event(WorkerEvent::HumanRequest {
+                                    active,
+                                    reason,
+                                    timeout_ms,
                                 }) {
                                     return;
                                 }
@@ -683,6 +732,7 @@ fn run_watch_worker(
                     }
                     WorkerCmd::SetFollow(enabled) => follow_enabled = enabled,
                     WorkerCmd::SetPaused(p) => paused = p,
+                    WorkerCmd::SendInput(_) | WorkerCmd::SendHumanAction(_) => {}
                 }
             }
         }
@@ -792,6 +842,10 @@ struct GuiWatchApp {
     trails_enabled: bool,
     hud_enabled: bool,
     paused: bool,
+    control_enabled: bool,
+    last_control_xy: Option<[i32; 2]>,
+    prev_control_mods: (bool, bool, bool),
+    human_request: Option<(String, Option<u64>)>,
     show_picker: bool,
     picker_cursor: usize,
 
@@ -839,6 +893,10 @@ impl GuiWatchApp {
             trails_enabled: opts.trails,
             hud_enabled: opts.hud,
             paused: false,
+            control_enabled: false,
+            last_control_xy: None,
+            prev_control_mods: (false, false, false),
+            human_request: None,
             show_picker: opts.picker,
             picker_cursor: 0,
             started_at: now,
@@ -890,6 +948,8 @@ impl GuiWatchApp {
             self.show_picker = false;
             return;
         }
+        self.disable_control();
+        self.human_request = None;
         self.picker_cursor = idx;
         self.paused = false;
         self.show_picker = false;
@@ -907,6 +967,8 @@ impl GuiWatchApp {
         let session_id = reg.state.session_id.clone();
         let base = reg.state.paths.base.clone();
         if self.active_session_id() == Some(session_id.as_str()) {
+            self.disable_control();
+            self.human_request = None;
             self.status = ConnectionStatus::Standby;
             self.texture = None;
             self.ticker.clear();
@@ -916,6 +978,41 @@ impl GuiWatchApp {
         let _ = self
             .cmd_tx
             .send(WorkerCmd::StopSession { session_id, base });
+    }
+
+    fn enable_control(&mut self, now: Instant) {
+        if !matches!(self.status, ConnectionStatus::Connected(_)) {
+            return;
+        }
+        if self.follow_enabled {
+            self.follow_enabled = false;
+            self.camera.set_enabled(false, now);
+            let _ = self.cmd_tx.send(WorkerCmd::SetFollow(false));
+        }
+        if self.paused {
+            self.paused = false;
+            let _ = self.cmd_tx.send(WorkerCmd::SetPaused(false));
+        }
+        self.control_enabled = true;
+        self.last_control_xy = None;
+        self.prev_control_mods = (false, false, false);
+    }
+
+    fn disable_control(&mut self) {
+        if self.control_enabled {
+            self.control_enabled = false;
+            self.last_control_xy = None;
+            self.prev_control_mods = (false, false, false);
+            let _ = self
+                .cmd_tx
+                .send(WorkerCmd::SendInput(WatchInput::ReleaseAll));
+        }
+    }
+
+    fn send_human_action(&mut self, action: HumanControlAction) {
+        self.disable_control();
+        self.human_request = None;
+        let _ = self.cmd_tx.send(WorkerCmd::SendHumanAction(action));
     }
 
     fn toggle_follow(&mut self, now: Instant) {
@@ -1071,7 +1168,23 @@ impl GuiWatchApp {
                         _ => {}
                     }
                 }
+                WorkerEvent::HumanRequest {
+                    active,
+                    reason,
+                    timeout_ms,
+                } => {
+                    if active {
+                        self.human_request = Some((
+                            reason.unwrap_or_else(|| "Human intervention requested".into()),
+                            timeout_ms,
+                        ));
+                    } else {
+                        self.human_request = None;
+                    }
+                }
                 WorkerEvent::Disconnected => {
+                    self.disable_control();
+                    self.human_request = None;
                     self.status = ConnectionStatus::Standby;
                     self.texture = None;
                     self.frame_times.clear();
@@ -1127,6 +1240,69 @@ impl GuiWatchApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, now: Instant) {
+        let (focused, f9_pressed) = ctx.input(|i| (i.focused, i.key_pressed(Key::F9)));
+        if !focused && self.control_enabled {
+            self.disable_control();
+            return;
+        }
+        if f9_pressed && matches!(self.status, ConnectionStatus::Connected(_)) {
+            if self.control_enabled {
+                self.disable_control();
+            } else {
+                self.enable_control(now);
+            }
+            return;
+        }
+
+        if self.control_enabled {
+            // Forward modifiers + keys directly into the sandboxed compositor
+            // instead of triggering unbox watch hotkeys.
+            let (mods, key_events) = ctx.input(|i| {
+                let mods = (i.modifiers.shift, i.modifiers.ctrl, i.modifiers.alt);
+                let mut evs = Vec::new();
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed,
+                        repeat: false,
+                        ..
+                    } = ev
+                        && *key != Key::F9
+                        && let Some(xkb) = egui_key_to_xkb(*key)
+                    {
+                        evs.push((xkb, *pressed));
+                    }
+                }
+                (mods, evs)
+            });
+            let (ps, pc, pa) = self.prev_control_mods;
+            if mods.0 != ps {
+                let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Key {
+                    key: "Shift_L".into(),
+                    pressed: mods.0,
+                }));
+            }
+            if mods.1 != pc {
+                let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Key {
+                    key: "Control_L".into(),
+                    pressed: mods.1,
+                }));
+            }
+            if mods.2 != pa {
+                let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Key {
+                    key: "Alt_L".into(),
+                    pressed: mods.2,
+                }));
+            }
+            self.prev_control_mods = mods;
+            for (key, pressed) in key_events {
+                let _ = self
+                    .cmd_tx
+                    .send(WorkerCmd::SendInput(WatchInput::Key { key, pressed }));
+            }
+            return;
+        }
+
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -1382,6 +1558,26 @@ impl GuiWatchApp {
                         {
                             self.toggle_follow(now);
                         }
+
+                        if matches!(self.status, ConnectionStatus::Connected(_)) {
+                            let ctrl_lbl = if self.control_enabled {
+                                "CONTROL:ON"
+                            } else {
+                                "CONTROL"
+                            };
+                            if toggle_pill(ui, ctrl_lbl, self.control_enabled, ACCENT_AMBER)
+                                .on_hover_text(
+                                    "Take interactive mouse/keyboard control of sandbox [F9]",
+                                )
+                                .clicked()
+                            {
+                                if self.control_enabled {
+                                    self.disable_control();
+                                } else {
+                                    self.enable_control(now);
+                                }
+                            }
+                        }
                     });
                 });
             });
@@ -1413,7 +1609,7 @@ impl GuiWatchApp {
                     let c_state = if self.trails_enabled { "ON" } else { "OFF" };
                     let p_state = if self.paused { "resume" } else { "pause" };
                     let legend = format!(
-                        "[f] follow:{f_state}   [c] trails:{c_state}   [o] hud   [p] {p_state}   [Tab/1-9] session ({})   [l] picker   [q/Esc] quit",
+                        "[F9] control   [f] follow:{f_state}   [c] trails:{c_state}   [o] hud   [p] {p_state}   [Tab/1-9] session ({})   [l] picker   [q/Esc] quit",
                         self.sessions.len()
                     );
                     if !self.ticker.is_empty() {
@@ -1581,9 +1777,183 @@ impl GuiWatchApp {
 
                         self.kinetic
                             .paint(&painter, fit_rect, viewport, self.trails_enabled, now);
+
+                        if self.control_enabled {
+                            painter.rect_stroke(
+                                fit_rect,
+                                0.0,
+                                Stroke::new(2.0, ACCENT_AMBER),
+                                StrokeKind::Inside,
+                            );
+                            self.forward_pointer_control(ui, fit_rect, viewport);
+                        }
                     }
                 }
             });
+    }
+
+    fn render_human_banner(&mut self, ui: &mut Ui, now: Instant) {
+        let Some((reason, _)) = self.human_request.clone() else {
+            return;
+        };
+        let frame = Frame::NONE
+            .fill(BG_MODAL)
+            .inner_margin(Margin::symmetric(12, 6));
+        let mut take_control = false;
+        let mut action: Option<HumanControlAction> = None;
+        let resp = egui::Panel::top("unbox_human_banner")
+            .exact_size(36.0)
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        RichText::new("HUMAN NEEDED:")
+                            .font(FontId::monospace(RETRO_FONT_PX))
+                            .color(ACCENT_AMBER),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if toggle_pill(ui, "CANCEL", true, ACCENT_RED)
+                            .on_hover_text("Cancel human request and notify agent")
+                            .clicked()
+                        {
+                            action = Some(HumanControlAction::Cancel);
+                        }
+                        if toggle_pill(ui, "RESUME AGENT", true, ACCENT_CYAN)
+                            .on_hover_text("Finish human intervention and resume agent")
+                            .clicked()
+                        {
+                            action = Some(HumanControlAction::Resume);
+                        }
+                        if !self.control_enabled
+                            && toggle_pill(ui, "TAKE CONTROL", true, ACCENT_AMBER)
+                                .on_hover_text("Enable interactive mouse/keyboard input [F9]")
+                                .clicked()
+                        {
+                            take_control = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&reason)
+                                        .font(FontId::monospace(RETRO_FONT_PX))
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+            });
+        let r = resp.response.rect;
+        ui.painter().line_segment(
+            [pos2(r.min.x, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)],
+            Stroke::new(1.0, ACCENT_AMBER),
+        );
+        if take_control {
+            self.enable_control(now);
+        } else if let Some(act) = action {
+            self.send_human_action(act);
+        }
+    }
+
+    fn forward_pointer_control(&mut self, ui: &Ui, fit_rect: Rect, viewport: ViewportRect) {
+        if fit_rect.width() <= 1.0 || fit_rect.height() <= 1.0 {
+            return;
+        }
+        let map_pos = |pos: Pos2| -> [i32; 2] {
+            let nx = ((pos.x - fit_rect.min.x) / fit_rect.width()).clamp(0.0, 1.0);
+            let ny = ((pos.y - fit_rect.min.y) / fit_rect.height()).clamp(0.0, 1.0);
+            let x = (viewport.x + nx * viewport.w)
+                .round()
+                .clamp(0.0, self.src_w.saturating_sub(1) as f32) as i32;
+            let y = (viewport.y + ny * viewport.h)
+                .round()
+                .clamp(0.0, self.src_h.saturating_sub(1) as f32) as i32;
+            [x, y]
+        };
+
+        let (hover_pos, btn_events, scroll_delta) = ui.ctx().input(|i| {
+            let hover = i.pointer.hover_pos();
+            let mut btns = Vec::new();
+            let mut scroll = egui::Vec2::ZERO;
+            for ev in &i.events {
+                match ev {
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        ..
+                    } => {
+                        let code = match button {
+                            egui::PointerButton::Primary => 1u32,
+                            egui::PointerButton::Middle => 2u32,
+                            egui::PointerButton::Secondary => 3u32,
+                            egui::PointerButton::Extra1 => 4u32,
+                            egui::PointerButton::Extra2 => 5u32,
+                        };
+                        btns.push((*pos, code, *pressed));
+                    }
+                    egui::Event::MouseWheel { delta, .. } => {
+                        scroll += *delta;
+                    }
+                    _ => {}
+                }
+            }
+            (hover, btns, scroll)
+        });
+
+        if let Some(pos) = hover_pos
+            && fit_rect.contains(pos)
+        {
+            let xy = map_pos(pos);
+            if self.last_control_xy != Some(xy) {
+                self.last_control_xy = Some(xy);
+                let _ = self
+                    .cmd_tx
+                    .send(WorkerCmd::SendInput(WatchInput::PointerMove {
+                        x: xy[0],
+                        y: xy[1],
+                    }));
+            }
+        }
+
+        for (pos, button, pressed) in btn_events {
+            if pressed && !fit_rect.contains(pos) {
+                continue;
+            }
+            if fit_rect.contains(pos) {
+                let xy = map_pos(pos);
+                if self.last_control_xy != Some(xy) {
+                    self.last_control_xy = Some(xy);
+                    let _ = self
+                        .cmd_tx
+                        .send(WorkerCmd::SendInput(WatchInput::PointerMove {
+                            x: xy[0],
+                            y: xy[1],
+                        }));
+                }
+            }
+            let _ = self
+                .cmd_tx
+                .send(WorkerCmd::SendInput(WatchInput::PointerButton {
+                    button,
+                    pressed,
+                }));
+        }
+
+        let sdx = (scroll_delta.x / 20.0).round() as i32;
+        let sdy = -(scroll_delta.y / 20.0).round() as i32;
+        if sdx != 0 || sdy != 0 {
+            let _ = self
+                .cmd_tx
+                .send(WorkerCmd::SendInput(WatchInput::PointerScroll {
+                    dx: sdx.clamp(-10, 10),
+                    dy: sdy.clamp(-10, 10),
+                }));
+        }
     }
 
     fn render_session_picker(&mut self, ctx: &egui::Context) {
@@ -1797,6 +2167,7 @@ impl eframe::App for GuiWatchApp {
         self.sync_window_title(&ctx);
 
         self.render_top_bar(ui, now);
+        self.render_human_banner(ui, now);
         self.render_bottom_panels(ui);
         self.render_viewport(ui, now);
         self.render_session_picker(&ctx);
@@ -1828,6 +2199,94 @@ impl Drop for GuiWatchApp {
             let _ = handle.join();
         }
     }
+}
+
+fn egui_key_to_xkb(key: Key) -> Option<String> {
+    let name = match key {
+        Key::ArrowDown => "Down",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::ArrowUp => "Up",
+        Key::Escape => "Escape",
+        Key::Tab => "Tab",
+        Key::Backspace => "BackSpace",
+        Key::Enter => "Return",
+        Key::Space => "space",
+        Key::Insert => "Insert",
+        Key::Delete => "Delete",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "Page_Up",
+        Key::PageDown => "Page_Down",
+        Key::Colon => "colon",
+        Key::Comma => "comma",
+        Key::Backslash => "backslash",
+        Key::Slash => "slash",
+        Key::Pipe => "bar",
+        Key::Questionmark => "question",
+        Key::Exclamationmark => "exclam",
+        Key::OpenBracket => "bracketleft",
+        Key::CloseBracket => "bracketright",
+        Key::OpenCurlyBracket => "braceleft",
+        Key::CloseCurlyBracket => "braceright",
+        Key::Backtick => "grave",
+        Key::Minus => "minus",
+        Key::Period => "period",
+        Key::Plus => "plus",
+        Key::Equals => "equal",
+        Key::Semicolon => "semicolon",
+        Key::Quote => "apostrophe",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::A => "a",
+        Key::B => "b",
+        Key::C => "c",
+        Key::D => "d",
+        Key::E => "e",
+        Key::F => "f",
+        Key::G => "g",
+        Key::H => "h",
+        Key::I => "i",
+        Key::J => "j",
+        Key::K => "k",
+        Key::L => "l",
+        Key::M => "m",
+        Key::N => "n",
+        Key::O => "o",
+        Key::P => "p",
+        Key::Q => "q",
+        Key::R => "r",
+        Key::S => "s",
+        Key::T => "t",
+        Key::U => "u",
+        Key::V => "v",
+        Key::W => "w",
+        Key::X => "x",
+        Key::Y => "y",
+        Key::Z => "z",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        _ => return None,
+    };
+    Some(name.to_string())
 }
 
 fn apply_unbox_theme(ctx: &egui::Context) {

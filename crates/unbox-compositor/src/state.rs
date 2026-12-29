@@ -1,6 +1,7 @@
 //! Embedded headless Smithay Wayland compositor state.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -61,7 +62,7 @@ use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-    request_data_device_client_selection, set_data_device_selection,
+    clear_data_device_selection, request_data_device_client_selection, set_data_device_selection,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
@@ -410,6 +411,38 @@ pub struct ObservedFrame {
     pub rgba: Vec<u8>,
 }
 
+/// Hard memory cap on total stored clipboard payload bytes (10 MiB).
+pub const MAX_CLIPBOARD_BYTES: usize = 10 * 1024 * 1024;
+/// Hard cap on tracked MIME type entries per clipboard selection.
+pub const MAX_CLIPBOARD_MIMES: usize = 64;
+
+pub const TEXT_CLIPBOARD_MIMES: &[&str] =
+    &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+
+pub fn is_plain_text_mime(mime: &str) -> bool {
+    let lower = mime.to_ascii_lowercase();
+    lower == "text/plain"
+        || lower.starts_with("text/plain;")
+        || matches!(mime, "UTF8_STRING" | "STRING" | "TEXT")
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveHumanRequest {
+    pub reason: String,
+    pub started_at: Instant,
+    pub timeout_ms: u64,
+}
+
+impl ActiveHumanRequest {
+    pub fn to_info(&self) -> unbox_core::HumanRequestInfo {
+        unbox_core::HumanRequestInfo {
+            reason: self.reason.clone(),
+            timeout_ms: self.timeout_ms,
+            elapsed_ms: self.started_at.elapsed().as_millis() as u64,
+        }
+    }
+}
+
 pub struct UnboxCompositor {
     pub start_time: Instant,
     pub dh: DisplayHandle,
@@ -449,9 +482,13 @@ pub struct UnboxCompositor {
     pub pointer_pos: Point<f64, Logical>,
     pub last_click_pos: Option<[i32; 2]>,
     pub pressed_evdev: Vec<u32>,
-    pub clipboard_text: String,
+    pub pressed_buttons: Vec<u32>,
+    pub clipboard_entries: BTreeMap<String, Vec<u8>>,
+    pub client_clipboard_mimes: Vec<String>,
     pub client_owns_clipboard: bool,
     pub x11_owns_clipboard: bool,
+    pub active_human_request: Option<ActiveHumanRequest>,
+    pub pending_human_action: Option<unbox_core::HumanControlAction>,
     pub last_frame_hash: Option<String>,
     pub last_shot_key: Option<ShotCacheKey>,
     pub last_shot_bytes: usize,
@@ -601,9 +638,13 @@ impl UnboxCompositor {
             pointer_pos: center,
             last_click_pos: None,
             pressed_evdev: Vec::new(),
-            clipboard_text: String::new(),
+            pressed_buttons: Vec::new(),
+            clipboard_entries: BTreeMap::new(),
+            client_clipboard_mimes: Vec::new(),
             client_owns_clipboard: false,
             x11_owns_clipboard: false,
+            active_human_request: None,
+            pending_human_action: None,
             last_frame_hash: None,
             last_shot_key: None,
             last_shot_bytes: 0,
@@ -977,11 +1018,48 @@ impl UnboxCompositor {
             .record_event(ts_ms, kind, pointer, win_count, &popups);
     }
 
+    pub fn apply_watch_input(&mut self, input: unbox_core::WatchInput) {
+        use unbox_core::WatchInput;
+        match input {
+            WatchInput::PointerMove { x, y } => {
+                if self.pointer_constraint_kind() != Some("locked") {
+                    self.pointer_move(x as f64, y as f64);
+                }
+            }
+            WatchInput::PointerRelative { dx, dy } => {
+                self.pointer_move_relative(dx, dy);
+            }
+            WatchInput::PointerButton { button, pressed } => {
+                if let Ok(code) = crate::keys::mouse_button_code(button as u8) {
+                    self.pointer_button(code, pressed);
+                }
+            }
+            WatchInput::PointerScroll { dx, dy } => {
+                self.pointer_scroll(dx, dy);
+            }
+            WatchInput::Key { key, pressed } => {
+                if let Ok(kp) = crate::keys::lookup_key(&key) {
+                    self.send_evdev(kp.evdev, pressed);
+                }
+            }
+            WatchInput::ReleaseAll => {
+                self.release_all_keys();
+                self.release_all_pointer_buttons();
+            }
+        }
+    }
+
     pub fn flush_watchers(&mut self) {
         if !self.watch.has_subscribers() {
             return;
         }
-        self.watch.poll_and_drain();
+        let polled = self.watch.poll_and_drain();
+        for input in polled.inputs {
+            self.apply_watch_input(input);
+        }
+        if let Some(action) = polled.human_action {
+            self.pending_human_action = Some(action);
+        }
         if !self.watch.any_due_for_frame(self.frame_gen) {
             return;
         }
@@ -1970,6 +2048,13 @@ impl UnboxCompositor {
                 }
             }
         }
+        if pressed {
+            if !self.pressed_buttons.contains(&button_code) {
+                self.pressed_buttons.push(button_code);
+            }
+        } else {
+            self.pressed_buttons.retain(|&b| b != button_code);
+        }
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.now_ms();
         let state = if pressed {
@@ -2055,21 +2140,140 @@ impl UnboxCompositor {
         count
     }
 
+    pub fn release_all_pointer_buttons(&mut self) -> usize {
+        let held = std::mem::take(&mut self.pressed_buttons);
+        let count = held.len();
+        for button_code in held {
+            self.pointer_button(button_code, false);
+        }
+        count
+    }
+
     pub fn set_clipboard(&mut self, text: String) {
-        self.clipboard_text = text;
+        let _ = self.set_clipboard_entries(vec![(
+            "text/plain;charset=utf-8".to_string(),
+            text.into_bytes(),
+        )]);
+    }
+
+    pub fn set_clipboard_entries(
+        &mut self,
+        entries: Vec<(String, Vec<u8>)>,
+    ) -> Result<Vec<String>> {
+        if entries.is_empty() {
+            self.clear_clipboard();
+            return Ok(Vec::new());
+        }
+        if entries.len() > MAX_CLIPBOARD_MIMES {
+            return Err(Error::InvalidArgument(format!(
+                "clipboard supports at most {MAX_CLIPBOARD_MIMES} MIME entries"
+            )));
+        }
+        let mut total_bytes = 0usize;
+        let mut next = BTreeMap::new();
+        for (raw_mime, bytes) in entries {
+            let mime = raw_mime.trim().to_string();
+            if mime.is_empty() || mime.len() > 128 || mime.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(Error::InvalidArgument(format!(
+                    "invalid clipboard MIME type '{raw_mime}'"
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > MAX_CLIPBOARD_BYTES {
+                return Err(Error::InvalidArgument(format!(
+                    "clipboard payload exceeds {MAX_CLIPBOARD_BYTES} byte limit"
+                )));
+            }
+            next.insert(mime, bytes);
+        }
+
+        // Replace previous clipboard contents immediately so old buffers are freed.
+        self.clipboard_entries = next;
+        self.client_clipboard_mimes.clear();
         self.client_owns_clipboard = false;
         self.x11_owns_clipboard = false;
-        let mimes = vec![
-            "text/plain;charset=utf-8".to_string(),
-            "UTF8_STRING".to_string(),
-            "text/plain".to_string(),
-        ];
+
+        let mimes = self.advertised_compositor_mimes();
         let dh = self.dh.clone();
         let seat = self.seat.clone();
         set_data_device_selection(&dh, &seat, mimes.clone(), ());
         if let Some(ref mut wm) = self.x11_wm {
-            let _ = wm.new_selection(SelectionTarget::Clipboard, Some(mimes));
+            let _ = wm.new_selection(SelectionTarget::Clipboard, Some(mimes.clone()));
         }
+        Ok(mimes)
+    }
+
+    pub fn clear_clipboard(&mut self) {
+        self.clipboard_entries.clear();
+        self.client_clipboard_mimes.clear();
+        self.client_owns_clipboard = false;
+        self.x11_owns_clipboard = false;
+        let dh = self.dh.clone();
+        let seat = self.seat.clone();
+        clear_data_device_selection(&dh, &seat);
+        if let Some(ref mut wm) = self.x11_wm {
+            let _ = wm.new_selection(SelectionTarget::Clipboard, None);
+        }
+    }
+
+    fn advertised_compositor_mimes(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.clipboard_entries.keys().cloned().collect();
+        if self.clipboard_entries.keys().any(|m| is_plain_text_mime(m)) {
+            for alias in TEXT_CLIPBOARD_MIMES {
+                if !out.iter().any(|m| m == alias) {
+                    out.push((*alias).to_string());
+                }
+            }
+        }
+        out.truncate(MAX_CLIPBOARD_MIMES);
+        out
+    }
+
+    pub fn clipboard_mimes(&self) -> (Vec<String>, &'static str) {
+        if self.client_owns_clipboard {
+            (self.client_clipboard_mimes.clone(), "wayland")
+        } else if self.x11_owns_clipboard {
+            (self.client_clipboard_mimes.clone(), "x11")
+        } else if !self.clipboard_entries.is_empty() {
+            (self.advertised_compositor_mimes(), "compositor")
+        } else {
+            (Vec::new(), "empty")
+        }
+    }
+
+    pub fn lookup_compositor_clipboard(
+        &self,
+        requested_mime: Option<&str>,
+    ) -> Option<(String, &[u8])> {
+        if let Some(req) = requested_mime {
+            if let Some(bytes) = self.clipboard_entries.get(req) {
+                return Some((req.to_string(), bytes.as_slice()));
+            }
+            if is_plain_text_mime(req) {
+                for alias in TEXT_CLIPBOARD_MIMES {
+                    if let Some(bytes) = self.clipboard_entries.get(*alias) {
+                        return Some(((*alias).to_string(), bytes.as_slice()));
+                    }
+                }
+                if let Some((k, v)) = self
+                    .clipboard_entries
+                    .iter()
+                    .find(|(k, _)| is_plain_text_mime(k))
+                {
+                    return Some((k.clone(), v.as_slice()));
+                }
+            }
+            return None;
+        }
+        for alias in TEXT_CLIPBOARD_MIMES {
+            if let Some(bytes) = self.clipboard_entries.get(*alias) {
+                return Some(((*alias).to_string(), bytes.as_slice()));
+            }
+        }
+        self.clipboard_entries
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.as_slice()))
     }
 
     pub fn reap_children(&mut self) {
@@ -2363,18 +2567,24 @@ impl SelectionHandler for UnboxCompositor {
         _seat: Seat<Self>,
     ) {
         if ty == SelectionTarget::Clipboard {
-            self.client_owns_clipboard = source.is_some();
-            if source.is_some() {
-                self.x11_owns_clipboard = false;
-                if let Some(ref mut wm) = self.x11_wm {
-                    let _ = wm.new_selection(
-                        SelectionTarget::Clipboard,
-                        Some(vec![
-                            "text/plain;charset=utf-8".to_string(),
-                            "UTF8_STRING".to_string(),
-                            "text/plain".to_string(),
-                        ]),
-                    );
+            match source {
+                Some(src) => {
+                    let mut mimes = src.mime_types();
+                    mimes.truncate(MAX_CLIPBOARD_MIMES);
+                    self.client_owns_clipboard = true;
+                    self.x11_owns_clipboard = false;
+                    self.client_clipboard_mimes = mimes.clone();
+                    // Drop any prior compositor-owned clipboard buffer to free RAM.
+                    self.clipboard_entries.clear();
+                    if let Some(ref mut wm) = self.x11_wm {
+                        let _ = wm.new_selection(SelectionTarget::Clipboard, Some(mimes));
+                    }
+                }
+                None => {
+                    self.client_owns_clipboard = false;
+                    if !self.x11_owns_clipboard {
+                        self.client_clipboard_mimes.clear();
+                    }
                 }
             }
         }
@@ -2383,14 +2593,16 @@ impl SelectionHandler for UnboxCompositor {
     fn send_selection(
         &mut self,
         ty: SelectionTarget,
-        _mime_type: String,
+        mime_type: String,
         fd: OwnedFd,
         _seat: Seat<Self>,
         _user_data: &Self::SelectionUserData,
     ) {
-        if ty == SelectionTarget::Clipboard {
+        if ty == SelectionTarget::Clipboard
+            && let Some((_, bytes)) = self.lookup_compositor_clipboard(Some(&mime_type))
+        {
             let mut file = std::fs::File::from(fd);
-            let _ = file.write_all(self.clipboard_text.as_bytes());
+            let _ = file.write_all(bytes);
         }
     }
 }
@@ -2685,22 +2897,33 @@ impl XwmHandler for UnboxCompositor {
         }
         if self.client_owns_clipboard {
             let _ = request_data_device_client_selection(&self.seat, mime_type, fd);
-        } else {
+        } else if let Some((_, bytes)) = self.lookup_compositor_clipboard(Some(&mime_type)) {
             let mut file = std::fs::File::from(fd);
-            let _ = file.write_all(self.clipboard_text.as_bytes());
+            let _ = file.write_all(bytes);
         }
     }
 
-    fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, _mime_types: Vec<String>) {
+    fn new_selection(
+        &mut self,
+        _xwm: XwmId,
+        selection: SelectionTarget,
+        mut mime_types: Vec<String>,
+    ) {
         if selection == SelectionTarget::Clipboard {
+            mime_types.truncate(MAX_CLIPBOARD_MIMES);
             self.x11_owns_clipboard = true;
             self.client_owns_clipboard = false;
+            self.client_clipboard_mimes = mime_types;
+            self.clipboard_entries.clear();
         }
     }
 
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
         if selection == SelectionTarget::Clipboard {
             self.x11_owns_clipboard = false;
+            if !self.client_owns_clipboard {
+                self.client_clipboard_mimes.clear();
+            }
         }
     }
 
@@ -3014,5 +3237,77 @@ mod tests {
 
         state.pointer_move_relative(15.0, -5.0);
         assert_eq!(state.pointer_pos, Point::from((215.0, 145.0)));
+    }
+
+    #[test]
+    fn clipboard_enforces_byte_cap_frees_on_overwrite_and_clear_and_releases_buttons() {
+        let display: Display<UnboxCompositor> = Display::new().unwrap();
+        let dh = display.handle();
+        let res = Resolution::new(320, 240).unwrap();
+        let mut state = UnboxCompositor::new(dh, res, false).unwrap();
+
+        // Multi-MIME write advertises HTML + text aliases and stores exact payloads.
+        let mimes = state
+            .set_clipboard_entries(vec![
+                ("text/html".into(), b"<b>hi</b>".to_vec()),
+                ("text/plain;charset=utf-8".into(), b"hi".to_vec()),
+            ])
+            .unwrap();
+        assert!(mimes.iter().any(|m| m == "text/html"));
+        assert!(mimes.iter().any(|m| m == "UTF8_STRING"));
+        assert_eq!(
+            state
+                .lookup_compositor_clipboard(Some("text/html"))
+                .unwrap()
+                .1,
+            b"<b>hi</b>"
+        );
+        assert_eq!(
+            state
+                .lookup_compositor_clipboard(Some("UTF8_STRING"))
+                .unwrap()
+                .1,
+            b"hi"
+        );
+
+        // Overwriting replaces old entries immediately (no unbounded history growth).
+        state
+            .set_clipboard_entries(vec![("image/png".into(), vec![1, 2, 3, 4])])
+            .unwrap();
+        assert_eq!(state.clipboard_entries.len(), 1);
+        assert!(
+            state
+                .lookup_compositor_clipboard(Some("text/html"))
+                .is_none()
+        );
+
+        // Exceeding MAX_CLIPBOARD_BYTES is rejected cleanly without mutating state.
+        let oversized = vec![0u8; MAX_CLIPBOARD_BYTES + 1];
+        assert!(
+            state
+                .set_clipboard_entries(vec![("application/octet-stream".into(), oversized)])
+                .is_err()
+        );
+        assert_eq!(state.clipboard_entries.len(), 1);
+
+        // Clear frees all stored bytes and resets owner to empty.
+        state.clear_clipboard();
+        assert!(state.clipboard_entries.is_empty());
+        assert_eq!(state.clipboard_mimes().1, "empty");
+
+        // Interactive WatchInput::ReleaseAll clears both pressed keys and mouse buttons.
+        state.apply_watch_input(unbox_core::WatchInput::PointerButton {
+            button: 1,
+            pressed: true,
+        });
+        state.apply_watch_input(unbox_core::WatchInput::Key {
+            key: "Shift_L".into(),
+            pressed: true,
+        });
+        assert!(!state.pressed_buttons.is_empty());
+        assert!(!state.pressed_evdev.is_empty());
+        state.apply_watch_input(unbox_core::WatchInput::ReleaseAll);
+        assert!(state.pressed_buttons.is_empty());
+        assert!(state.pressed_evdev.is_empty());
     }
 }

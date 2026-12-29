@@ -2268,3 +2268,262 @@ fn benchmark_audit_ergonomics_coordinates_and_validation_e2e() {
 
     mcp.call("session", json!({"action": "stop"}));
 }
+
+#[test]
+fn complete_clipboard_batch_after_regions_find_color_and_human_control_e2e() {
+    use base64::Engine as _;
+    use std::time::{Duration, Instant};
+    use unbox_compositor::session;
+    use unbox_compositor::watch::WatchClient;
+    use unbox_core::{
+        AfterAction, DaemonRequest, DaemonResponse, HumanControlAction, WatchControl, WatchInput,
+        WatchMessage,
+    };
+
+    let base = temp_dir("unbox-e2e-full-suite");
+    let _guard = SessionGuard { base: base.clone() };
+    let mut mcp = McpClient::spawn(&base);
+
+    let (started, _) = mcp.call("session", json!({"action": "start", "res": "800x600"}));
+    assert_eq!(started["running"], true);
+    let sid = started["session_id"].as_str().unwrap().to_string();
+    let ctl_sock = base.join(&sid).join("ctl.sock");
+
+    // 1. Complete MIME-aware clipboard: HTML + text, mimes, PNG via file, inline image read,
+    // save_name export, clear, and memory cap.
+    let (cw, _) = mcp.call(
+        "clipboard",
+        json!({
+            "action": "write",
+            "text": "hello plain",
+            "html": "<b>hello html</b>"
+        }),
+    );
+    assert_eq!(cw["ok"], true);
+    let mimes_arr = cw["mimes"].as_array().unwrap();
+    assert!(mimes_arr.iter().any(|m| m == "text/html"));
+    assert!(mimes_arr.iter().any(|m| m == "text/plain;charset=utf-8"));
+
+    let (cm, _) = mcp.call("clipboard", json!({"action": "mimes"}));
+    assert_eq!(cm["owner"], "compositor");
+    let (cr_html, _) = mcp.call("clipboard", json!({"action": "read", "mime": "text/html"}));
+    assert_eq!(cr_html["text"], "<b>hello html</b>");
+    let (cr_plain, _) = mcp.call("clipboard", json!({"action": "read"}));
+    assert_eq!(cr_plain["text"], "hello plain");
+
+    // Take a real PNG screenshot and round-trip it through clipboard via file -> inline image + save_name.
+    let (snap, _) = mcp.call("screenshot", json!({"save_name": "clip-src.png"}));
+    assert_eq!(snap["format"], "png");
+    let orig_png = fs::read(snap["path"].as_str().unwrap()).unwrap();
+
+    let (cw_png, _) = mcp.call(
+        "clipboard",
+        json!({"action": "write", "file": "clip-src.png", "dir": "shots"}),
+    );
+    assert_eq!(cw_png["ok"], true);
+    assert!(
+        cw_png["mimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "image/png")
+    );
+
+    let (cr_png, cr_png_img) = mcp.call("clipboard", json!({"action": "read"}));
+    assert_eq!(cr_png["mime"], "image/png");
+    let attached_img = cr_png_img.expect("inline image attached for image/png clipboard");
+    assert_eq!(attached_img["mimeType"], "image/png");
+    let decoded_inline = base64::engine::general_purpose::STANDARD
+        .decode(attached_img["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded_inline, orig_png);
+
+    let (cr_saved, _) = mcp.call(
+        "clipboard",
+        json!({"action": "read", "save_name": "clip-out.png"}),
+    );
+    let saved_png = fs::read(cr_saved["path"].as_str().unwrap()).unwrap();
+    assert_eq!(saved_png, orig_png);
+
+    let (cleared, _) = mcp.call("clipboard", json!({"action": "clear"}));
+    assert_eq!(cleared["cleared"], true);
+    let (cm_after, _) = mcp.call("clipboard", json!({"action": "mimes"}));
+    assert_eq!(cm_after["owner"], "empty");
+    assert!(cm_after["mimes"].as_array().unwrap().is_empty());
+
+    // 2. Batch top-level `after` + `grid` on both completion AND mid-batch failure.
+    let (b_ok, b_ok_img) = mcp.call(
+        "batch",
+        json!({
+            "after": "thumbnail",
+            "grid": 100,
+            "steps": [
+                {"tool": "click", "args": {"action": "move", "x": 150, "y": 150}}
+            ]
+        }),
+    );
+    assert_eq!(b_ok["ok"], true);
+    assert!(Path::new(b_ok["shot_path"].as_str().unwrap()).is_file());
+    assert_eq!(
+        b_ok_img.expect("batch after thumbnail")["mimeType"],
+        "image/jpeg"
+    );
+
+    let b_fail = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "batch",
+            "arguments": {
+                "after": "thumbnail",
+                "grid": 100,
+                "steps": [
+                    {"label": "bad-color", "tool": "assert", "args": {"kind": "pixel_equals", "x": 10, "y": 10, "hex": "#FF00FF", "tolerance": 0}}
+                ]
+            }
+        }),
+    );
+    assert_eq!(b_fail["result"]["isError"], true);
+    let fail_content = b_fail["result"]["content"].as_array().unwrap();
+    assert_eq!(
+        fail_content.len(),
+        2,
+        "mid-batch error must attach failure screenshot"
+    );
+    assert_eq!(fail_content[1]["type"], "image");
+    let fail_json: Value = serde_json::from_str(fail_content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(fail_json["failed_step"], 0);
+    assert!(Path::new(fail_json["shot_path"].as_str().unwrap()).is_file());
+
+    // 3. Screenshot multi-region contact sheet + pure-Rust find_color.
+    let (multi, multi_img) = mcp.call(
+        "screenshot",
+        json!({
+            "regions": [[0, 0, 200, 150], [400, 300, 220, 160]],
+            "format": "png",
+            "grid": 50
+        }),
+    );
+    assert_eq!(multi["frame"], "regions");
+    let reg_metas = multi["regions"].as_array().unwrap();
+    assert_eq!(reg_metas.len(), 2);
+    assert_eq!(reg_metas[0]["rect"], json!([0, 0, 200, 150]));
+    assert_eq!(reg_metas[1]["rect"], json!([400, 300, 220, 160]));
+    assert_eq!(
+        multi_img.expect("contact sheet PNG")["mimeType"],
+        "image/png"
+    );
+
+    // Probe actual background pixel hex, then find_color with no_image=true.
+    let (sample_meta, _) = mcp.call(
+        "screenshot",
+        json!({"sample": [[40, 40]], "no_image": true}),
+    );
+    let bg_hex = sample_meta["samples"][0]["hex"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (found_color, found_img) = mcp.call(
+        "screenshot",
+        json!({
+            "region": [20, 20, 100, 80],
+            "find_color": {"hex": bg_hex, "tolerance": 4},
+            "no_image": true
+        }),
+    );
+    assert!(found_img.is_none());
+    assert_eq!(found_color["color_match"]["found"], true);
+    assert_eq!(found_color["color_match"]["count"], 8000);
+    assert_eq!(found_color["color_match"]["bbox"], json!([20, 20, 100, 80]));
+
+    // 4. Interactive `unbox watch` [CONTROL] input forwarding + `request_human` pause/resume.
+    let mut watcher = WatchClient::connect(&ctl_sock, 30, 800, 600, 75).expect("watch connect");
+    watcher
+        .send_control(&WatchControl {
+            input: Some(WatchInput::PointerMove { x: 333, y: 222 }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Poll until daemon processes the watch pointer move.
+    let move_deadline = Instant::now() + Duration::from_secs(2);
+    let mut moved = false;
+    while Instant::now() < move_deadline {
+        let (st, _) = mcp.call("session", json!({"action": "status"}));
+        if st["pointer"] == json!([333, 222]) {
+            moved = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        moved,
+        "watch CONTROL PointerMove did not move daemon pointer"
+    );
+
+    // Start `RequestHuman` from a worker thread and resume it via `WatchClient`.
+    let base_for_human = base.clone();
+    let human_handle = std::thread::spawn(move || {
+        session::send(
+            &base_for_human,
+            &DaemonRequest::RequestHuman {
+                reason: "Solve test gate".into(),
+                timeout_ms: 15_000,
+                after: AfterAction::Thumbnail,
+                grid: 100,
+            },
+        )
+        .expect("request_human rpc")
+    });
+
+    // Wait for watcher to receive HumanRequest { active: true }.
+    let hr_deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_banner = false;
+    while Instant::now() < hr_deadline {
+        for msg in watcher.drain_messages().unwrap_or_default() {
+            if let WatchMessage::HumanRequest {
+                active: true,
+                reason,
+                ..
+            } = msg
+                && reason.as_deref() == Some("Solve test gate")
+            {
+                saw_banner = true;
+                break;
+            }
+        }
+        if saw_banner {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_banner,
+        "watcher did not receive HumanRequest active=true"
+    );
+
+    // Click Resume from watcher -> RequestHuman unblocks cleanly with after thumbnail!
+    watcher
+        .send_control(&WatchControl {
+            human_action: Some(HumanControlAction::Resume),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let hr_resp = human_handle.join().expect("human thread join");
+    match hr_resp {
+        DaemonResponse::Batch {
+            data,
+            image_base64,
+            mime,
+        } => {
+            assert_eq!(data["ok"], true);
+            assert_eq!(data["status"], "resumed");
+            assert!(image_base64.is_some());
+            assert_eq!(mime.as_deref(), Some("image/jpeg"));
+        }
+        other => panic!("expected Batch response from RequestHuman, got {other:?}"),
+    }
+
+    drop(watcher);
+    mcp.call("session", json!({"action": "stop"}));
+}

@@ -36,14 +36,14 @@ concurrent isolated sessions over one shared MCP process).
 
 | Tool | Purpose |
 |---|---|
-| `session` | Start, inspect, resize, stop isolated sessions, or request host access approval. |
+| `session` | Start, inspect, resize, stop isolated sessions, request host access approval, or pause for human takeover in `unbox watch`. |
 | `exec` | Run shell commands or launch GUI apps inside the sandbox. |
 | `windows` | List toplevel windows and live popups; focus, close, resize, move, or maximize. |
-| `screenshot` | Capture framebuffer (full/window/region) with optional grid, mark, cursor, or RGB pixel samples. |
+| `screenshot` | Capture framebuffer (full/window/region or stitched `regions`) with optional grid, mark, cursor, `sample`, or `find_color`. |
 | `click` | Send pointer input (`click`, `move`, `drag`, `drag_path`, `scroll`, `down`, `up`) with change checks and `after` capture. |
 | `type` | Send keyboard input (`type`, `key`, `hotkey`, `down`, `up`, `release`), single-call form fills, and redacted `text_file` typing. |
 | `wait` | Wait for time, window open/close, pixel stability, or pixel change (`min_change_pct`, `since_last_shot`) with optional `after`. |
-| `clipboard` | Read or write the isolated compositor clipboard. |
+| `clipboard` | Complete MIME-aware isolated compositor clipboard (text, HTML, images, binary via base64/files, `mimes`, `clear`). |
 | `files` | Transfer UTF-8 or base64 files (max 10 MiB) through `/sandbox/in` and `/sandbox/out`. |
 | `batch` | Run up to 500 expanded steps in one round trip with `vars`, `repeat`, `assert`, and fused final capture. |
 
@@ -51,9 +51,10 @@ concurrent isolated sessions over one shared MCP process).
 
 ### `session`
 
-- **Args:** `session` (exact `session_id`); `action`: `status` (default), `start`, `stop`, `resize`, `request_access`; `width` (320 to 3840), `height` (240 to 2160), or `res` (`WIDTHxHEIGHT`); `name` (display label for `unbox watch`, max 32 chars); `fresh` (false); `xwayland` (optional bool).
+- **Args:** `session` (exact `session_id`); `action`: `status` (default), `start`, `stop`, `resize`, `request_access`, `request_human`; `width` (320 to 3840), `height` (240 to 2160), or `res` (`WIDTHxHEIGHT`); `name` (display label for `unbox watch`, max 32 chars); `fresh` (false); `xwayland` (optional bool).
 - **`request_access` args:** `reason` (required), `net` (false), `mounts` (`[{source, mode?: "ro"|"cow"|"rw", target?}]`, max 8).
-- **Behavior:** `start` creates a fresh isolated session (unless an exact `session_id` is passed to attach/restart), returning `session_id`, `stop_command` (`unbox stop <session_id>`), `name`, `base`, `shots_dir`, `out_dir`, `in_dir`, `isolated`, `active_sessions`, and `xwayland`. `request_access` returns `approved`, `status` (`"approved"`, `"denied"`, `"timed_out"`, `"cancelled"`), and `decision`; grants apply on the next `exec`. `stop` is idempotent for missing sessions.
+- **`request_human` args:** `reason` (required), `timeout_ms` (120000, 5000 to 600000), `after` (`none`, `changed_crop`, `full`, `thumbnail`), `grid` (0).
+- **Behavior:** `start` creates a fresh isolated session (unless an exact `session_id` is passed to attach/restart), returning `session_id`, `stop_command` (`unbox stop <session_id>`), `name`, `base`, `shots_dir`, `out_dir`, `in_dir`, `isolated`, `active_sessions`, and `xwayland`. `request_access` returns `approved`, `status`, and `decision`; grants apply on the next `exec`. `request_human` displays a `HUMAN NEEDED` banner in `unbox watch` (where the user can toggle `[CONTROL]` / `[F9]` to interact directly and click `RESUME AGENT` or `CANCEL`) and returns `ok`, `status` (`"resumed"`, `"cancelled"`, `"timed_out"`), and optional `after` capture. `stop` is idempotent for missing sessions.
 
 ### `exec`
 
@@ -67,11 +68,13 @@ concurrent isolated sessions over one shared MCP process).
 
 ### `screenshot`
 
-- **Args:** `window`; `region` `[x, y, w, h]`; `format` (`jpeg` default, or `png` when `save_name` ends with `.png`); `quality` (80, 1 to 100); `scale` (1.0, 0.1 to 4.0); `grid` (0, 0 to 1000); `mark` (`[x, y]` or `"last"`); `save_name`; `sample` (`[[x, y], ...]`, max 256); `no_image` (false); `if_changed` (false); `cursor` (true).
+- **Args:** `window`; `region` `[x, y, w, h]`; `regions` (1 to 8 `[x, y, w, h]` screen crops, exclusive with `region`/`window`); `format` (`jpeg` default, or `png` when `save_name` ends with `.png`); `quality` (80, 1 to 100); `scale` (1.0, 0.1 to 4.0); `grid` (0, 0 to 1000); `mark` (`[x, y]` or `"last"`); `save_name`; `sample` (`[[x, y], ...]`, max 256); `find_color` (`{hex, tolerance?: 8}`); `no_image` (false); `if_changed` (false); `cursor` (true).
 - **Behavior:**
   - Flushes pending Wayland frame callbacks and settles recent commits (`frame_age_ms`).
   - Auto-saves to `<base>/shots/shot-NNNN.<ext>` (rolling cap 64) or `<base>/shots/<save_name>` unless `no_image: true` without `save_name` (which skips encoding).
-  - Draws live pointer + cyan alignment hairlines (14px tip clearance) and edge badges after sampling/diffing; automatically suppresses the frozen cursor overlay and stale `pointer` metadata when `pointer_constraint` is `"locked"`.
+  - Draws live pointer + cyan alignment hairlines (14px tip clearance) and edge badges after sampling/diffing; automatically suppresses the frozen cursor overlay and stale `pointer` metadata when `pointer_constraint` is `"locked"` (and attaches `pointer_lock_hint`).
+  - `regions` stitches 1 to 8 screen crops into one labeled contact-sheet image (capped at 3840x2160 total pixels) and returns per-tile `regions` metadata (`index`, `rect`, `tile_origin`, `width`, `height`, `sha256`).
+  - `find_color` scans pre-overlay pixels in O(1) memory for `#RRGGBB` within `tolerance` and returns `color_match` (`found`, `count`, `pct`, screen-absolute `bbox`, and `centroid`).
   - `grid` renders screen-aligned labels at any `scale`, uses 2x labels only when `min(w, h) >= 500` and scaled step `>= 64px` (staying 1x on narrow crops/tight grids and skipping colliding labels), and omits dashed half-step sub-grids below 64px spacing.
   - `sample` reads exact pre-overlay RGB hex (screen-absolute when `window` is unset, even with `region`). `if_changed: true` skips encoding/saving unchanged frames (`unchanged: true`, `skipped: true`).
 
@@ -113,8 +116,8 @@ concurrent isolated sessions over one shared MCP process).
 
 ### `clipboard`
 
-- **Args:** `action`: `read` or `write` (required); `text` (for `write`).
-- **Behavior:** Reads or writes the isolated compositor clipboard (host clipboard is never touched).
+- **Args:** `action`: `read`, `write`, `mimes`, or `clear` (required); `text`; `html`; `mime`; `base64`; `file` + `dir` (`in` default, `out`, `shots`); `save_name` (saves raw read bytes to `/sandbox/out/<save_name>`); `encoding` (`auto` default, `utf8`, `base64`).
+- **Behavior:** Complete MIME-aware isolated Wayland + X11 clipboard (10 MiB hard cap; overwriting, clearing, or client-copy immediately frees previous compositor buffers; host clipboard is never touched). `read` returns `text` for text MIME types, an inline image block for `image/{png,jpeg,webp}` (when `save_name` is unset), or `base64` for arbitrary binary.
 
 ### `files`
 
@@ -123,7 +126,7 @@ concurrent isolated sessions over one shared MCP process).
 
 ### `batch`
 
-- **Args:** `vars` (object); `step_delay_ms` (0, 0 to 2000); `compact` (true); `continue_on_error` (false); `steps` (1 to 500 expanded items).
+- **Args:** `vars` (object); `step_delay_ms` (0, 0 to 2000); `compact` (true); `continue_on_error` (false); `after` (`none`, `changed_crop`, `full`, `thumbnail`); `grid` (0, 0 to 1000); `steps` (1 to 500 expanded items).
 - **Step forms:**
   - Action step: `{label?, tool, args}` where `tool` is `click`, `type`, `wait`, `windows`, `screenshot`, `exec`, `clipboard`, or `assert`.
   - Repeat block: `{label?, repeat: N | [...], steps: [...]}` (no top-level `tool`/`args`; binds `${index}` and object keys or `${item}`).
@@ -132,7 +135,7 @@ concurrent isolated sessions over one shared MCP process).
   - `window_exists`: `{kind: "window_exists", window?, negate?}`
   - `file_exists`: `{kind: "file_exists", name, dir?: "out"|"in"|"shots", min_bytes?, negate?}`
 - **Behavior:**
-  - Individual `click`/`type` steps support per-step `pace` and `wait_ms`. Appending a trailing `screenshot` step (or `after` on the final step) fuses final capture while skipping image encoding for intermediate unsaved screenshots.
+  - Individual `click`/`type` steps support per-step `pace` and `wait_ms`. Top-level `after` + `grid` attach a settled JPEG capture on completion AND automatically attach a failure capture (`shot_path` + image) on mid-batch failure when the failing step did not already attach one. Appending a trailing `screenshot` step also fuses final capture while skipping image encoding for intermediate unsaved screenshots.
   - Exact `"${var}"` preserves native JSON types; stringified JSON object `args` are auto-parsed.
   - With `compact: true`, `steps` omits routine `click`/`type`/`wait`/`screenshot` payloads while keeping `trace` (with labels), `last_screenshot`, data-bearing `exec`/`clipboard`/`windows`/sampled steps, non-shot `changed` diffs, and errors under `continue_on_error`.
   - Pre-execution validation fails fast with `validation_error_step`, `completed_steps: 0`, exact expanded step counts when > 500, and a repeat-block hint on nested `tool: "batch"`.

@@ -21,14 +21,14 @@ pub fn list_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "session",
-            "description": "Manage isolated headless sandbox sessions (status, start, stop, resize, request_access). Concurrent sessions on a shared MCP server automatically get isolated bases; request_access opens a host human-approval overlay for net or ro/cow/rw mounts.",
+            "description": "Manage isolated headless sandbox sessions (status, start, stop, resize, request_access, request_human). Concurrent sessions automatically get isolated bases; request_access opens a host approval overlay; request_human pauses until the human clicks Resume/Cancel in unbox watch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string", "description": SESSION_PROP_DESC },
                     "action": {
                         "type": "string",
-                        "enum": ["status", "start", "stop", "resize", "request_access"],
+                        "enum": ["status", "start", "stop", "resize", "request_access", "request_human"],
                         "default": "status"
                     },
                     "width": { "type": "integer", "minimum": 320, "maximum": 3840 },
@@ -37,7 +37,7 @@ pub fn list_tools() -> Vec<Value> {
                     "name": { "type": "string", "description": "Display label for unbox watch (max 32 chars; not an auth selector)." },
                     "fresh": { "type": "boolean", "default": false, "description": "Start a clean desktop (with session_id, restarts that session)." },
                     "xwayland": { "type": "boolean", "description": "Start an isolated headless Xwayland + X11 WM for X11-only apps." },
-                    "reason": { "type": "string", "description": "Required for request_access: reason shown to the human." },
+                    "reason": { "type": "string", "description": "Required for request_access / request_human: message shown to the human." },
                     "net": { "type": "boolean", "default": false, "description": "For request_access: request outbound network." },
                     "mounts": {
                         "type": "array",
@@ -52,7 +52,10 @@ pub fn list_tools() -> Vec<Value> {
                                 "target": { "type": "string", "description": "Optional sandbox mount path (defaults to source)." }
                             }
                         }
-                    }
+                    },
+                    "timeout_ms": { "type": "integer", "minimum": 5000, "maximum": 600000, "default": 120000, "description": "For request_human: max wait before returning status='timed_out'." },
+                    "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none", "description": "For request_human: attach post-resume JPEG capture." },
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "For request_human: grid spacing on after capture." }
                 }
             }
         }),
@@ -118,6 +121,18 @@ pub fn list_tools() -> Vec<Value> {
                         "maxItems": 4,
                         "description": "[x, y, width, height]"
                     },
+                    "regions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "integer" },
+                            "minItems": 4,
+                            "maxItems": 4
+                        },
+                        "description": "Up to 8 [x, y, width, height] screen crops stitched into one labeled contact sheet (exclusive with region/window)."
+                    },
                     "format": { "type": "string", "enum": ["jpeg", "png"], "default": "jpeg" },
                     "quality": { "type": "integer", "minimum": 1, "maximum": 100, "default": 80 },
                     "scale": { "type": "number", "minimum": 0.1, "maximum": 4.0, "default": 1.0 },
@@ -140,6 +155,15 @@ pub fn list_tools() -> Vec<Value> {
                             "maxItems": 2
                         },
                         "description": "Read exact pre-overlay RGB hex at [[x, y], ...] (screen-absolute unless window is set)."
+                    },
+                    "find_color": {
+                        "type": "object",
+                        "required": ["hex"],
+                        "properties": {
+                            "hex": { "type": "string", "description": "Target color '#RRGGBB'." },
+                            "tolerance": { "type": "integer", "minimum": 0, "maximum": 255, "default": 8 }
+                        },
+                        "description": "Scan pre-overlay pixels (scoped to region/window) for matching color; returns count, pct, bbox, centroid."
                     },
                     "no_image": { "type": "boolean", "default": false, "description": "Return metadata/samples only without attaching base64." },
                     "if_changed": { "type": "boolean", "default": false, "description": "Skip encode/save when unchanged since last screenshot." },
@@ -285,14 +309,21 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "clipboard",
-            "description": "Read or write the isolated compositor clipboard (never touches host clipboard).",
+            "description": "Complete MIME-aware isolated compositor clipboard (read, write, mimes, clear; max 10 MiB; never touches host clipboard). Supports text, HTML, images, and binary via base64 or /sandbox/{in,out,shots} files.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "session": { "type": "string", "description": SESSION_PROP_DESC },
-                    "action": { "type": "string", "enum": ["read", "write"] },
-                    "text": { "type": "string" }
+                    "action": { "type": "string", "enum": ["read", "write", "mimes", "clear"] },
+                    "text": { "type": "string", "description": "UTF-8 text for write." },
+                    "html": { "type": "string", "description": "HTML markup for write (advertises text/html alongside optional text)." },
+                    "mime": { "type": "string", "description": "Explicit MIME type (e.g. 'image/png', 'text/html') for read or write." },
+                    "base64": { "type": "string", "description": "Base64 payload for write (exclusive with file)." },
+                    "file": { "type": "string", "description": "Filename in dir ('in', 'out', or 'shots') to load into clipboard (auto-infers MIME; exclusive with base64)." },
+                    "dir": { "type": "string", "enum": ["in", "out", "shots"], "default": "in", "description": "Directory for write file." },
+                    "save_name": { "type": "string", "description": "For read: save raw clipboard bytes to /sandbox/out/<save_name>." },
+                    "encoding": { "type": "string", "enum": ["auto", "utf8", "base64"], "default": "auto", "description": "For read: return encoding ('auto' returns text for text/*, inline image for image/*, or base64 for binary)." }
                 }
             }
         }),
@@ -325,6 +356,8 @@ pub fn list_tools() -> Vec<Value> {
                     "step_delay_ms": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 0 },
                     "compact": { "type": "boolean", "default": true, "description": "Omit routine step payloads while keeping trace (with labels), last_screenshot, data-bearing steps, and errors." },
                     "continue_on_error": { "type": "boolean", "default": false },
+                    "after": { "type": "string", "enum": ["none", "changed_crop", "full", "thumbnail"], "default": "none", "description": "Attach settled JPEG capture on batch completion AND on mid-batch failure." },
+                    "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0, "description": "Screen-aligned grid spacing (px) on batch after capture." },
                     "steps": {
                         "type": "array",
                         "minItems": 1,

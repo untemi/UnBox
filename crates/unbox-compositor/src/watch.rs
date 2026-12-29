@@ -19,8 +19,8 @@ use base64::Engine as _;
 use image::ExtendedColorType;
 use image::codecs::jpeg::JpegEncoder;
 use unbox_core::{
-    AgentEvent, AgentEventKind, DaemonRequest, DaemonResponse, Error, ImageFormat, PopupInfo,
-    Result, WatchControl, WatchMessage,
+    AgentEvent, AgentEventKind, DaemonRequest, DaemonResponse, Error, HumanControlAction,
+    HumanRequestInfo, ImageFormat, PopupInfo, Result, WatchControl, WatchInput, WatchMessage,
 };
 use unbox_sys::{ShmReader, ShmWriter};
 
@@ -33,6 +33,13 @@ const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENT_PENDING_BYTES: usize = 256 * 1024;
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_READ_BUF: usize = 32 * 1024;
+const MAX_INPUTS_PER_POLL: usize = 128;
+
+#[derive(Debug, Default)]
+pub struct WatchPollResult {
+    pub inputs: Vec<WatchInput>,
+    pub human_action: Option<HumanControlAction>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FrameCacheKey {
@@ -60,6 +67,7 @@ struct WatchSubscriber {
     shm: bool,
     paused: bool,
     follow: bool,
+    sent_control_input: bool,
     last_sent_gen: u64,
     last_frame_at: Instant,
 }
@@ -89,6 +97,7 @@ impl WatchSubscriber {
             shm,
             paused: false,
             follow: false,
+            sent_control_input: false,
             last_sent_gen: 0,
             last_frame_at: Instant::now() - min_interval,
         }
@@ -147,7 +156,7 @@ impl WatchSubscriber {
 
     /// Read optional client control lines without blocking. Returns `false` if
     /// the peer closed the connection or errored.
-    fn poll_controls(&mut self) -> bool {
+    fn poll_controls(&mut self, out: &mut WatchPollResult) -> bool {
         let mut chunk = [0u8; 4096];
         loop {
             match self.stream.read(&mut chunk) {
@@ -168,13 +177,13 @@ impl WatchSubscriber {
         while let Some(pos) = self.read_buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.read_buf.drain(..=pos).collect();
             if let Ok(ctrl) = serde_json::from_slice::<WatchControl>(&line) {
-                self.apply_control(ctrl);
+                self.apply_control(ctrl, out);
             }
         }
         true
     }
 
-    fn apply_control(&mut self, ctrl: WatchControl) {
+    fn apply_control(&mut self, ctrl: WatchControl, out: &mut WatchPollResult) {
         let mut needs_frame = false;
         if let Some(fps) = ctrl.max_fps {
             let fps = fps.clamp(1, 60);
@@ -207,6 +216,15 @@ impl WatchSubscriber {
         }
         if let Some(follow) = ctrl.follow {
             self.follow = follow;
+        }
+        if let Some(input) = ctrl.input {
+            self.sent_control_input = !matches!(input, WatchInput::ReleaseAll);
+            if out.inputs.len() < MAX_INPUTS_PER_POLL {
+                out.inputs.push(input);
+            }
+        }
+        if let Some(action) = ctrl.human_action {
+            out.human_action = Some(action);
         }
         if needs_frame {
             self.last_sent_gen = 0;
@@ -290,6 +308,7 @@ impl WatchHub {
         pointer: [i32; 2],
         frame_gen: u64,
         popups: Vec<PopupInfo>,
+        human_request: Option<HumanRequestInfo>,
     ) -> Result<()> {
         if self.subscribers.len() >= MAX_WATCHERS {
             return Err(Error::Protocol(format!(
@@ -321,6 +340,7 @@ impl WatchHub {
             frame_gen,
             event_seq: self.next_event_seq,
             popups: popups.clone(),
+            human_request,
         };
         if let Some(line) = encode_watch_msg(&hello) {
             let _ = sub.enqueue_line(&line, MAX_PENDING_BYTES);
@@ -401,12 +421,51 @@ impl WatchHub {
     }
 
     /// Process incoming watcher controls and flush pending writes.
-    pub fn poll_and_drain(&mut self) {
+    /// Returns any bounded `[CONTROL]` input events and `request_human` actions;
+    /// automatically emits `WatchInput::ReleaseAll` if an interactive watcher disconnects.
+    pub fn poll_and_drain(&mut self) -> WatchPollResult {
+        let mut out = WatchPollResult::default();
+        if self.subscribers.is_empty() {
+            return out;
+        }
+        let mut need_release = false;
+        self.subscribers.retain_mut(|sub| {
+            let alive = sub.poll_controls(&mut out) && sub.flush_nonblocking();
+            if !alive && sub.sent_control_input {
+                need_release = true;
+            }
+            alive
+        });
+        if need_release {
+            out.inputs.push(WatchInput::ReleaseAll);
+        }
+        if self.subscribers.is_empty() {
+            self.cleanup_idle_buffers();
+        }
+        out
+    }
+
+    pub fn broadcast_human_request(
+        &mut self,
+        active: bool,
+        reason: Option<String>,
+        timeout_ms: Option<u64>,
+    ) {
         if self.subscribers.is_empty() {
             return;
         }
-        self.subscribers
-            .retain_mut(|sub| sub.poll_controls() && sub.flush_nonblocking());
+        let msg = WatchMessage::HumanRequest {
+            active,
+            reason,
+            timeout_ms,
+        };
+        let Some(line) = encode_watch_msg(&msg) else {
+            return;
+        };
+        self.subscribers.retain_mut(|sub| {
+            let _ = sub.enqueue_line(&line, MAX_EVENT_PENDING_BYTES);
+            sub.flush_nonblocking()
+        });
         if self.subscribers.is_empty() {
             self.cleanup_idle_buffers();
         }
@@ -966,6 +1025,7 @@ mod tests {
             [8, 8],
             1,
             Vec::new(),
+            None,
         )
         .unwrap();
 
@@ -1027,6 +1087,7 @@ mod tests {
             [4, 2],
             1,
             Vec::new(),
+            None,
         )
         .unwrap();
 
@@ -1094,6 +1155,7 @@ mod tests {
             [4, 2],
             1,
             Vec::new(),
+            None,
         )
         .unwrap();
 
@@ -1115,5 +1177,68 @@ mod tests {
         assert!(!shm_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_hub_forwards_control_inputs_human_actions_and_releases_on_disconnect() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let mut hub = WatchHub::default();
+        hub.add_subscriber(
+            server,
+            Vec::new(),
+            30,
+            640,
+            360,
+            70,
+            false,
+            "s-ctrl".into(),
+            640,
+            360,
+            "pixman".into(),
+            1,
+            [10, 10],
+            1,
+            Vec::new(),
+            Some(HumanRequestInfo {
+                reason: "Solve login".into(),
+                timeout_ms: 60_000,
+                elapsed_ms: 100,
+            }),
+        )
+        .unwrap();
+
+        let ctrl1 = WatchControl {
+            input: Some(WatchInput::PointerMove { x: 120, y: 80 }),
+            ..Default::default()
+        };
+        let ctrl2 = WatchControl {
+            human_action: Some(HumanControlAction::Resume),
+            ..Default::default()
+        };
+        let mut payload = serde_json::to_vec(&ctrl1).unwrap();
+        payload.push(b'\n');
+        payload.extend_from_slice(&serde_json::to_vec(&ctrl2).unwrap());
+        payload.push(b'\n');
+        client.write_all(&payload).unwrap();
+
+        let polled = hub.poll_and_drain();
+        assert_eq!(polled.inputs.len(), 1);
+        assert!(matches!(
+            polled.inputs[0],
+            WatchInput::PointerMove { x: 120, y: 80 }
+        ));
+        assert_eq!(polled.human_action, Some(HumanControlAction::Resume));
+
+        // Disconnecting an interactive subscriber must automatically emit ReleaseAll.
+        drop(client);
+        let after_drop = hub.poll_and_drain();
+        assert!(
+            after_drop
+                .inputs
+                .iter()
+                .any(|i| matches!(i, WatchInput::ReleaseAll)),
+            "expected automatic ReleaseAll on interactive disconnect, got {:?}",
+            after_drop.inputs
+        );
     }
 }

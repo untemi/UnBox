@@ -12,7 +12,7 @@ use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncode
 use image::imageops::FilterType;
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use sha2::{Digest, Sha256};
-use unbox_core::{Error, ImageFormat, Rect, Result, SampleColor};
+use unbox_core::{ColorMatch, Error, ImageFormat, Rect, RegionCropMeta, Result, SampleColor};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DiffStats {
@@ -242,6 +242,254 @@ pub fn sample_rgba(
         });
     }
     Ok(out)
+}
+
+/// Parse `#RRGGBB` or `RRGGBB` into `[r, g, b]`.
+pub fn parse_hex_rgb(raw: &str) -> Result<[u8; 3]> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::InvalidArgument(format!(
+            "invalid hex color '{raw}'; expected '#RRGGBB'"
+        )));
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
+    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
+    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
+    Ok([r, g, b])
+}
+
+/// Pure-Rust O(1)-memory single-pass color search over an RGBA8 buffer.
+/// Returns match count, percentage, screen-absolute bounding box, and centroid.
+pub fn find_color_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    origin: [i32; 2],
+    raw_hex: &str,
+    tolerance: u8,
+) -> Result<ColorMatch> {
+    let [tr, tg, tb] = parse_hex_rgb(raw_hex)?;
+    let norm_hex = format!("#{tr:02X}{tg:02X}{tb:02X}");
+    let total_pixels = (width as usize).saturating_mul(height as usize);
+    if total_pixels == 0 || rgba.len() < total_pixels * 4 {
+        return Ok(ColorMatch {
+            hex: norm_hex,
+            tolerance,
+            found: false,
+            count: 0,
+            pct: 0.0,
+            bbox: None,
+            centroid: None,
+        });
+    }
+
+    let mut count = 0u64;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut sum_x = 0u64;
+    let mut sum_y = 0u64;
+
+    let w = width as usize;
+    for y in 0..height as usize {
+        let row = &rgba[y * w * 4..(y + 1) * w * 4];
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+            if px[0].abs_diff(tr) <= tolerance
+                && px[1].abs_diff(tg) <= tolerance
+                && px[2].abs_diff(tb) <= tolerance
+            {
+                let ux = x as u32;
+                let uy = y as u32;
+                count += 1;
+                if ux < min_x {
+                    min_x = ux;
+                }
+                if ux > max_x {
+                    max_x = ux;
+                }
+                if uy < min_y {
+                    min_y = uy;
+                }
+                if uy > max_y {
+                    max_y = uy;
+                }
+                sum_x += ux as u64;
+                sum_y += uy as u64;
+            }
+        }
+    }
+
+    if count == 0 {
+        return Ok(ColorMatch {
+            hex: norm_hex,
+            tolerance,
+            found: false,
+            count: 0,
+            pct: 0.0,
+            bbox: None,
+            centroid: None,
+        });
+    }
+
+    let pct = ((count as f64 / total_pixels as f64) * 10_000.0).round() / 100.0;
+    let ox = origin[0].max(0) as u32;
+    let oy = origin[1].max(0) as u32;
+    let bbox = [ox + min_x, oy + min_y, max_x - min_x + 1, max_y - min_y + 1];
+    let cx = ox + (sum_x / count) as u32;
+    let cy = oy + (sum_y / count) as u32;
+
+    Ok(ColorMatch {
+        hex: norm_hex,
+        tolerance,
+        found: true,
+        count,
+        pct,
+        bbox: Some(bbox),
+        centroid: Some([cx, cy]),
+    })
+}
+
+/// Maximum regions allowed in a single multi-region contact-sheet capture.
+pub const MAX_MULTI_REGIONS: usize = 8;
+/// Hard output pixel cap on a stitched contact sheet (prevents OOM).
+const MAX_CONTACT_SHEET_PIXELS: u64 = 3840 * 2160;
+
+/// Crop 1..=8 screen regions from a single RGBA framebuffer, draw optional
+/// screen-aligned coordinate grids on each tile, and stitch them into a single
+/// labeled contact-sheet image with bounded memory.
+#[allow(clippy::too_many_arguments)]
+pub fn process_regions_rgba(
+    rgba: &[u8],
+    src_width: u32,
+    src_height: u32,
+    regions: &[Rect],
+    scale: f32,
+    format: ImageFormat,
+    quality: u8,
+    grid: u32,
+) -> Result<(EncodedImage, Vec<RegionCropMeta>)> {
+    if regions.is_empty() || regions.len() > MAX_MULTI_REGIONS {
+        return Err(Error::InvalidArgument(format!(
+            "regions must contain between 1 and {MAX_MULTI_REGIONS} rectangles"
+        )));
+    }
+    if !(0.1..=4.0).contains(&scale) || !scale.is_finite() {
+        return Err(Error::InvalidArgument(
+            "scale must be between 0.1 and 4.0".into(),
+        ));
+    }
+    if !(1..=100).contains(&quality) {
+        return Err(Error::InvalidArgument(
+            "quality must be between 1 and 100".into(),
+        ));
+    }
+    let src_img = RgbaImage::from_raw(src_width, src_height, rgba.to_vec())
+        .ok_or_else(|| Error::Protocol("framebuffer size mismatch".into()))?;
+
+    const PAD: u32 = 8;
+    const HEADER_H: u32 = 16;
+    const MAX_ROW_W: u32 = 2048;
+
+    let mut tiles: Vec<(Rect, RgbaImage, String)> = Vec::with_capacity(regions.len());
+    for (idx, r) in regions.iter().enumerate() {
+        if r.x < 0
+            || r.y < 0
+            || r.width == 0
+            || r.height == 0
+            || r.x as u32 + r.width > src_width
+            || r.y as u32 + r.height > src_height
+        {
+            return Err(Error::InvalidArgument(format!(
+                "regions[{idx}] [{}, {}, {}, {}] outside image {src_width}x{src_height}",
+                r.x, r.y, r.width, r.height
+            )));
+        }
+        let mut tile =
+            image::imageops::crop_imm(&src_img, r.x as u32, r.y as u32, r.width, r.height)
+                .to_image();
+        let tile_hash = format!("{:x}", Sha256::digest(tile.as_raw()))[..16].to_string();
+        if (scale - 1.0).abs() > f32::EPSILON {
+            let nw = ((tile.width() as f32) * scale).round().max(1.0) as u32;
+            let nh = ((tile.height() as f32) * scale).round().max(1.0) as u32;
+            tile = image::imageops::resize(&tile, nw, nh, FilterType::Triangle);
+        }
+        if grid > 0 {
+            draw_grid(
+                &mut tile,
+                grid.max(20),
+                r.x,
+                r.y,
+                r.width as i32,
+                r.height as i32,
+                scale,
+            );
+        }
+        tiles.push((*r, tile, tile_hash));
+    }
+
+    // Lay out tiles into wrapped rows (max width MAX_ROW_W unless a single tile is wider).
+    let mut placements: Vec<(u32, u32)> = Vec::with_capacity(tiles.len());
+    let mut cur_x = PAD;
+    let mut cur_y = PAD;
+    let mut row_h = 0u32;
+    let mut total_w = 0u32;
+    for (_, tile, _) in &tiles {
+        let cell_w = tile.width().max(120);
+        let cell_h = HEADER_H + tile.height();
+        if cur_x > PAD && cur_x + cell_w + PAD > MAX_ROW_W {
+            cur_y = cur_y.saturating_add(row_h + PAD);
+            cur_x = PAD;
+            row_h = 0;
+        }
+        placements.push((cur_x, cur_y));
+        cur_x = cur_x.saturating_add(cell_w + PAD);
+        total_w = total_w.max(cur_x);
+        row_h = row_h.max(cell_h);
+    }
+    let total_h = cur_y.saturating_add(row_h + PAD);
+    if (total_w as u64).saturating_mul(total_h as u64) > MAX_CONTACT_SHEET_PIXELS {
+        return Err(Error::InvalidArgument(format!(
+            "combined regions canvas {total_w}x{total_h} exceeds 3840x2160 pixel limit; reduce scale or region sizes"
+        )));
+    }
+
+    let mut sheet = RgbaImage::from_pixel(total_w, total_h, Rgba([16, 20, 28, 255]));
+    let mut metas = Vec::with_capacity(tiles.len());
+    for (idx, ((r, tile, tile_hash), (px, py))) in tiles.into_iter().zip(placements).enumerate() {
+        let label = format!("{idx}:{},{} {}x{}", r.x, r.y, r.width, r.height);
+        draw_label(
+            &mut sheet,
+            px as i32,
+            py as i32 + 2,
+            &label,
+            Rgba([0, 245, 212, 255]),
+            Rgba([22, 30, 44, 240]),
+            1,
+        );
+        let img_y = py + HEADER_H;
+        image::imageops::overlay(&mut sheet, &tile, px as i64, img_y as i64);
+        metas.push(RegionCropMeta {
+            index: idx,
+            rect: [r.x, r.y, r.width as i32, r.height as i32],
+            tile_origin: [px, img_y],
+            width: tile.width(),
+            height: tile.height(),
+            sha256: tile_hash,
+        });
+    }
+
+    let bytes = encode(&sheet, format, quality)?;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    Ok((
+        EncodedImage {
+            bytes,
+            width: sheet.width(),
+            height: sheet.height(),
+            sha256: digest[..16].to_string(),
+        },
+        metas,
+    ))
 }
 
 pub struct EncodedImage {
@@ -1272,5 +1520,75 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn find_color_rgba_returns_bbox_centroid_and_respects_tolerance() {
+        let mut buf = vec![0u8; 40 * 30 * 4];
+        // Paint a 4x4 red square (#FF3B30) at local (10..14, 5..9) with +/-2 jitter.
+        for y in 5..9 {
+            for x in 10..14 {
+                let idx = (y * 40 + x) * 4;
+                buf[idx] = 0xFD;
+                buf[idx + 1] = 0x3C;
+                buf[idx + 2] = 0x32;
+                buf[idx + 3] = 0xFF;
+            }
+        }
+        // Strict tolerance 0 misses jittered pixels.
+        let miss = find_color_rgba(&buf, 40, 30, [100, 200], "#FF3B30", 0).unwrap();
+        assert!(!miss.found);
+        assert_eq!(miss.count, 0);
+
+        // Tolerance 4 finds all 16 pixels with screen-absolute bbox/centroid.
+        let hit = find_color_rgba(&buf, 40, 30, [100, 200], "#FF3B30", 4).unwrap();
+        assert!(hit.found);
+        assert_eq!(hit.count, 16);
+        assert_eq!(hit.bbox, Some([110, 205, 4, 4]));
+        assert_eq!(hit.centroid, Some([111, 206]));
+    }
+
+    #[test]
+    fn process_regions_rgba_stitches_bounded_contact_sheet_and_rejects_invalid() {
+        let mut buf = vec![20u8; 320 * 240 * 4];
+        for px in buf.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let regions = vec![
+            Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 80,
+            },
+            Rect {
+                x: 160,
+                y: 100,
+                width: 120,
+                height: 90,
+            },
+        ];
+        let (encoded, metas) =
+            process_regions_rgba(&buf, 320, 240, &regions, 1.0, ImageFormat::Png, 85, 50).unwrap();
+        assert!(encoded.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0].rect, [0, 0, 100, 80]);
+        assert_eq!(metas[1].rect, [160, 100, 120, 90]);
+        assert!(encoded.width >= 230);
+        assert!(encoded.height >= 100);
+
+        // More than MAX_MULTI_REGIONS is rejected cleanly.
+        let too_many = vec![regions[0]; MAX_MULTI_REGIONS + 1];
+        assert!(
+            process_regions_rgba(&buf, 320, 240, &too_many, 1.0, ImageFormat::Png, 85, 0).is_err()
+        );
+        // Out-of-bounds region is rejected cleanly.
+        let oob = vec![Rect {
+            x: 300,
+            y: 0,
+            width: 50,
+            height: 50,
+        }];
+        assert!(process_regions_rgba(&buf, 320, 240, &oob, 1.0, ImageFormat::Png, 85, 0).is_err());
     }
 }

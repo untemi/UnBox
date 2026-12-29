@@ -224,6 +224,10 @@ pub struct ScreenshotMeta {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub samples: Option<Vec<SampleColor>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regions: Option<Vec<RegionCropMeta>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_match: Option<ColorMatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +236,50 @@ pub struct SampleColor {
     pub y: i32,
     pub hex: String,
     pub rgb: [u8; 3],
+}
+
+fn default_color_tol() -> u8 {
+    8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColorQuery {
+    pub hex: String,
+    #[serde(default = "default_color_tol")]
+    pub tolerance: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColorMatch {
+    pub hex: String,
+    pub tolerance: u8,
+    pub found: bool,
+    pub count: u64,
+    pub pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[u32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centroid: Option<[u32; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegionCropMeta {
+    pub index: usize,
+    pub rect: [i32; 4],
+    pub tile_origin: [u32; 2],
+    pub width: u32,
+    pub height: u32,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardEntry {
+    pub mime: String,
+    pub data_base64: String,
+}
+
+fn default_human_timeout_ms() -> u64 {
+    120_000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,6 +312,8 @@ pub enum DaemonRequest {
         window_id: Option<u64>,
         window_query: Option<String>,
         region: Option<Rect>,
+        #[serde(default)]
+        regions: Vec<Rect>,
         format: ImageFormat,
         quality: u8,
         scale: f32,
@@ -272,6 +322,8 @@ pub enum DaemonRequest {
         save_path: Option<String>,
         #[serde(default)]
         sample: Vec<[i32; 2]>,
+        #[serde(default)]
+        find_color: Option<ColorQuery>,
         #[serde(default)]
         no_image: bool,
         #[serde(default)]
@@ -372,10 +424,22 @@ pub enum DaemonRequest {
         #[serde(default)]
         grid: u32,
     },
-    ClipboardRead,
-    ClipboardWrite {
-        text: String,
+    ClipboardRead {
+        #[serde(default)]
+        mime: Option<String>,
+        #[serde(default)]
+        save_name: Option<String>,
+        #[serde(default)]
+        encoding: Option<String>,
     },
+    ClipboardWrite {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        entries: Vec<ClipboardEntry>,
+    },
+    ClipboardMimes,
+    ClipboardClear,
     Exec {
         command: String,
         background: bool,
@@ -418,6 +482,19 @@ pub enum DaemonRequest {
         compact: bool,
         #[serde(default)]
         continue_on_error: bool,
+        #[serde(default)]
+        after: AfterAction,
+        #[serde(default)]
+        grid: u32,
+    },
+    RequestHuman {
+        reason: String,
+        #[serde(default = "default_human_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default)]
+        after: AfterAction,
+        #[serde(default)]
+        grid: u32,
     },
     Subscribe {
         #[serde(default = "default_watch_fps")]
@@ -472,7 +549,7 @@ pub enum DaemonResponse {
         data: Value,
     },
     Image {
-        meta: ScreenshotMeta,
+        meta: Box<ScreenshotMeta>,
         data_base64: String,
         mime: String,
     },
@@ -597,6 +674,36 @@ pub struct AgentEvent {
     pub event: AgentEventKind,
 }
 
+/// Live interactive input event forwarded from an authorized `unbox watch`
+/// viewer in `[CONTROL]` mode to the sandboxed compositor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WatchInput {
+    PointerMove { x: i32, y: i32 },
+    PointerRelative { dx: f64, dy: f64 },
+    PointerButton { button: u32, pressed: bool },
+    PointerScroll { dx: i32, dy: i32 },
+    Key { key: String, pressed: bool },
+    ReleaseAll,
+}
+
+/// Human resolution action sent from `unbox watch` for an active `request_human`
+/// pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanControlAction {
+    Resume,
+    Cancel,
+}
+
+/// Active human-intervention request state mirrored to `unbox watch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanRequestInfo {
+    pub reason: String,
+    pub timeout_ms: u64,
+    pub elapsed_ms: u64,
+}
+
 /// Optional client-to-daemon live control update sent over an active
 /// `Subscribe` connection.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -613,6 +720,10 @@ pub struct WatchControl {
     pub paused: Option<bool>,
     #[serde(default)]
     pub follow: Option<bool>,
+    #[serde(default)]
+    pub input: Option<WatchInput>,
+    #[serde(default)]
+    pub human_action: Option<HumanControlAction>,
 }
 
 /// Newline-delimited stream message pushed from the compositor daemon to
@@ -631,6 +742,15 @@ pub enum WatchMessage {
         event_seq: u64,
         #[serde(default)]
         popups: Vec<PopupInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        human_request: Option<HumanRequestInfo>,
+    },
+    HumanRequest {
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Event {
         event: AgentEvent,

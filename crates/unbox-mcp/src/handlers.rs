@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use unbox_compositor::session;
 use unbox_core::config::expand_tilde;
 use unbox_core::{
-    AfterAction, AssertSpec, BatchStep, DaemonRequest, DaemonResponse, ImageFormat, InputPace,
-    KeyOp, MarkSpec, MountMode, MountSpec, PointerOp, Rect, Resolution, SandboxPolicy, WaitKind,
-    WindowOp,
+    AfterAction, AssertSpec, BatchStep, ClipboardEntry, ColorQuery, DaemonRequest, DaemonResponse,
+    ImageFormat, InputPace, KeyOp, MarkSpec, MountMode, MountSpec, PointerOp, Rect, Resolution,
+    SandboxPolicy, WaitKind, WindowOp,
 };
 
 use crate::sessions::{SessionManager, StartPlan, StatusPlan, parse_session_selector};
@@ -153,8 +153,20 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
         "session",
         args,
         &[
-            "session", "action", "width", "height", "res", "name", "fresh", "xwayland", "reason",
-            "net", "mounts",
+            "session",
+            "action",
+            "width",
+            "height",
+            "res",
+            "name",
+            "fresh",
+            "xwayland",
+            "reason",
+            "net",
+            "mounts",
+            "timeout_ms",
+            "after",
+            "grid",
         ],
     )?;
     let action = args
@@ -361,6 +373,34 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
             let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
             send_daemon(&target.base, &req)
         }
+        "request_human" => {
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "invalid_args: request_human requires a non-empty reason".to_string()
+                })?
+                .to_string();
+            let timeout_ms = opt_u64_range(args, "timeout_ms", 5_000, 600_000)?.unwrap_or(120_000);
+            let after = parse_after(args.get("after"))?;
+            if after == AfterAction::RegionCrop {
+                return Err(
+                    "invalid_args: request_human does not support after='region_crop'".into(),
+                );
+            }
+            let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
+            let req = DaemonRequest::RequestHuman {
+                reason,
+                timeout_ms,
+                after,
+                grid,
+            };
+            let target = ctx.sessions.resolve(selector)?;
+            let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+            send_daemon(&target.base, &req)
+        }
         other => Err(format!("invalid_args: unknown session action '{other}'").into()),
     }
 }
@@ -462,6 +502,61 @@ fn handle_windows(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
     send_for_session(ctx, args, &req)
 }
 
+fn parse_regions(raw: Option<&Value>) -> Result<Vec<Rect>, String> {
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val.as_array().ok_or_else(|| {
+        "invalid_args: regions must be an array of [x, y, width, height]".to_string()
+    })?;
+    if arr.is_empty() || arr.len() > 8 {
+        return Err("invalid_args: regions must contain between 1 and 8 rectangles".into());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(r) = parse_region(Some(item))? {
+            out.push(r);
+        } else {
+            return Err("invalid_args: each regions item must be [x, y, width, height]".into());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_find_color(raw: Option<&Value>) -> Result<Option<ColorQuery>, String> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let obj = val.as_object().ok_or_else(|| {
+        "invalid_args: find_color must be an object {hex, tolerance?}".to_string()
+    })?;
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "hex" | "tolerance") {
+            return Err(format!(
+                "invalid_args: unknown find_color key '{k}' (expected hex, tolerance)"
+            ));
+        }
+    }
+    let hex = obj
+        .get("hex")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "invalid_args: find_color.hex is required".to_string())?;
+    unbox_compositor::capture::parse_hex_rgb(hex).map_err(|e| e.to_string())?;
+    let tolerance = opt_u64_range(val, "tolerance", 0, 255)?.unwrap_or(8) as u8;
+    Ok(Some(ColorQuery {
+        hex: hex.to_string(),
+        tolerance,
+    }))
+}
+
 fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
     validate_allowed_keys(
         "screenshot",
@@ -470,6 +565,7 @@ fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
             "session",
             "window",
             "region",
+            "regions",
             "format",
             "quality",
             "scale",
@@ -477,6 +573,7 @@ fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
             "mark",
             "save_name",
             "sample",
+            "find_color",
             "no_image",
             "if_changed",
             "cursor",
@@ -484,6 +581,11 @@ fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
     )?;
     let (window_id, window_query) = parse_window_selector(args.get("window"));
     let region = parse_region(args.get("region"))?;
+    let regions = parse_regions(args.get("regions"))?;
+    if !regions.is_empty() && (region.is_some() || window_id.is_some() || window_query.is_some()) {
+        return Err("invalid_args: regions is mutually exclusive with region and window".into());
+    }
+    let find_color = parse_find_color(args.get("find_color"))?;
     let save_path = match args.get("save_name").and_then(Value::as_str) {
         Some(raw) => Some(safe_filename(Some(raw))?.to_string()),
         None => None,
@@ -522,6 +624,7 @@ fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
         window_id,
         window_query,
         region,
+        regions,
         format,
         quality,
         scale,
@@ -529,6 +632,7 @@ fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
         mark,
         save_path,
         sample,
+        find_color,
         no_image,
         if_changed,
         cursor,
@@ -1050,29 +1154,212 @@ fn handle_wait(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError>
     send_for_session(ctx, args, &req)
 }
 
-fn build_clipboard_request(args: &Value) -> Result<DaemonRequest, String> {
-    validate_allowed_keys("clipboard", args, &["session", "action", "text"])?;
+fn infer_mime_from_filename(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".txt") || lower.ends_with(".md") {
+        "text/plain;charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn build_clipboard_request(
+    args: &Value,
+    session_base: Option<&Path>,
+) -> Result<DaemonRequest, String> {
+    validate_allowed_keys(
+        "clipboard",
+        args,
+        &[
+            "session",
+            "action",
+            "text",
+            "html",
+            "mime",
+            "base64",
+            "file",
+            "dir",
+            "save_name",
+            "encoding",
+        ],
+    )?;
     let action = args
         .get("action")
         .and_then(Value::as_str)
         .ok_or_else(|| "invalid_args: action is required".to_string())?;
     match action {
-        "read" => Ok(DaemonRequest::ClipboardRead),
-        "write" => {
-            let text = args
-                .get("text")
+        "read" => {
+            let mime = args
+                .get("mime")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "invalid_args: text is required for clipboard write".to_string())?
-                .to_string();
-            Ok(DaemonRequest::ClipboardWrite { text })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let save_name = match args.get("save_name").and_then(Value::as_str) {
+                Some(raw) => Some(safe_filename(Some(raw))?.to_string()),
+                None => None,
+            };
+            let encoding = match args.get("encoding").and_then(Value::as_str) {
+                None => None,
+                Some(e @ ("auto" | "utf8" | "base64")) => Some(e.to_string()),
+                Some(other) => {
+                    return Err(format!(
+                        "invalid_args: unknown clipboard encoding '{other}' (expected auto, utf8, or base64)"
+                    ));
+                }
+            };
+            Ok(DaemonRequest::ClipboardRead {
+                mime,
+                save_name,
+                encoding,
+            })
         }
-        other => Err(format!("invalid_args: unknown clipboard action '{other}'")),
+        "mimes" => Ok(DaemonRequest::ClipboardMimes),
+        "clear" => Ok(DaemonRequest::ClipboardClear),
+        "write" => {
+            let mut entries: Vec<ClipboardEntry> = Vec::new();
+            let custom_mime = args
+                .get("mime")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let text_val = args.get("text").and_then(Value::as_str);
+            let html_val = args.get("html").and_then(Value::as_str);
+            let b64_val = args.get("base64").and_then(Value::as_str);
+            let file_val = args.get("file").and_then(Value::as_str);
+
+            if text_val.is_none() && html_val.is_none() && b64_val.is_none() && file_val.is_none() {
+                return Err(
+                    "invalid_args: clipboard write requires text, html, base64, or file".into(),
+                );
+            }
+            if b64_val.is_some() && file_val.is_some() {
+                return Err(
+                    "invalid_args: clipboard write base64 and file are mutually exclusive".into(),
+                );
+            }
+
+            if let Some(html) = html_val {
+                if html.len() > MAX_FILE_BYTES {
+                    return Err(format!(
+                        "invalid_args: clipboard html exceeds {MAX_FILE_BYTES} bytes"
+                    ));
+                }
+                entries.push(ClipboardEntry {
+                    mime: "text/html".to_string(),
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(html.as_bytes()),
+                });
+            }
+            if let Some(b64) = b64_val {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|err| format!("invalid_args: invalid base64: {err}"))?;
+                if raw.len() > MAX_FILE_BYTES {
+                    return Err(format!(
+                        "invalid_args: clipboard payload exceeds {MAX_FILE_BYTES} bytes"
+                    ));
+                }
+                let mime = custom_mime
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                entries.push(ClipboardEntry {
+                    mime,
+                    data_base64: b64.trim().to_string(),
+                });
+            }
+            if let Some(raw_name) = file_val {
+                let name = safe_filename(Some(raw_name))?;
+                let base = session_base.ok_or_else(|| {
+                    "invalid_args: clipboard write file requires an active session".to_string()
+                })?;
+                let area = match args.get("dir").and_then(Value::as_str) {
+                    None | Some("in") => "in",
+                    Some("out") => "out",
+                    Some("shots") => "shots",
+                    Some(other) => {
+                        return Err(format!(
+                            "invalid_args: unknown clipboard dir '{other}' (expected in, out, or shots)"
+                        ));
+                    }
+                };
+                let path = base.join(area).join(name);
+                let meta = fs::symlink_metadata(&path).map_err(|err| {
+                    format!("not_found: clipboard file '{name}' in {area}: {err}")
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "invalid_args: clipboard file '{name}' must be a regular file"
+                    ));
+                }
+                if meta.len() as usize > MAX_FILE_BYTES {
+                    return Err(format!(
+                        "invalid_args: clipboard file exceeds {MAX_FILE_BYTES} byte limit"
+                    ));
+                }
+                let raw = fs::read(&path)
+                    .map_err(|err| format!("io_error: read clipboard file '{name}': {err}"))?;
+                let mime = custom_mime
+                    .unwrap_or_else(|| infer_mime_from_filename(name))
+                    .to_string();
+                entries.push(ClipboardEntry {
+                    mime,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(&raw),
+                });
+            }
+
+            let text_only = if let Some(t) = text_val {
+                if t.len() > MAX_FILE_BYTES {
+                    return Err(format!(
+                        "invalid_args: clipboard text exceeds {MAX_FILE_BYTES} bytes"
+                    ));
+                }
+                if let Some(m) = custom_mime
+                    && b64_val.is_none()
+                    && file_val.is_none()
+                    && !unbox_compositor::state::is_plain_text_mime(m)
+                {
+                    entries.push(ClipboardEntry {
+                        mime: m.to_string(),
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(t.as_bytes()),
+                    });
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            } else {
+                None
+            };
+
+            Ok(DaemonRequest::ClipboardWrite {
+                text: text_only,
+                entries,
+            })
+        }
+        other => Err(format!(
+            "invalid_args: unknown clipboard action '{other}' (expected read, write, mimes, or clear)"
+        )),
     }
 }
 
 fn handle_clipboard(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
-    let req = build_clipboard_request(args)?;
-    send_for_session(ctx, args, &req)
+    let target = ctx.sessions.resolve(parse_session_selector(args))?;
+    let req = build_clipboard_request(args, Some(&target.base))?;
+    let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+    send_daemon(&target.base, &req)
 }
 
 const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
@@ -1261,6 +1548,8 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
             "step_delay_ms",
             "compact",
             "continue_on_error",
+            "after",
+            "grid",
             "steps",
         ],
     )?;
@@ -1274,6 +1563,14 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
         .get("continue_on_error")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let after = parse_after(args.get("after"))?;
+    if after == AfterAction::RegionCrop {
+        return Err(
+            "invalid_args: batch does not support after='region_crop' (use 'thumbnail', 'full', or 'changed_crop')"
+                .into(),
+        );
+    }
+    let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
 
     let mut root_vars = BTreeMap::new();
     if let Some(vars_val) = args.get("vars") {
@@ -1347,7 +1644,7 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
             "windows" => build_windows_request(&step_args),
             "screenshot" => build_screenshot_request(&step_args),
             "exec" => build_exec_request(&step_args),
-            "clipboard" => build_clipboard_request(&step_args),
+            "clipboard" => build_clipboard_request(&step_args, None),
             "assert" => build_assert_request(&step_args),
             "batch" => Err(
                 "invalid_args: nested tool 'batch' is not supported; for loops, use a repeat block with repeat + steps and no tool/args"
@@ -1382,6 +1679,8 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
         step_delay_ms,
         compact,
         continue_on_error,
+        after,
+        grid,
     };
     send_for_session(ctx, args, &req)
 }
@@ -2726,7 +3025,7 @@ mod tests {
             build_wait_request(&json!({"kind": "time", "delay": 100})).unwrap_err(),
             build_windows_request(&json!({"action": "list", "title": "foo"})).unwrap_err(),
             build_exec_request(&json!({"command": "true", "cmd": "true"})).unwrap_err(),
-            build_clipboard_request(&json!({"action": "read", "value": "x"})).unwrap_err(),
+            build_clipboard_request(&json!({"action": "read", "value": "x"}), None).unwrap_err(),
             build_assert_request(&json!({"kind": "window_exists", "extra": 1})).unwrap_err(),
         ] {
             assert!(err.starts_with("invalid_args:"), "got: {err}");

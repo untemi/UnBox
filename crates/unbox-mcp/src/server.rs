@@ -18,7 +18,7 @@ UnBox: isolated headless Wayland desktop and Linux kernel sandbox (host / read-o
 
 1. Sessions:
    - Start: session {action: \"start\", width: 1280, height: 720, name: \"...\"} creates a fresh isolated sandbox and returns session_id, stop_command, and shots/in/out dirs. Pass session: \"<session_id>\" on follow-up calls.
-   - Need network or host paths? Call session {action: \"request_access\", session, reason, net?, mounts?: [{source, mode: \"cow\"|\"ro\"|\"rw\"}]} (prefer \"cow\"; takes effect on next exec; respect denials).
+   - Need network or host paths? Call session {action: \"request_access\", session, reason, net?, mounts?: [{source, mode: \"cow\"|\"ro\"|\"rw\"}]} (prefer \"cow\"; takes effect on next exec; respect denials). Hit a login/2FA/CAPTCHA needing the human? Call session {action: \"request_human\", session, reason, after: \"thumbnail\"} so the user can take control in unbox watch and resume.
    - Leave the session running unless asked to close it. At the end of your reply, include stop_command so the user can close it (or stop it from unbox watch).
 2. Launch apps:
    - exec {session, command, background: true, after: \"thumbnail\", grid: 100} spawns the app, waits up to 10s for its first painted frame, maximizes the window, and returns a gridded thumbnail.

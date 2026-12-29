@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::selection::data_device::request_data_device_client_selection;
@@ -493,6 +494,7 @@ fn handle_rpc_connection(
             let popups = state.list_popups();
             let win_count = state.windows.len();
             let pointer = state.pointer_xy();
+            let human_request = state.active_human_request.as_ref().map(|r| r.to_info());
             let _ = state.watch.add_subscriber(
                 stream,
                 leftover,
@@ -509,6 +511,7 @@ fn handle_rpc_connection(
                 pointer,
                 state.frame_gen,
                 popups,
+                human_request,
             );
             state.flush_watchers();
             return false;
@@ -731,6 +734,7 @@ fn dispatch_rpc_inner(
             window_id,
             window_query,
             region,
+            regions,
             format,
             quality,
             scale,
@@ -738,10 +742,18 @@ fn dispatch_rpc_inner(
             mark,
             save_path,
             sample,
+            find_color,
             no_image,
             if_changed,
             cursor,
         } => {
+            if !regions.is_empty()
+                && (region.is_some() || window_id.is_some() || window_query.is_some())
+            {
+                return err_resp(Error::InvalidArgument(
+                    "regions is mutually exclusive with region and window".into(),
+                ));
+            }
             let target_id = match (window_id, window_query.as_deref()) {
                 (Some(id), _) => Some(id),
                 (None, Some(q)) => match state.resolve_window(None, Some(q)) {
@@ -779,6 +791,8 @@ fn dispatch_rpc_inner(
 
             if if_changed
                 && sample.is_empty()
+                && regions.is_empty()
+                && find_color.is_none()
                 && save_path.is_none()
                 && state.last_shot_key.as_ref() == Some(&cache_key)
                 && let Some(prev_hash) = state.last_frame_hash.as_deref()
@@ -827,6 +841,124 @@ fn dispatch_rpc_inner(
                 }
             };
 
+            // Optional pure-Rust O(1)-memory color search BEFORE drawing overlays.
+            let color_match = if let Some(ref query) = find_color {
+                let res = if let Some(r) = region {
+                    crop_rgba_region(&rendered.rgba, rendered.width, rendered.height, r).and_then(
+                        |buf| {
+                            capture::find_color_rgba(
+                                &buf,
+                                r.width,
+                                r.height,
+                                resolved_origin,
+                                &query.hex,
+                                query.tolerance,
+                            )
+                        },
+                    )
+                } else {
+                    capture::find_color_rgba(
+                        &rendered.rgba,
+                        rendered.width,
+                        rendered.height,
+                        resolved_origin,
+                        &query.hex,
+                        query.tolerance,
+                    )
+                };
+                match res {
+                    Ok(cm) => Some(cm),
+                    Err(err) => return err_resp(err),
+                }
+            } else {
+                None
+            };
+
+            // Multi-region contact-sheet capture path (1..=8 screen crops in one turn).
+            if !regions.is_empty() {
+                state.record_observed_frame(
+                    target_id,
+                    rendered.width,
+                    rendered.height,
+                    &rendered.rgba,
+                );
+                let (encoded, region_metas) = match capture::process_regions_rgba(
+                    &rendered.rgba,
+                    rendered.width,
+                    rendered.height,
+                    &regions,
+                    scale,
+                    format,
+                    quality,
+                    grid,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => return err_resp(err),
+                };
+                let is_auto_save = save_path.is_none() && !no_image;
+                let auto_save_name = if is_auto_save {
+                    Some(next_auto_shot_name(state, config, format))
+                } else {
+                    None
+                };
+                let custom_save = save_path.is_some();
+                let saved = if let Some(raw_name) = save_path.or(auto_save_name) {
+                    let p = PathBuf::from(&raw_name);
+                    let out_path = if p.is_absolute() {
+                        p
+                    } else {
+                        config.paths.shots.join(raw_name)
+                    };
+                    if custom_save && let Some(parent) = out_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if fs::write(&out_path, &encoded.bytes).is_ok() {
+                        Some(out_path.display().to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let meta = ScreenshotMeta {
+                    width: encoded.width,
+                    height: encoded.height,
+                    origin: [0, 0],
+                    frame: "regions".to_string(),
+                    format,
+                    bytes: encoded.bytes.len(),
+                    sha256: encoded.sha256,
+                    unchanged: false,
+                    pointer: reported_pointer,
+                    pointer_constraint: pointer_constraint.map(str::to_string),
+                    pointer_lock_hint: pointer_lock_hint_for(pointer_constraint)
+                        .map(str::to_string),
+                    frame_age_ms: Some(state.frame_age_ms()),
+                    path: saved,
+                    samples,
+                    regions: Some(region_metas),
+                    color_match,
+                };
+                state.emit_event(AgentEventKind::Screenshot {
+                    frame: "regions".to_string(),
+                    width: encoded.width,
+                    height: encoded.height,
+                });
+                return if no_image || skip_encode {
+                    DaemonResponse::Ok {
+                        data: serde_json::to_value(meta).unwrap_or_else(|_| json!({"ok": true})),
+                    }
+                } else {
+                    let data_base64 =
+                        base64::engine::general_purpose::STANDARD.encode(&encoded.bytes);
+                    DaemonResponse::Image {
+                        meta: Box::new(meta),
+                        data_base64,
+                        mime: format.mime().to_string(),
+                    }
+                };
+            }
+
             // Bypass PNG/JPEG encoding completely for pure metadata/sample probes
             // and intermediate batch screenshots that are neither saved nor returned.
             let bypass_encode =
@@ -874,6 +1006,8 @@ fn dispatch_rpc_inner(
                     frame_age_ms: Some(state.frame_age_ms()),
                     path: None,
                     samples,
+                    regions: None,
+                    color_match,
                 };
                 return DaemonResponse::Ok {
                     data: serde_json::to_value(meta).unwrap_or_else(|_| json!({"ok": true})),
@@ -1020,6 +1154,8 @@ fn dispatch_rpc_inner(
                 frame_age_ms: Some(state.frame_age_ms()),
                 path: saved,
                 samples,
+                regions: None,
+                color_match,
             };
             state.emit_event(AgentEventKind::Screenshot {
                 frame: rendered.frame.to_string(),
@@ -1034,7 +1170,7 @@ fn dispatch_rpc_inner(
             } else {
                 let data_base64 = base64::engine::general_purpose::STANDARD.encode(&encoded.bytes);
                 DaemonResponse::Image {
-                    meta,
+                    meta: Box::new(meta),
                     data_base64,
                     mime: format.mime().to_string(),
                 }
@@ -1164,31 +1300,84 @@ fn dispatch_rpc_inner(
             state,
             last_frame_tick,
         ),
-        DaemonRequest::ClipboardWrite { text } => {
-            let bytes = text.len();
-            state.set_clipboard(text);
-            state.emit_event(AgentEventKind::Clipboard {
-                action: "write".into(),
-                bytes,
-            });
-            pump_wayland(display, wl_listener, state, last_frame_tick);
-            DaemonResponse::Ok {
-                data: json!({"ok": true, "bytes": bytes}),
+        DaemonRequest::ClipboardWrite { text, entries } => {
+            let mut decoded: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut total_bytes = 0usize;
+            for entry in entries {
+                let raw = match base64::engine::general_purpose::STANDARD
+                    .decode(entry.data_base64.trim())
+                {
+                    Ok(b) => b,
+                    Err(err) => {
+                        return err_resp(Error::InvalidArgument(format!(
+                            "invalid clipboard base64 for '{}': {err}",
+                            entry.mime
+                        )));
+                    }
+                };
+                total_bytes = total_bytes.saturating_add(raw.len());
+                if total_bytes > crate::state::MAX_CLIPBOARD_BYTES {
+                    return err_resp(Error::InvalidArgument(format!(
+                        "clipboard payload exceeds {} byte limit",
+                        crate::state::MAX_CLIPBOARD_BYTES
+                    )));
+                }
+                decoded.push((entry.mime, raw));
             }
-        }
-        DaemonRequest::ClipboardRead => {
-            let text = read_clipboard(display, wl_listener, state, last_frame_tick);
-            match text {
-                Ok(t) => {
+            if let Some(t) = text {
+                let bytes = t.into_bytes();
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                if total_bytes > crate::state::MAX_CLIPBOARD_BYTES {
+                    return err_resp(Error::InvalidArgument(format!(
+                        "clipboard payload exceeds {} byte limit",
+                        crate::state::MAX_CLIPBOARD_BYTES
+                    )));
+                }
+                decoded.push(("text/plain;charset=utf-8".to_string(), bytes));
+            }
+            match state.set_clipboard_entries(decoded) {
+                Ok(mimes) => {
                     state.emit_event(AgentEventKind::Clipboard {
-                        action: "read".into(),
-                        bytes: t.len(),
+                        action: "write".into(),
+                        bytes: total_bytes,
                     });
+                    pump_wayland(display, wl_listener, state, last_frame_tick);
                     DaemonResponse::Ok {
-                        data: json!({"ok": true, "text": t}),
+                        data: json!({"ok": true, "bytes": total_bytes, "mimes": mimes}),
                     }
                 }
                 Err(err) => err_resp(err),
+            }
+        }
+        DaemonRequest::ClipboardRead {
+            mime,
+            save_name,
+            encoding,
+        } => handle_clipboard_read(
+            mime.as_deref(),
+            save_name.as_deref(),
+            encoding.as_deref(),
+            config,
+            display,
+            wl_listener,
+            state,
+            last_frame_tick,
+        ),
+        DaemonRequest::ClipboardMimes => {
+            let (mimes, owner) = state.clipboard_mimes();
+            DaemonResponse::Ok {
+                data: json!({"ok": true, "mimes": mimes, "owner": owner}),
+            }
+        }
+        DaemonRequest::ClipboardClear => {
+            state.clear_clipboard();
+            state.emit_event(AgentEventKind::Clipboard {
+                action: "clear".into(),
+                bytes: 0,
+            });
+            pump_wayland(display, wl_listener, state, last_frame_tick);
+            DaemonResponse::Ok {
+                data: json!({"ok": true, "cleared": true}),
             }
         }
         DaemonRequest::Exec {
@@ -1253,15 +1442,35 @@ fn dispatch_rpc_inner(
             step_delay_ms,
             compact,
             continue_on_error,
+            after,
+            grid,
         } => handle_batch(
             steps,
             step_delay_ms,
             compact,
             continue_on_error,
+            after,
+            grid,
             display,
             wl_listener,
             state,
             config,
+            last_frame_tick,
+        ),
+        DaemonRequest::RequestHuman {
+            reason,
+            timeout_ms,
+            after,
+            grid,
+        } => handle_request_human(
+            reason,
+            timeout_ms,
+            after,
+            grid,
+            config,
+            display,
+            wl_listener,
+            state,
             last_frame_tick,
         ),
         DaemonRequest::Subscribe { .. } => err_resp(Error::InvalidArgument(
@@ -1293,6 +1502,8 @@ fn handle_batch(
     step_delay_ms: u64,
     compact: bool,
     continue_on_error: bool,
+    batch_after: AfterAction,
+    batch_grid: u32,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -1302,6 +1513,12 @@ fn handle_batch(
     if steps.is_empty() || steps.len() > 500 {
         return err_resp(Error::InvalidArgument(
             "batch requires 1 to 500 steps".into(),
+        ));
+    }
+    if batch_after == AfterAction::RegionCrop {
+        return err_resp(Error::InvalidArgument(
+            "batch does not support after='region_crop' (use 'thumbnail', 'full', or 'changed_crop')"
+                .into(),
         ));
     }
     let delay = step_delay_ms.min(2000);
@@ -1355,6 +1572,7 @@ fn handle_batch(
                 | DaemonRequest::Shutdown
                 | DaemonRequest::Subscribe { .. }
                 | DaemonRequest::RequestAccess { .. }
+                | DaemonRequest::RequestHuman { .. }
         ) {
             return err_resp(Error::InvalidArgument(format!(
                 "step {idx} unsupported request in batch"
@@ -1502,11 +1720,39 @@ fn handle_batch(
                     {
                         obj.insert("label".into(), json!(lbl));
                     }
+                    let mut final_img = image_base64;
+                    let mut final_mime = mime;
+                    if final_img.is_none() && batch_after != AfterAction::None {
+                        flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+                        if let DaemonResponse::Batch {
+                            data: cap_meta,
+                            image_base64: cap_b64,
+                            mime: cap_mime,
+                        } = attach_after_capture(
+                            json!({}),
+                            batch_after,
+                            None,
+                            None,
+                            true,
+                            24,
+                            batch_grid,
+                            config,
+                            state,
+                        ) {
+                            if let Some(path) = cap_meta.get("shot_path")
+                                && let Some(obj) = report.as_object_mut()
+                            {
+                                obj.insert("shot_path".into(), path.clone());
+                            }
+                            final_img = cap_b64;
+                            final_mime = cap_mime;
+                        }
+                    }
                     return DaemonResponse::Err {
                         code,
                         message: serde_json::to_string(&report).unwrap_or(err_text),
-                        image_base64,
-                        mime,
+                        image_base64: final_img,
+                        mime: final_mime,
                     };
                 }
             }
@@ -1551,6 +1797,21 @@ fn handle_batch(
         }
         obj
     };
+
+    if batch_after != AfterAction::None {
+        flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+        return attach_after_capture(
+            summary,
+            batch_after,
+            None,
+            None,
+            true,
+            24,
+            batch_grid,
+            config,
+            state,
+        );
+    }
 
     if let Some((image_base64, mime)) = last_image {
         DaemonResponse::Batch {
@@ -3849,15 +4110,44 @@ fn send_submit_return(
     );
 }
 
-fn read_clipboard(
+fn read_clipboard_bytes(
+    requested_mime: Option<&str>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
-) -> Result<String> {
+) -> Result<(String, Vec<u8>)> {
     if !state.client_owns_clipboard && !state.x11_owns_clipboard {
-        return Ok(state.clipboard_text.clone());
+        return match state.lookup_compositor_clipboard(requested_mime) {
+            Some((mime, bytes)) => Ok((mime, bytes.to_vec())),
+            None => Ok((
+                requested_mime
+                    .unwrap_or("text/plain;charset=utf-8")
+                    .to_string(),
+                Vec::new(),
+            )),
+        };
     }
+
+    let target_mime = if let Some(req) = requested_mime {
+        req.to_string()
+    } else {
+        let (avail, _) = state.clipboard_mimes();
+        let preferred_text = crate::state::TEXT_CLIPBOARD_MIMES
+            .iter()
+            .find(|&&m| avail.iter().any(|a| a == m))
+            .copied();
+        if let Some(t) = preferred_text {
+            t.to_string()
+        } else if let Some(first) = avail.into_iter().next() {
+            first
+        } else if state.x11_owns_clipboard {
+            "UTF8_STRING".to_string()
+        } else {
+            "text/plain;charset=utf-8".to_string()
+        }
+    };
+
     let (read_fd, write_fd) = rustix::pipe::pipe()
         .map_err(|err| Error::Protocol(format!("clipboard pipe failed: {err}")))?;
     if state.x11_owns_clipboard {
@@ -3866,7 +4156,7 @@ fn read_clipboard(
         {
             wm.send_selection(
                 SelectionTarget::Clipboard,
-                "UTF8_STRING".to_string(),
+                target_mime.clone(),
                 write_fd,
                 xloop.handle(),
             )
@@ -3875,21 +4165,17 @@ fn read_clipboard(
             false
         };
         if !sent {
-            return Ok(state.clipboard_text.clone());
+            return Ok((target_mime, Vec::new()));
         }
     } else {
         let seat = state.seat.clone();
-        let req_res = request_data_device_client_selection(
-            &seat,
-            "text/plain;charset=utf-8".to_string(),
-            write_fd,
-        );
+        let req_res = request_data_device_client_selection(&seat, target_mime.clone(), write_fd);
         if req_res.is_err() {
-            return Ok(state.clipboard_text.clone());
+            return Ok((target_mime, Vec::new()));
         }
     }
 
-    const MAX_CLIP: usize = 1024 * 1024;
+    let max_clip = crate::state::MAX_CLIPBOARD_BYTES;
     let mut reader = fs::File::from(read_fd);
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -3921,25 +4207,219 @@ fn read_clipboard(
         };
         if pipe_ready.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
             match reader.read(&mut chunk) {
-                Ok(0) => {
-                    let text = String::from_utf8_lossy(&buf).into_owned();
-                    state.clipboard_text = text.clone();
-                    return Ok(text);
-                }
+                Ok(0) => return Ok((target_mime, buf)),
                 Ok(n) => {
-                    let take = n.min(MAX_CLIP.saturating_sub(buf.len()));
+                    let take = n.min(max_clip.saturating_sub(buf.len()));
                     buf.extend_from_slice(&chunk[..take]);
-                    if buf.len() >= MAX_CLIP {
-                        let text = String::from_utf8_lossy(&buf).into_owned();
-                        state.clipboard_text = text.clone();
-                        return Ok(text);
+                    if buf.len() >= max_clip {
+                        return Ok((target_mime, buf));
                     }
                 }
                 Err(_) => break,
             }
         }
     }
-    Ok(state.clipboard_text.clone())
+    Ok((target_mime, buf))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_clipboard_read(
+    requested_mime: Option<&str>,
+    save_name: Option<&str>,
+    encoding: Option<&str>,
+    config: &DaemonConfig,
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+) -> DaemonResponse {
+    if let Some(name) = save_name
+        && (name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+            || name.contains(".."))
+    {
+        return err_resp(Error::InvalidArgument(format!(
+            "invalid clipboard save_name '{name}'; must be a single filename"
+        )));
+    }
+    let (mimes, owner) = state.clipboard_mimes();
+    let (mime, bytes) =
+        match read_clipboard_bytes(requested_mime, display, wl_listener, state, last_frame_tick) {
+            Ok(v) => v,
+            Err(err) => return err_resp(err),
+        };
+    state.emit_event(AgentEventKind::Clipboard {
+        action: "read".into(),
+        bytes: bytes.len(),
+    });
+
+    let mut data = json!({
+        "ok": true,
+        "mime": mime,
+        "mimes": mimes,
+        "owner": owner,
+        "bytes": bytes.len(),
+    });
+
+    if let Some(name) = save_name {
+        let out_path = config.paths.out.join(name);
+        if let Err(err) = fs::write(&out_path, &bytes) {
+            return err_resp(Error::Io {
+                path: out_path,
+                source: err,
+            });
+        }
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("path".into(), json!(out_path.display().to_string()));
+            obj.insert("sha256".into(), json!(&digest[..16]));
+        }
+    }
+
+    let enc = encoding.unwrap_or("auto");
+    let is_image = matches!(
+        mime.to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/webp"
+    );
+    let is_text = crate::state::is_plain_text_mime(&mime)
+        || mime.to_ascii_lowercase().starts_with("text/")
+        || mime.eq_ignore_ascii_case("application/json");
+
+    if enc == "base64" {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(
+                "base64".into(),
+                json!(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+            );
+        }
+        return DaemonResponse::Ok { data };
+    }
+
+    if is_image && !bytes.is_empty() && save_name.is_none() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return DaemonResponse::Batch {
+            data,
+            image_base64: Some(b64),
+            mime: Some(mime),
+        };
+    }
+
+    if enc == "utf8" || is_text || bytes.is_empty() {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(
+                "text".into(),
+                json!(String::from_utf8_lossy(&bytes).into_owned()),
+            );
+        }
+        return DaemonResponse::Ok { data };
+    }
+
+    if let Ok(s) = std::str::from_utf8(&bytes) {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("text".into(), json!(s));
+        }
+    } else if save_name.is_none()
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert(
+            "base64".into(),
+            json!(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+        );
+    }
+    DaemonResponse::Ok { data }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_request_human(
+    reason: String,
+    timeout_ms: u64,
+    after: AfterAction,
+    grid: u32,
+    config: &DaemonConfig,
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+) -> DaemonResponse {
+    let clean_reason: String = reason
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect();
+    if clean_reason.is_empty() {
+        return err_resp(Error::InvalidArgument(
+            "request_human requires a non-empty reason".into(),
+        ));
+    }
+    if after == AfterAction::RegionCrop {
+        return err_resp(Error::InvalidArgument(
+            "request_human does not support after='region_crop'".into(),
+        ));
+    }
+    let timeout_clamped = timeout_ms.clamp(5_000, 600_000);
+    let started_at = Instant::now();
+    let deadline = started_at + Duration::from_millis(timeout_clamped);
+
+    state.pending_human_action = None;
+    state.active_human_request = Some(crate::state::ActiveHumanRequest {
+        reason: clean_reason.clone(),
+        started_at,
+        timeout_ms: timeout_clamped,
+    });
+    state
+        .watch
+        .broadcast_human_request(true, Some(clean_reason.clone()), Some(timeout_clamped));
+    state.emit_event(AgentEventKind::Wait {
+        kind: "human".into(),
+        detail: preview_text(&clean_reason, 36),
+    });
+
+    let mut outcome = "timed_out";
+    while Instant::now() < deadline {
+        pump_wayland(display, wl_listener, state, last_frame_tick);
+        if let Some(action) = state.pending_human_action.take() {
+            outcome = match action {
+                unbox_core::HumanControlAction::Resume => "resumed",
+                unbox_core::HumanControlAction::Cancel => "cancelled",
+            };
+            break;
+        }
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(20));
+        wait_wayland_or_timeout(
+            display,
+            wl_listener,
+            None,
+            state.xwayland_poll_fd(),
+            rem,
+            last_frame_tick,
+            !state.windows.is_empty() || state.watch.has_subscribers(),
+        );
+    }
+
+    // Always clean up active human request state and release any held human keys/buttons.
+    state.active_human_request = None;
+    state.pending_human_action = None;
+    state.release_all_keys();
+    state.release_all_pointer_buttons();
+    state.watch.broadcast_human_request(false, None, None);
+
+    let data = json!({
+        "ok": outcome == "resumed",
+        "status": outcome,
+        "reason": clean_reason,
+        "elapsed_ms": started_at.elapsed().as_millis() as u64,
+    });
+    if after != AfterAction::None {
+        flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+        return attach_after_capture(data, after, None, None, true, 24, grid, config, state);
+    }
+    DaemonResponse::Ok { data }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5531,6 +6011,8 @@ mod tests {
             0,
             false,
             false,
+            AfterAction::None,
+            0,
             &mut display,
             &wl_listener,
             &mut state,
