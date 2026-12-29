@@ -402,6 +402,14 @@ pub struct ShotCacheKey {
     pub has_save_path: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct ObservedFrame {
+    pub window_id: Option<u64>,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 pub struct UnboxCompositor {
     pub start_time: Instant,
     pub dh: DisplayHandle,
@@ -449,6 +457,7 @@ pub struct UnboxCompositor {
     pub last_shot_bytes: usize,
     pub last_shot_dims: (u32, u32),
     pub last_shot_origin: [i32; 2],
+    pub last_observed_frame: Option<ObservedFrame>,
     pub frame_gen: u64,
     pub last_commit_at: Instant,
     pub last_input_at: Option<Instant>,
@@ -599,6 +608,7 @@ impl UnboxCompositor {
             last_shot_bytes: 0,
             last_shot_dims: (0, 0),
             last_shot_origin: [0, 0],
+            last_observed_frame: None,
             frame_gen: 1,
             last_commit_at: Instant::now(),
             last_input_at: None,
@@ -793,6 +803,21 @@ impl UnboxCompositor {
                     (self.resolution.width as f64, self.resolution.height as f64).into(),
                 )
             })
+    }
+
+    pub fn record_observed_frame(
+        &mut self,
+        window_id: Option<u64>,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        self.last_observed_frame = Some(ObservedFrame {
+            window_id,
+            width,
+            height,
+            rgba: rgba.to_vec(),
+        });
     }
 
     pub fn pointer_constraint_kind(&self) -> Option<&'static str> {

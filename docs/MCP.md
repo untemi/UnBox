@@ -1,88 +1,149 @@
 # MCP contract
 
-`unbox mcp` is a stdio JSON-RPC 2.0 server for isolated headless desktop
-sessions (supporting both single-session callers and multiple concurrent
-isolated sessions over a single shared MCP process).
+`unbox mcp` is a stdio JSON-RPC 2.0 server for isolated headless Wayland
+desktop sessions (supporting both single-session callers and multiple
+concurrent isolated sessions over one shared MCP process).
 
 **Contract version:** 2.3.2
 **Tool count:** 10
 **Schema owner:** `crates/unbox-mcp/src/tools.rs`
 
-## Transport
+## Transport & Media
 
-- One JSON object per line on stdin and stdout (maximum 16 MiB).
-- Protocol version: `2025-06-18`.
-- Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`,
-  `tools/call`.
-- Tool success returns `content` with one JSON text block and, for screenshots
-  (unless `no_image: true`) or `click`/`type`/`wait` with `after` enabled, one
-  base64 `image` block. For MCP hosts with small inline media limits, `unbox mcp`
-  accepts `--max-inline-bytes <BYTES>` (re-encodes oversized inline images into
-  a compact lossy WebP preview, with progressive JPEG fallback, fitting under
-  `<BYTES>` while still saving the full requested capture at `path` /
-  `shot_path`, setting `inline_preview: true`, `inline_bytes`, and
-  `inline_format`) or `--no-inline-images` (saves to `path` / `shot_path` and
-  returns JSON metadata only, setting `inline_omitted: true`).
-- Tool errors return `isError: true` with a prefixed text message
-  (`invalid_args:`, `no_session:`, `window_not_found:`, `timed_out:`,
-  `no_change:`, `assertion_failed:`, `sandbox_error:`, `protocol_error:`,
-  `not_found:`, `io_error:`). When `wait` times out or `click`/`type` fails
-  `expect_change` with `after` set (`full`, `thumbnail`, `region_crop`, or
-  `changed_crop` on `wait`), the settled capture is still saved (appending
-  `(shot: <path>)` to the error text) and attached as an `image` block subject
-  to `--max-inline-bytes` and `--no-inline-images`.
+- One JSON object per line on stdin/stdout (max 16 MiB), protocol `2025-06-18`.
+- Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
+- Success returns one JSON text block plus an optional base64 `image` block (on screenshots and `after` captures).
+- Optional host CLI flags control inline image size while still saving full-res captures to `path` / `shot_path`:
+  - `--max-inline-bytes <BYTES>`: re-encodes oversized inline previews to compact lossy WebP (with progressive JPEG fallback), setting `inline_preview: true`, `inline_bytes`, and `inline_format`.
+  - `--no-inline-images`: omits inline `image` blocks and sets `inline_omitted: true`.
+- Errors return `isError: true` with a prefixed code (`invalid_args:`, `no_session:`, `window_not_found:`, `timed_out:`, `no_change:`, `assertion_failed:`, `sandbox_error:`, `protocol_error:`, `not_found:`, `io_error:`). On `timed_out:` and `no_change:` errors with `after` set (`full`, `thumbnail`, `region_crop`, or `changed_crop` on `wait`), the settled capture is still saved (`(shot: <path>)`) and attached.
 
-## Security model
+## Security & Multi-Session Isolation
 
-The host user declares the initial sandbox policy when launching `unbox mcp`
-(`--ro`, `--cow`, `--rw`, `--allow-type-file`, `--net`, `--gpu`, `--no-gpu`,
-`--xwayland`, `--allow-32bit`, `--max-procs`, `--no-sandbox`). GPU passthrough (`/dev/dri` + hardware
-GLES/dmabuf) is enabled automatically when a usable host render node is present
-and falls back to Pixman CPU rendering otherwise (or with `--no-gpu`). The MCP
-server exposes **zero tools** to self-approve host mounts, enable networking, or
-disable sandboxing. At runtime, an agent may call
-`session {action: "request_access", ...}` to display a host-side always-on-top
-native approval overlay (`unbox internal-prompt`) on the user's real desktop;
-sensitive credential paths are always hard-blocked, `Allow` is armed only after
-a 500ms anti-clickjacking cooldown, the user can downgrade `rw` requests to
-overlayfs `cow` with one click, and only explicit human approval updates the
-live session policy for subsequent `exec` launches.
+- Initial sandbox policy is declared only by the host user (`--ro`, `--cow`, `--rw`, `--allow-type-file`, `--net`, `--gpu`, `--no-gpu`, `--xwayland`, `--allow-32bit`, `--max-procs`, `--no-sandbox`). GPU passthrough (`/dev/dri` + GLES/dmabuf) is automatic when usable, falling back to Pixman CPU rendering.
+- No MCP tool can self-approve host mounts, enable networking, or disable sandboxing. `session {action: "request_access"}` opens a host-side always-on-top approval overlay (`unbox internal-prompt`) with a sensitive-path blocklist, 500ms arming cooldown, 60s auto-deny, and one-click `Safe COW` downgrade for `rw`.
+- Sessions detach cleanly and persist across callers until `session {action: "stop"}` or `unbox stop` (with exited daemon children reaped cleanly).
+- Concurrent MCP servers hold exclusive `flock` leases (`mcp-owner.lock`), and concurrent sessions on a shared MCP server automatically lease isolated sub-bases (`<base>/agents/mcp-<pid>[-N]`) with concurrent worker-thread dispatch.
+- Every tool accepts optional `session` (`session_id` or `name`); omitting it works with 0 or 1 active sessions and fails fast when 2+ sessions are live.
 
-Sessions spawned via `session {action: "start"}` detach cleanly into their own
-process group and persist across short-lived callers until explicitly stopped
-with `session {action: "stop"}` or `unbox stop` (with exited daemon children
-reaped cleanly so long-lived MCP processes never accumulate `<defunct>` zombies).
-Each live `unbox mcp` process holds an exclusive kernel `flock` lease on its
-root base directory (`mcp-owner.lock`); if another live MCP server already owns
-that base, or if multiple concurrent sessions are started on the **same** shared
-`unbox mcp` process (e.g. a host harness multiplexing multiple agent threads
-over one stdio server), each concurrent session automatically leases its own
-isolated sub-base (`<base>/agents/mcp-<pid>[-N]`) and dispatches tool calls on
-concurrent worker threads without head-of-line blocking. Every tool accepts an
-optional `session` (`session_id` or `name`) parameter; omitting `session` works
-when zero or one session is active and fails fast with an ambiguity error when
-two or more sessions are live on the same MCP server so agents can never
-accidentally collide or stop each other's sessions.
+## Common Validation Rules
 
-## Tool inventory (10)
+- All 10 tools reject unknown top-level argument keys with `invalid_args:` (passing `from_x`/`from_y` to `click` returns an explicit hint to use `x`/`y` with `to_x`/`to_y`).
+- Coordinate arguments (`x`, `y`, `dx`, `dy`, `to_x`, `to_y`, `points`, `sample`, `region`, `mark`) accept finite JSON floats and round them to integers.
+- When `window` is unset, `grid`, `cursor`, `sample`, and `mark: [x, y]` all use screen-absolute coordinates (even when `region` is set).
 
-All 10 tools accept an optional `session` string (`session_id` or `name`,
-required whenever multiple sessions run concurrently on a shared MCP server).
-All tools reject unknown top-level argument keys with `invalid_args:` (and
-passing `from_x`/`from_y` to `click` returns an explicit hint to use `x`/`y`
-with `to_x`/`to_y`). Coordinate arguments (`x`, `y`, `dx`, `dy`, `to_x`,
-`to_y`, `points`, `sample`, `region`, `mark`) accept finite JSON floats and
-round them to integers.
+## Tool Overview (10)
 
-| Tool | Arguments and defaults | Behavior |
-|---|---|---|
-| `session` | `session`; `action`: `status` (default), `start`, `stop`, `resize`, `request_access`; `width`, `height`, or `res` (`WIDTHxHEIGHT`); `name`; `fresh` false; `xwayland` (optional bool, inherits host `--xwayland`); for `request_access`: `reason` (required), `net` false, `mounts` (`[{source, mode?, target?}]`, max 8) | Manage embedded compositor sessions. `start` attaches if a matching session is already running unless `fresh: true` is passed; calling `start` with a distinct `name` or `fresh: true` while another live session is active on the same MCP server automatically leases a brand-new isolated base without disturbing existing sessions (returning `session_id`, `name`, `base`, `shots_dir`, `out_dir`, `in_dir`, `isolated`, `active_sessions`, and `xwayland` display when enabled). Setting `xwayland: true` starts an isolated headless Xwayland server + `X11Wm` connected strictly to UnBox's embedded Wayland compositor (single-file socket bind-mount into sandbox `/tmp/.X11-unix/X<N>`, never host X11; requires `Xwayland` on the host). `status` returns `shots_dir`, `out_dir`, and `in_dir` when targeting one session, or lists all active sessions when multiple are running without `session`. `stop` requires `session` when multiple sessions are active and is idempotent when a named session is already stopped. `request_access` validates paths against a sensitive-path blocklist and opens an always-on-top native approval popup on the host user's real desktop (500ms arming cooldown, 60s auto-deny, optional one-click `Safe COW` downgrade for `rw`); returns `approved: bool` alongside a structured `status` (`"approved"`, `"denied"`, `"timed_out"`, or `"cancelled"`) and `decision`. Approved grants take effect on the next `exec`. |
-| `exec` | `command` (required); `background` false; `timeout_ms` 30000; `cwd`; `wait_window_ms` (default 3000 if background, else 0) | Run a shell command or launch a GUI app inside the sandbox (packaged Linux runtimes such as Flatpak work automatically without nested `bwrap`; missing explicit `flatpak run` targets fail cleanly). Background launches fail fast with stderr if the process exits non-zero before opening a window. |
-| `windows` | `action`: `list` (default), `focus`, `close`, `resize`, `move`, `maximize`; `window` (id or title/app_id query; optional, defaults to focused window); `x`, `y`, `width`, `height` | Inspect and control Wayland toplevel windows. `list` also returns live `popups` bounds (menus/tooltips), and mutating actions return refreshed geometry after pumping. |
-| `screenshot` | `window`; `region` `[x, y, w, h]`; `format` `jpeg` or `png` (default `jpeg`, or `png` when `save_name` ends with `.png`); `quality` 80 (1 to 100); `scale` 1.0 (0.1 to 4.0); `grid` 0 (0 to 1000); `mark` (`[x, y]` or `"last"`); `save_name`; `sample` (`[[x, y], ...]`, max 256); `no_image` false; `if_changed` false; `cursor` true | Capture directly from the compositor framebuffer after flushing pending Wayland frame callbacks and settling recent post-input commits (reports `frame_age_ms`). Draws the live pointer cursor and translucent cyan full-screen alignment hairlines (with a 14px clearance gap around the tip and edge coordinate badges) by default after sampling and diffing, and automatically suppresses the frozen compositor cursor overlay and omits stale `pointer` coordinates when `pointer_constraint` is `"locked"` (set `cursor: false` for a raw capture). Reports `pointer: [x, y]` (when unlocked) and `pointer_constraint` (when active) in metadata. When `window` is unset, `sample` and `mark: [x, y]` use screen-absolute coordinates even when `region` is set (matching `grid` and `cursor`), validated against the screen framebuffer; when `window` is set, they are window-relative. `grid` and `mark` work at any `scale` (including compact `0.5x` captures), scale bitmap labels to 2x only on large captures with roomy spacing (`min(w, h) >= 500` and scaled step `>= 64px`, staying 1x on narrow crops or tight grids and skipping colliding labels so UI icons/text stay readable), align labels to true clickable screen coordinates even on cropped or scaled regions, and omit the dashed half-step sub-grid on compact thumbnails (scaled spacing under 64px). Automatically saves to `<base>/shots/shot-NNNN.<ext>` (rolling cap of 64 auto-saved shots) or `<base>/shots/<save_name>` and returns `path` unless `no_image: true` without `save_name` (which also bypasses PNG/JPEG encoding). `if_changed: true` skips encoding, saving, and attaching an image when unchanged for the same format/quality/region/overlays/cursor (`unchanged: true`, `skipped: true`). `sample` reads exact RGB hex colors before overlays (up to 256 points). |
-| `click` | `action`: `click` (default), `move`, `drag`, `drag_path`, `down`, `up`, `scroll`; `x`, `y`, `dx`, `dy`, `steps`, `to_x`, `to_y`, `points`; `window`; `button` 1 (1 to 5); `count` 1 (1 to 5); `pace`: `compat` (default), `fast`, or `slow`; `hover_ms` (40 compat, 0 fast, 80 slow); `hold_ms` (50 compat, 8 fast, 110 slow); `duration_ms` (150 for drag; scaled by point count for `drag_path`; 10 to 5000); `direction` (`up`/`down`/`left`/`right`); `amount` 3; `scroll_dx` 0; `scroll_dy` 0; `modifiers`; `region` `[x, y, w, h]`; `check_change` false; `expect_change` false; `min_change_pct` 0 (0 to 100); `settle_ms` 350; `wait_ms` 0 (0 to 15000); `after`: `none` (default), `changed_crop`, `region_crop`, `full`, `thumbnail`; `crop_pad` 24; `grid` 0 | Send pointer input directly to the compositor (supporting `zwp_relative_pointer_manager_v1` and `zwp_pointer_constraints_v1` locked/confined surfaces). On `action: "move"`, `"click"`, `"drag"`, `"down"`, or `"up"`, pass either absolute `x`/`y` (or `to_x`/`to_y` on `drag`; `from_x`/`from_y` is rejected with a hint) or relative `dx`/`dy` deltas (-10000 to 10000, mutually exclusive with absolute coordinates) with optional `steps` (1 to 200) and `duration_ms` (10 to 5000). Use `action: "drag_path"` (or `action: "drag"` with `points`) and `points: [[x1, y1], ...]` (1 to 200 waypoints, mutually exclusive with `x`/`y`/`to_x`/`to_y`/`dx`/`dy`/`steps`) to hold the button down continuously across interpolated waypoints (1 point acts as a click/dab at that point). `drag` and multi-point `drag_path` add a brief final-endpoint dwell (`16ms` compat, `24ms` slow, `0ms` fast) before mouse-up so canvas apps with brush smoothing do not truncate stroke endings. Modifiers are deduplicated and pumped cleanly on release before returning. While `pointer_constraint` is `"locked"`, stale `pointer`/`x`/`y` coordinates are omitted from responses, absolute `x`/`y`/`to_x`/`to_y` and `drag_path` inputs fail fast with `invalid_args:`, and omitting `x`/`y`/`dx`/`dy` on `action: "click"` clicks in place (no `dx: 0, dy: 0` required). Clicks auto-hover with a frame-synced cross-panel approach before pressing, and the diff baseline is captured after hover settles. `pace: "fast"` reduces input pacing for rapid local bursts; `pace: "slow"` increases hover/hold timings (80ms hover, 110ms hold) for remote-rendered or frame-polled UIs. Optional `wait_ms` pumps an extra post-input delay before settling and capturing `after`. `region` scopes change detection and `after: "region_crop"` to a sub-rectangle. Diff checks immediately flush pending frame callbacks, ignore sub-threshold GPU noise (`4/255`), support `min_change_pct` (0 to 100, default 0) so `expect_change` does not resolve prematurely on tiny hover highlights or 1px cursor blinks, re-check after a final settle flush before failing `expect_change` with `no_change:`, and report `changed`, `changed_box`, `changed_pct`, `popup_count`/`popups` when popups are open, and `popup_delta` on transitions. All `after` modes (`changed_crop`, `region_crop`, `full`, `thumbnail`) wait a brief quiet settle window after the first frame commit (allowing animating dialogs/popups to finish opening without slowing down fast or unchanged paths), support true-screen-coordinate `grid` (including on `thumbnail`), suppress the frozen cursor overlay and stale `pointer` metadata when `pointer_constraint` is `"locked"`, report metadata, `pointer` (when unlocked), `pointer_constraint` (when active), and `frame_age_ms`, and attach the JPEG (`shot_path`) in the same response. `after: "full"` always saves 1:1 to `shot_path` while inline previews still obey host `--max-inline-bytes`. `after: "region_crop"` requires `region` and returns a 1:1 cropped JPEG of that exact panel even when `changed` is false. On `expect_change` `no_change:` errors, `full`, `thumbnail`, and `region_crop` still save and attach the capture (with `(shot: <path>)` in the error text); `changed_crop` stays image-free when nothing changed. |
-| `type` | `action`: `type` (default), `key`, `hotkey`, `down`, `up`, `release`; `text`; `text_file`; `key`; `combo`; `x`, `y`; `window`; `pace`: `compat` (default), `fast`, or `slow`; `delay_ms` (4 for type / 20 for key tap in compat, 1 fast, 100 slow; up to 250 for `type`, up to 5000 for `key`); `hold_ms` (optional on `key`, 1 to 10000); `method`: `auto` (default), `keys`, `paste`; `focus_click` false (`bool` or `1` to `3`, requires `x`/`y`); `clear` false (`action: "type"` only); `submit` false (`action: "type"` only); `region` `[x, y, w, h]`; `check_change` false; `expect_change` false; `min_change_pct` 0 (0 to 100); `settle_ms` 350; `wait_ms` 0 (0 to 15000); `after`: `none` (default), `changed_crop`, `region_crop`, `full`, `thumbnail`; `crop_pad` 24; `grid` 0 | Send keyboard input directly to the focused or specified window (supports XKB/numpad keys `KP_0`-`KP_9`, `KP_Decimal`, `KP_Enter`, `KP_Add`, `KP_Subtract`, `KP_Multiply`, `KP_Divide`, `F1`-`F24`, right modifiers, and punctuation aliases). Optional `x`/`y` moves the pointer into a sub-panel before sending keys for pointer-routed apps; add `focus_click: true` (or integer `1` to `3`) with `x`/`y` to click to focus before typing, `clear: true` to send `ctrl+a` + `BackSpace` before typing, and `submit: true` to send `Return` after typing. Modifiers are deduplicated and flush cleanly before the main key press, and consecutive shifted characters coalesce Shift. On `action: "key"`, `hold_ms` (1 to 10000ms) or `delay_ms` (up to 5000ms) holds a single key in one call. On `action: "type"`, `text_file` (mutually exclusive with `text`, max 4096 bytes UTF-8) types a host file's contents strictly via keystrokes without ever exposing the text in MCP responses or watch logs; sensitive credential/system paths are hard-blocked, `/sandbox/in` and human-declared `--allow-type-file <DIR>` paths are preapproved, and other regular host files require explicit host-desktop approval via `unbox internal-prompt`. `method: "auto"` uses keystrokes up to 128 ASCII chars and in-process clipboard paste for longer or non-ASCII text (`"keys"` forces key events; `"paste"` forces paste). Supports `pace`, `wait_ms`, `region`, `check_change`, `expect_change`, `min_change_pct`, `after` (including `region_crop`; `full`/`thumbnail`/`region_crop` still attach on `no_change:` errors while inline previews obey host `--max-inline-bytes`), and `grid`. |
-| `wait` | `kind`: `time` (default), `window`, `window_gone`, `stable`, `change`; `window`; `region` `[x, y, w, h]`; `ms` 500 (0 to 180000); `timeout_ms` 5000 (50 to 300000); `quiet_ms` 300; `min_change_pct` 0 (0 to 100, `change` only); `after`: `none` (default), `changed_crop`, `region_crop`, `full`, `thumbnail`; `crop_pad` 24; `grid` 0 | Wait for time (up to 180s), a window to open/close, framebuffer pixels to change (`change`, timeout up to 300s, returns `changed_box` and `changed_pct`), or framebuffer pixels to stop changing (`stable`, which flushes pending frame callbacks, waits briefly for an initial post-input commit when called right after input, and reports `commits_seen` and `frame_age_ms`). `stable` and `change` honor optional `window` and `region` scoping. On `kind: "change"`, `min_change_pct` enables noise-tolerant (`4/255`) percentage thresholding measured relative to `region` (diff-throttled to 100ms on continuous streams) so small animated spinners or video jitter do not resolve early; scope `region` tightly around the target status area for subtle transitions. Timeout errors report the last observed percentage (plus `peak` when higher by at least `0.01%`). Optional `after` (`full`, `thumbnail`, `region_crop` requiring `region`, or `changed_crop` falling back to `region` or full screen) and `grid` attach a settled post-wait capture directly in the same response, including on `timed_out:` errors (with `(shot: <path>)` in the error text). |
-| `clipboard` | `action`: `read`, `write`; `text` | Read or write the isolated compositor clipboard (host clipboard is never touched). |
-| `files` | `action`: `list`, `put`, `get`; `name`; `text` or `base64` (max 10 MiB); `encoding`: `auto` (default), `utf8`, `base64`; `overwrite` false | Exchange UTF-8 or binary files strictly through `/sandbox/in` and `/sandbox/out` (which persists under `<base>/out` across `session stop`), and list `in`, `out`, and `shots`. `get` with `encoding: "auto"` returns `text` for valid UTF-8 and `base64` for binary files. Rejects path separators and symlinks. |
-| `batch` | `vars` (object); `step_delay_ms` 0 (0 to 2000); `compact` true; `continue_on_error` false; `steps` (1 to 500 expanded items of `{label?, tool, args}` or `{label?, repeat, steps}` where `tool` is `click`, `type`, `wait`, `windows`, `screenshot`, `exec`, `clipboard`, or `assert`) | Run a parameterized multi-step sequence in one daemon-side RPC round trip. Individual `click` and `type` steps support per-step `pace` and `wait_ms`, and appending a trailing `screenshot` step (or `after` on the final step) fuses final capture while bypassing image encoding for intermediate unsaved screenshots. Supports `${var}` substitution (preserving native JSON types for exact `"${var}"`), nested `repeat` blocks (integer count or array of objects/values binding `${index}`, e.g. `{"label": "loop", "repeat": 3, "steps": [{"tool": "click", "args": {"x": 100, "y": 200}}]}` with no top-level `tool`/`args`), lightweight `assert` steps (`kind: "pixel_equals"` with `x`, `y`, `hex`, optional `tolerance` 0 to 255, optional `negate`; `kind: "window_exists"` with optional `window`, optional `negate`; `kind: "file_exists"` with `name`, optional `dir` `"out"`/`"in"`/`"shots"`, optional `min_bytes`, optional `negate`), compact per-step `trace` summaries (with labels) even when `compact: true`, and optional `continue_on_error: true`. With `compact: true`, `steps` omits routine `click`/`type`/`wait`/`screenshot` payloads even when labeled, keeping data-bearing `exec`/`clipboard`/`windows`/sampled steps, non-shot `changed` diffs, failed steps under `continue_on_error`, and `last_screenshot`. Validates top-level keys on every regular and `repeat` step object (`label`, `tool`, `args`, `repeat`, `steps`) and fails fast with `invalid_args:` when tool parameters are placed outside `"args": {...}`, when nested `tool: "batch"` is used (hinting to use a `repeat` block), or when expanded steps exceed 500 (reporting the exact expanded count without echoing the payload). Stringified JSON object `args` are auto-parsed; non-object `args` fail fast with `step[i].args must be a JSON object`. Validation failures report `validation_error_step` and `completed_steps: 0`. Attaches the last captured image. |
+| Tool | Purpose |
+|---|---|
+| `session` | Start, inspect, resize, stop isolated sessions, or request host access approval. |
+| `exec` | Run shell commands or launch GUI apps inside the sandbox. |
+| `windows` | List toplevel windows and live popups; focus, close, resize, move, or maximize. |
+| `screenshot` | Capture framebuffer (full/window/region) with optional grid, mark, cursor, or RGB pixel samples. |
+| `click` | Send pointer input (`click`, `move`, `drag`, `drag_path`, `scroll`, `down`, `up`) with change checks and `after` capture. |
+| `type` | Send keyboard input (`type`, `key`, `hotkey`, `down`, `up`, `release`), single-call form fills, and redacted `text_file` typing. |
+| `wait` | Wait for time, window open/close, pixel stability, or pixel change (`min_change_pct`, `since_last_shot`) with optional `after`. |
+| `clipboard` | Read or write the isolated compositor clipboard. |
+| `files` | Transfer UTF-8 or base64 files (max 10 MiB) through `/sandbox/in` and `/sandbox/out`. |
+| `batch` | Run up to 500 expanded steps in one round trip with `vars`, `repeat`, `assert`, and fused final capture. |
+
+## Tool Reference
+
+### `session`
+
+- **Args:** `session`; `action`: `status` (default), `start`, `stop`, `resize`, `request_access`; `width` (320 to 3840), `height` (240 to 2160), or `res` (`WIDTHxHEIGHT`); `name` (max 32 chars); `fresh` (false); `xwayland` (optional bool).
+- **`request_access` args:** `reason` (required), `net` (false), `mounts` (`[{source, mode?: "ro"|"cow"|"rw", target?}]`, max 8).
+- **Behavior:** `start` attaches unless `fresh: true` or a distinct `name` leases a new isolated base (returns `session_id`, `name`, `base`, `shots_dir`, `out_dir`, `in_dir`, `isolated`, `active_sessions`, and `xwayland`). `request_access` returns `approved`, `status` (`"approved"`, `"denied"`, `"timed_out"`, `"cancelled"`), and `decision`; grants apply on the next `exec`. `stop` is idempotent for named sessions.
+
+### `exec`
+
+- **Args:** `command` (required); `background` (false); `timeout_ms` (30000, 100 to 300000); `cwd`; `wait_window_ms` (default 3000 if `background`, else 0; max 15000).
+- **Behavior:** Runs binaries or packaged Linux app IDs (Flatpak runs natively without nested `bwrap`). Background launches wait for the first non-blank frame and fail fast with stderr if the process exits non-zero before opening a window.
+
+### `windows`
+
+- **Args:** `action`: `list` (default), `focus`, `close`, `resize`, `move`, `maximize`; `window` (id or title/app_id substring; defaults to focused window); `x`, `y`, `width`, `height`.
+- **Behavior:** `list` returns toplevel `windows` and live `popups` bounds; mutating actions return refreshed geometry after pumping.
+
+### `screenshot`
+
+- **Args:** `window`; `region` `[x, y, w, h]`; `format` (`jpeg` default, or `png` when `save_name` ends with `.png`); `quality` (80, 1 to 100); `scale` (1.0, 0.1 to 4.0); `grid` (0, 0 to 1000); `mark` (`[x, y]` or `"last"`); `save_name`; `sample` (`[[x, y], ...]`, max 256); `no_image` (false); `if_changed` (false); `cursor` (true).
+- **Behavior:**
+  - Flushes pending Wayland frame callbacks and settles recent commits (`frame_age_ms`).
+  - Auto-saves to `<base>/shots/shot-NNNN.<ext>` (rolling cap 64) or `<base>/shots/<save_name>` unless `no_image: true` without `save_name` (which skips encoding).
+  - Draws live pointer + cyan alignment hairlines (14px tip clearance) and edge badges after sampling/diffing; automatically suppresses the frozen cursor overlay and stale `pointer` metadata when `pointer_constraint` is `"locked"`.
+  - `grid` renders screen-aligned labels at any `scale`, uses 2x labels only when `min(w, h) >= 500` and scaled step `>= 64px` (staying 1x on narrow crops/tight grids and skipping colliding labels), and omits dashed half-step sub-grids below 64px spacing.
+  - `sample` reads exact pre-overlay RGB hex (screen-absolute when `window` is unset, even with `region`). `if_changed: true` skips encoding/saving unchanged frames (`unchanged: true`, `skipped: true`).
+
+### `click`
+
+- **Args:** `action`: `click` (default), `move`, `drag`, `drag_path`, `down`, `up`, `scroll`; `x`, `y`, `to_x`, `to_y`; `dx`, `dy` (-10000 to 10000), `steps` (1 to 200); `points` (`[[x, y], ...]`, 1 to 200); `window`; `button` (1, 1 to 5); `count` (1, 1 to 5); `pace`: `compat` (default), `fast`, `slow`; `hover_ms` (40/0/80); `hold_ms` (50/8/110); `duration_ms` (10 to 5000, default 150 for drag); `direction` (`up`/`down`/`left`/`right`), `amount` (3, 1 to 50), `scroll_dx`/`scroll_dy`; `modifiers`; `region`; `check_change` (false), `expect_change` (false), `min_change_pct` (0, 0 to 100), `settle_ms` (350, 20 to 3000), `wait_ms` (0, 0 to 15000); `after`: `none` (default), `changed_crop`, `region_crop`, `full`, `thumbnail`; `crop_pad` (24, 0 to 200); `grid` (0).
+- **Behavior:**
+  - Supports Wayland relative pointer motion and pointer constraints. Under `pointer_constraint: "locked"`, absolute `x`/`y`/`to_x`/`to_y`/`drag_path` fail fast with `invalid_args:`, `dx`/`dy` drives relative motion, and omitting coords on `click` clicks in place.
+  - `drag_path` (or `drag` with `points`) holds the button across 2 to 200 interpolated waypoints (1 point clicks/dabs). `drag` and multi-point `drag_path` add a final-endpoint dwell (`16ms` compat, `24ms` slow, `0ms` fast) before mouse-up so smoothed strokes do not truncate.
+  - `modifiers` are deduplicated and flushed on release.
+  - Change checks capture baseline after hover settles, ignore `<= 4/255` noise, enforce `min_change_pct` (relative to `region`), report `changed`, `changed_box`, `changed_pct`, `popups`, and `popup_delta`, and settle briefly before `after` capture (`full`, `thumbnail`, and `region_crop` also attach on `no_change:` errors).
+
+```json
+{"action": "drag", "x": 100, "y": 200, "to_x": 400, "to_y": 200, "after": "thumbnail"}
+{"action": "drag_path", "points": [[100, 100], [180, 140], [260, 110]], "pace": "compat"}
+```
+
+### `type`
+
+- **Args:** `action`: `type` (default), `key`, `hotkey`, `down`, `up`, `release`; `text`; `text_file`; `key`; `combo`; `x`, `y`; `window`; `pace`: `compat` (default), `fast`, `slow`; `delay_ms` (type: 4/1/100 up to 250; key: 20/1/100 up to 5000); `hold_ms` (`key` only, 1 to 10000); `method`: `auto` (default), `keys`, `paste`; `focus_click` (false, or `true` / `1..3` clicks, requires `x`/`y`); `clear` (false, `type` only); `submit` (false, `type` only); `region`, `check_change`, `expect_change`, `min_change_pct`, `settle_ms`, `wait_ms`, `after`, `crop_pad`, `grid`.
+- **Behavior:**
+  - Supports XKB/numpad keys (`KP_0`-`KP_9`, `KP_Decimal`, `KP_Enter`, `KP_Add`/`Subtract`/`Multiply`/`Divide`), `F1`-`F24`, right modifiers, and punctuation aliases. Deduplicates modifiers and coalesces Shift across runs.
+  - Form-fill shorthand: `x`/`y` + `focus_click` focuses the field, `clear: true` sends `ctrl+a` + `BackSpace`, and `submit: true` sends `Return` after typing.
+  - `method: "auto"` types `<= 128` ASCII chars via keys and pastes longer/non-ASCII text via isolated clipboard.
+  - `text_file` (<= 4096B UTF-8, exclusive with `text`) types via keystrokes without exposing contents in responses or logs (preapproved for `/sandbox/in` and `--allow-type-file`; other host files prompt the human; sensitive paths are hard-blocked).
+
+```json
+{"x": 1040, "y": 248, "focus_click": true, "clear": true, "text": "FF0000", "submit": true}
+```
+
+### `wait`
+
+- **Args:** `kind`: `time` (default), `window`, `window_gone`, `stable`, `change`; `window`; `region` `[x, y, w, h]`; `ms` (500, 0 to 180000); `timeout_ms` (5000, 50 to 300000); `quiet_ms` (300, 50 to 10000); `min_change_pct` (0, 0 to 100, `change` only); `since_last_shot` (false, `change` only); `after` (`none`, `changed_crop`, `region_crop`, `full`, `thumbnail`); `crop_pad` (24); `grid` (0).
+- **Behavior:**
+  - `stable` waits for commits to stop for `quiet_ms` (waiting briefly for an initial post-input commit when called right after input) and reports `commits_seen` and `frame_age_ms`.
+  - `change` supports `min_change_pct` (`4/255` noise tolerance, 100ms diff throttle on video streams) and reports last/peak observed `%` on timeout.
+  - `since_last_shot: true` diffs against the raw framebuffer from the last `screenshot` or `after` capture returned to the agent (falling back to current frame if none matches), reporting `baseline: "last_shot"|"now"` and resolving immediately with `already_changed: true` if a fast loading screen finished before `wait` started.
+  - Optional `after` and `grid` attach a settled capture on both success and `timed_out:`.
+
+### `clipboard`
+
+- **Args:** `action`: `read` or `write` (required); `text` (for `write`).
+- **Behavior:** Reads or writes the isolated compositor clipboard (host clipboard is never touched).
+
+### `files`
+
+- **Args:** `action`: `list`, `put`, `get` (required); `name` (no path separators, no symlinks); `text` or `base64` (max 10 MiB, exclusive, for `put`); `encoding`: `auto` (default), `utf8`, `base64` (for `get`); `overwrite` (false).
+- **Behavior:** Transfers files strictly through `/sandbox/in` (`put`) and `/sandbox/out` (`get`, persists across `session stop`); `list` enumerates `in`, `out`, and `shots`.
+
+### `batch`
+
+- **Args:** `vars` (object); `step_delay_ms` (0, 0 to 2000); `compact` (true); `continue_on_error` (false); `steps` (1 to 500 expanded items).
+- **Step forms:**
+  - Action step: `{label?, tool, args}` where `tool` is `click`, `type`, `wait`, `windows`, `screenshot`, `exec`, `clipboard`, or `assert`.
+  - Repeat block: `{label?, repeat: N | [...], steps: [...]}` (no top-level `tool`/`args`; binds `${index}` and object keys or `${item}`).
+- **`assert` args:**
+  - `pixel_equals`: `{kind: "pixel_equals", x, y, hex: "#RRGGBB", tolerance?: 0..255, negate?}`
+  - `window_exists`: `{kind: "window_exists", window?, negate?}`
+  - `file_exists`: `{kind: "file_exists", name, dir?: "out"|"in"|"shots", min_bytes?, negate?}`
+- **Behavior:**
+  - Individual `click`/`type` steps support per-step `pace` and `wait_ms`. Appending a trailing `screenshot` step (or `after` on the final step) fuses final capture while skipping image encoding for intermediate unsaved screenshots.
+  - Exact `"${var}"` preserves native JSON types; stringified JSON object `args` are auto-parsed.
+  - With `compact: true`, `steps` omits routine `click`/`type`/`wait`/`screenshot` payloads while keeping `trace` (with labels), `last_screenshot`, data-bearing `exec`/`clipboard`/`windows`/sampled steps, non-shot `changed` diffs, and errors under `continue_on_error`.
+  - Pre-execution validation fails fast with `validation_error_step`, `completed_steps: 0`, exact expanded step counts when > 500, and a repeat-block hint on nested `tool: "batch"`.
+
+```json
+{
+  "vars": {"hex_x": 1040, "hex_y": 248},
+  "steps": [
+    {"label": "set-red", "tool": "type", "args": {"x": "${hex_x}", "y": "${hex_y}", "focus_click": true, "clear": true, "text": "D62828", "submit": true}},
+    {"label": "verify-swatch", "tool": "assert", "args": {"kind": "pixel_equals", "x": 1015, "y": 210, "hex": "#D62828", "tolerance": 8}},
+    {"label": "snap", "tool": "screenshot", "args": {"scale": 0.5, "grid": 100}}
+  ]
+}
+```

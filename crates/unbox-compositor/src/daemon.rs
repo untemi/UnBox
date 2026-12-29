@@ -907,6 +907,11 @@ fn dispatch_rpc_inner(
                 None
             };
 
+            // Record the raw pre-overlay framebuffer so `wait {kind: "change",
+            // since_last_shot: true}` can detect transitions that completed
+            // between this capture and the follow-up wait call.
+            state.record_observed_frame(target_id, rendered.width, rendered.height, &rendered.rgba);
+
             let encoded = match capture::process_rgba(
                 rendered.rgba,
                 rendered.width,
@@ -1204,6 +1209,7 @@ fn dispatch_rpc_inner(
             quiet_ms,
             ms,
             min_change_pct,
+            since_last_shot,
             after,
             crop_pad,
             grid,
@@ -1216,6 +1222,7 @@ fn dispatch_rpc_inner(
             quiet_ms,
             ms,
             min_change_pct,
+            since_last_shot,
             after,
             crop_pad,
             grid,
@@ -2908,6 +2915,7 @@ fn attach_after_capture(
         AfterAction::RegionCrop => 80,
         AfterAction::Full | AfterAction::ChangedCrop | AfterAction::None => 75,
     };
+    state.record_observed_frame(None, rendered.width, rendered.height, &rendered.rgba);
     let encoded = match capture::process_rgba(
         rendered.rgba,
         rendered.width,
@@ -4321,6 +4329,7 @@ fn handle_wait(
     quiet_ms: u64,
     ms: u64,
     min_change_pct: Option<f64>,
+    since_last_shot: bool,
     after: AfterAction,
     crop_pad: u32,
     grid: u32,
@@ -4354,6 +4363,11 @@ fn handle_wait(
                 "min_change_pct must be between 0 and 100".into(),
             ));
         }
+    }
+    if since_last_shot && kind != WaitKind::Change {
+        return err_resp(Error::InvalidArgument(
+            "since_last_shot is only supported with kind='change'".into(),
+        ));
     }
 
     let timeout = Duration::from_millis(timeout_ms.clamp(50, 300_000));
@@ -4554,17 +4568,47 @@ fn handle_wait(
             };
             let threshold = min_change_pct.unwrap_or(0.0);
             let channel_tol = if threshold > 0.0 { CHANGE_NOISE_TOL } else { 0 };
-            let (base_rgba, base_w, base_h) = capture_scoped_rgba(state, target_id, region)?;
+            let (base_rgba, base_w, base_h, used_last_shot) = if since_last_shot {
+                let from_last = state
+                    .last_observed_frame
+                    .as_ref()
+                    .filter(|obs| obs.window_id == target_id)
+                    .and_then(|obs| match region {
+                        Some(r) => crop_rgba_region(&obs.rgba, obs.width, obs.height, r)
+                            .ok()
+                            .map(|buf| (buf, r.width, r.height)),
+                        None => Some((obs.rgba.clone(), obs.width, obs.height)),
+                    });
+                match from_last {
+                    Some((rgba, w, h)) => (rgba, w, h, true),
+                    None => {
+                        let (rgba, w, h) = capture_scoped_rgba(state, target_id, region)?;
+                        (rgba, w, h, false)
+                    }
+                }
+            } else {
+                let (rgba, w, h) = capture_scoped_rgba(state, target_id, region)?;
+                (rgba, w, h, false)
+            };
+            if used_last_shot {
+                flush_frame_callbacks_now(display, wl_listener, state, last_frame_tick);
+            }
             let mut last_checked_gen = state.frame_gen;
+            let mut force_initial_check = used_last_shot;
             let mut last_diff_at: Option<Instant> = None;
             let mut last_observed_pct = 0.0f64;
             let mut peak_observed_pct = 0.0f64;
             let deadline = start + timeout;
-            while Instant::now() < deadline {
+            while force_initial_check || Instant::now() < deadline {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
-                let due_for_diff = threshold <= 0.0
+                let initial_check = force_initial_check;
+                let due_for_diff = initial_check
+                    || threshold <= 0.0
                     || last_diff_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(100));
-                if state.has_screen_changed_since(last_checked_gen) && due_for_diff {
+                if (initial_check || state.has_screen_changed_since(last_checked_gen))
+                    && due_for_diff
+                {
+                    force_initial_check = false;
                     let cur_gen = state.frame_gen;
                     last_diff_at = Some(Instant::now());
                     if let Ok((after_rgba, aw, ah)) = capture_scoped_rgba(state, target_id, region)
@@ -4572,13 +4616,23 @@ fn handle_wait(
                         if aw != base_w || ah != base_h {
                             let bbox = [0, 0, aw, ah];
                             changed_box = Some(bbox);
-                            return Ok(json!({
+                            let mut resp = json!({
                                 "ok": true,
                                 "changed": true,
                                 "changed_box": bbox,
                                 "changed_pct": 100.0,
                                 "elapsed_ms": start.elapsed().as_millis() as u64,
-                            }));
+                            });
+                            if since_last_shot && let Some(obj) = resp.as_object_mut() {
+                                obj.insert(
+                                    "baseline".into(),
+                                    json!(if used_last_shot { "last_shot" } else { "now" }),
+                                );
+                                if initial_check {
+                                    obj.insert("already_changed".into(), json!(true));
+                                }
+                            }
+                            return Ok(resp);
                         }
                         let stats = capture::diff_rgba_stats(
                             &base_rgba,
@@ -4598,16 +4652,29 @@ fn handle_wait(
                                 bbox[1] += r.y as u32;
                             }
                             changed_box = Some(bbox);
-                            return Ok(json!({
+                            let mut resp = json!({
                                 "ok": true,
                                 "changed": true,
                                 "changed_box": bbox,
                                 "changed_pct": stats.changed_pct,
                                 "elapsed_ms": start.elapsed().as_millis() as u64,
-                            }));
+                            });
+                            if since_last_shot && let Some(obj) = resp.as_object_mut() {
+                                obj.insert(
+                                    "baseline".into(),
+                                    json!(if used_last_shot { "last_shot" } else { "now" }),
+                                );
+                                if initial_check {
+                                    obj.insert("already_changed".into(), json!(true));
+                                }
+                            }
+                            return Ok(resp);
                         }
                     }
                     last_checked_gen = cur_gen;
+                }
+                if Instant::now() >= deadline {
+                    break;
                 }
                 let rem = deadline
                     .saturating_duration_since(Instant::now())
@@ -5394,6 +5461,110 @@ mod tests {
         );
         let mods = state.seat.get_keyboard().unwrap().modifier_state();
         assert!(!mods.ctrl && !mods.shift && !mods.alt && !mods.logo);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wait_change_since_last_shot_detects_already_completed_transition() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "unbox-wait-last-shot-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let paths = SessionPaths::for_session(&base, "wait-last-shot-test");
+        fs::create_dir_all(&paths.work).unwrap();
+        fs::create_dir_all(&paths.shots).unwrap();
+
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let dh = display.handle();
+        let res = Resolution::new(320, 240).unwrap();
+        let mut state = UnboxCompositor::new(dh, res, false).unwrap();
+        let wl_listener = ListeningSocket::bind_absolute(paths.wayland_sock.clone()).unwrap();
+        let config = DaemonConfig {
+            session_id: "wait-last-shot-test".into(),
+            host_home: base.clone(),
+            resolution: res,
+            policy: SandboxPolicy::default(),
+            paths,
+        };
+        let mut last_frame_tick = Instant::now();
+
+        // Simulate a prior captured frame (solid bright white) before the
+        // compositor transitioned to its current dark background.
+        let prev_white = vec![255u8; (res.width * res.height * 4) as usize];
+        state.record_observed_frame(None, res.width, res.height, &prev_white);
+
+        let resp = handle_wait(
+            WaitKind::Change,
+            None,
+            None,
+            Some(Rect {
+                x: 20,
+                y: 20,
+                width: 100,
+                height: 80,
+            }),
+            500,
+            300,
+            500,
+            Some(15.0),
+            true,
+            AfterAction::Thumbnail,
+            24,
+            0,
+            &config,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut last_frame_tick,
+        );
+        match resp {
+            DaemonResponse::Batch {
+                data,
+                image_base64,
+                mime,
+            } => {
+                assert_eq!(data["ok"], true);
+                assert_eq!(data["changed"], true);
+                assert_eq!(data["already_changed"], true);
+                assert_eq!(data["baseline"], "last_shot");
+                assert!(data["changed_pct"].as_f64().unwrap_or(0.0) >= 99.0);
+                assert!(image_base64.is_some());
+                assert_eq!(mime.as_deref(), Some("image/jpeg"));
+            }
+            other => panic!("expected immediate Batch response, got {other:?}"),
+        }
+
+        // Because the previous wait attached an `after` capture, `last_observed_frame`
+        // now matches the current screen, so a second `since_last_shot` wait without
+        // new commits must time out rather than false-positive.
+        let resp2 = handle_wait(
+            WaitKind::Change,
+            None,
+            None,
+            None,
+            80,
+            300,
+            500,
+            Some(5.0),
+            true,
+            AfterAction::None,
+            24,
+            0,
+            &config,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut last_frame_tick,
+        );
+        assert!(
+            matches!(resp2, DaemonResponse::Err { ref code, .. } if code == "timed_out"),
+            "expected timed_out when screen matches updated last_observed_frame, got {resp2:?}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
