@@ -157,7 +157,7 @@ pub fn list_tools() -> Vec<Value> {
                     "y": { "type": "integer" },
                     "dx": { "type": "integer", "minimum": -10000, "maximum": 10000, "description": "Relative X delta (mutually exclusive with x/y/to_x/to_y)." },
                     "dy": { "type": "integer", "minimum": -10000, "maximum": 10000, "description": "Relative Y delta (mutually exclusive with x/y/to_x/to_y)." },
-                    "steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Sub-steps for relative dx/dy motion." },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Sub-steps for relative dx/dy motion (auto-stepped for >24px moves unless steps=1)." },
                     "to_x": { "type": "integer" },
                     "to_y": { "type": "integer" },
                     "points": {

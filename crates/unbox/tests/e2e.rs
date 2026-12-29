@@ -1677,6 +1677,7 @@ fn mcp_relative_pointer_move_and_batch_misplaced_key_validation() {
     );
     assert_eq!(rel_click["ok"], true);
     assert_eq!(rel_click["relative"], true);
+    assert_eq!(rel_click["steps"], 2);
     assert_eq!(rel_click["button"], 1);
     assert_eq!(rel_click["x"], 120);
     assert_eq!(rel_click["y"], 115);

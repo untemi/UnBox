@@ -1668,6 +1668,43 @@ fn handle_window_action(
     }
 }
 
+fn resolve_relative_move_plan(
+    total_dx: i32,
+    total_dy: i32,
+    steps: Option<u32>,
+    duration_ms: Option<u64>,
+    pace: InputPace,
+    pointer_locked: bool,
+) -> (u32, u64) {
+    const AUTO_STEP_MIN_DIST: f64 = 24.0;
+    const AUTO_STEP_PX: f64 = 16.0;
+    const AUTO_STEP_MAX: f64 = 40.0;
+
+    let step_count = match (steps, duration_ms) {
+        (Some(s), _) => s.clamp(1, 200),
+        (None, Some(dur)) => (dur / 10).clamp(2, 100) as u32,
+        (None, None) => {
+            let dist = (total_dx as f64).hypot(total_dy as f64);
+            if dist > AUTO_STEP_MIN_DIST && (pointer_locked || pace != InputPace::Fast) {
+                (dist / AUTO_STEP_PX).ceil().clamp(2.0, AUTO_STEP_MAX) as u32
+            } else {
+                1
+            }
+        }
+    };
+    let move_dur_ms = match duration_ms {
+        Some(dur) => dur.clamp(10, 5000),
+        None if step_count > 1 => match pace {
+            InputPace::Fast if pointer_locked => (step_count as u64 * 4).min(150),
+            InputPace::Fast => 0,
+            InputPace::Compat => (step_count as u64 * 8).min(300),
+            InputPace::Slow => (step_count as u64 * 16).min(600),
+        },
+        None => 0,
+    };
+    (step_count, move_dur_ms)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_relative_move(
     total_dx: i32,
@@ -1680,20 +1717,9 @@ fn apply_relative_move(
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) -> u32 {
-    let step_count = match (steps, duration_ms) {
-        (Some(s), _) => s.clamp(1, 200),
-        (None, Some(dur)) => (dur / 10).clamp(2, 100) as u32,
-        (None, None) => 1,
-    };
-    let move_dur_ms = match duration_ms {
-        Some(dur) => dur.clamp(10, 5000),
-        None if step_count > 1 => match pace {
-            InputPace::Fast => 0,
-            InputPace::Compat => (step_count as u64 * 8).min(300),
-            InputPace::Slow => (step_count as u64 * 16).min(600),
-        },
-        None => 0,
-    };
+    let pointer_locked = state.pointer_constraint_kind() == Some("locked");
+    let (step_count, move_dur_ms) =
+        resolve_relative_move_plan(total_dx, total_dy, steps, duration_ms, pace, pointer_locked);
     let step_delay = if move_dur_ms > 0 && step_count > 1 {
         Some(Duration::from_millis(
             (move_dur_ms / step_count as u64).max(1),
@@ -5567,5 +5593,42 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn relative_move_plan_auto_steps_large_deltas_and_respects_overrides() {
+        // Small nudges remain single-step with zero delay.
+        assert_eq!(
+            resolve_relative_move_plan(12, -8, None, None, InputPace::Compat, true),
+            (1, 0)
+        );
+        // Large moves auto-step in compat and slow pace (~16px per step).
+        assert_eq!(
+            resolve_relative_move_plan(280, 180, None, None, InputPace::Compat, true),
+            (21, 168)
+        );
+        assert_eq!(
+            resolve_relative_move_plan(280, 180, None, None, InputPace::Slow, false),
+            (21, 336)
+        );
+        // Fast pace stays single-step when unlocked, but still auto-steps when pointer-locked.
+        assert_eq!(
+            resolve_relative_move_plan(280, 180, None, None, InputPace::Fast, false),
+            (1, 0)
+        );
+        assert_eq!(
+            resolve_relative_move_plan(280, 180, None, None, InputPace::Fast, true),
+            (21, 84)
+        );
+        // Explicit steps: 1 is always honored.
+        assert_eq!(
+            resolve_relative_move_plan(280, 180, Some(1), None, InputPace::Compat, true),
+            (1, 0)
+        );
+        // Very large deltas cap step count and duration.
+        assert_eq!(
+            resolve_relative_move_plan(2000, 0, None, None, InputPace::Compat, true),
+            (40, 300)
+        );
     }
 }
