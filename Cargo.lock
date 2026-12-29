@@ -1046,6 +1046,82 @@ dependencies = [
 ]
 
 [[package]]
+name = "gamut-bitstream"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6225409de654789b8805a3bd1be932b01a1d5c826b09dfb2f3eb0a6fcd92ab4b"
+dependencies = [
+ "gamut-core",
+]
+
+[[package]]
+name = "gamut-codec-abi"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dae90931763da5d308bffc7ff3a2286d96ac2c73729bc875113022a8dfdf3fd"
+
+[[package]]
+name = "gamut-color"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e944c7ca78ab295edc40575e75ae05f37e06fb5ea88860f6afda82f66e01e37d"
+dependencies = [
+ "gamut-core",
+ "gamut-dsp",
+]
+
+[[package]]
+name = "gamut-core"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab2429bb8cc3e34450dd0c60851ad406c1369f868a19bdfff5f18e9ccf2a77b4"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "gamut-dsp"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51f9f89dc21b03214a3bcde5732d3d3b3760f8087a9aeecfbe9b7c19683430bd"
+
+[[package]]
+name = "gamut-jpeg"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a365150ac0aa97b40350f6ff21279252b5da91a3568eb1858e8981fd7bd099a3"
+dependencies = [
+ "gamut-bitstream",
+ "gamut-codec-abi",
+ "gamut-color",
+ "gamut-core",
+ "gamut-dsp",
+]
+
+[[package]]
+name = "gamut-riff"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cdcd26a4d7d17752ed0c18e768de5838fa144cc64ef1bd61df6dfa9433f6d96"
+dependencies = [
+ "gamut-core",
+]
+
+[[package]]
+name = "gamut-webp"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9639d062c0f5533ce8daa21c93f99d6d0588ee911aae10c440c2a2e6f907c9f"
+dependencies = [
+ "gamut-bitstream",
+ "gamut-codec-abi",
+ "gamut-color",
+ "gamut-core",
+ "gamut-dsp",
+ "gamut-riff",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3059,6 +3135,9 @@ name = "unbox-compositor"
 version = "2.3.2"
 dependencies = [
  "base64",
+ "gamut-core",
+ "gamut-jpeg",
+ "gamut-webp",
  "image",
  "rustix 1.1.6",
  "serde",

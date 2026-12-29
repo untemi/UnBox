@@ -16,6 +16,7 @@ use unbox_core::{
 
 use crate::sessions::{SessionManager, StartPlan, StatusPlan, parse_session_selector};
 
+#[derive(Debug)]
 pub struct ToolOutput {
     pub text: Value,
     pub image: Option<(String, String)>,
@@ -117,7 +118,45 @@ fn send_daemon(base: &Path, req: &DaemonRequest) -> Result<ToolOutput, ToolError
     }
 }
 
+fn validate_allowed_keys(tool: &str, args: &Value, allowed: &[&str]) -> Result<(), String> {
+    let Some(obj) = args.as_object() else {
+        if args.is_null() {
+            return Ok(());
+        }
+        return Err(format!(
+            "invalid_args: {tool} arguments must be a JSON object"
+        ));
+    };
+    if tool == "click" && (obj.contains_key("from_x") || obj.contains_key("from_y")) {
+        return Err(
+            "invalid_args: click does not accept from_x/from_y; use x/y for the start point (with to_x/to_y for drag)"
+                .to_string(),
+        );
+    }
+    let mut unexpected: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if !unexpected.is_empty() {
+        unexpected.sort_unstable();
+        let keys = unexpected.join(", ");
+        return Err(format!(
+            "invalid_args: unknown argument key(s) [{keys}] for {tool}"
+        ));
+    }
+    Ok(())
+}
+
 fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
+    validate_allowed_keys(
+        "session",
+        args,
+        &[
+            "session", "action", "width", "height", "res", "name", "fresh", "xwayland", "reason",
+            "net", "mounts",
+        ],
+    )?;
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -319,6 +358,18 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
 }
 
 fn build_exec_request(args: &Value) -> Result<DaemonRequest, String> {
+    validate_allowed_keys(
+        "exec",
+        args,
+        &[
+            "session",
+            "command",
+            "background",
+            "timeout_ms",
+            "cwd",
+            "wait_window_ms",
+        ],
+    )?;
     let command = args
         .get("command")
         .and_then(Value::as_str)
@@ -359,6 +410,11 @@ fn handle_exec(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError>
 }
 
 fn build_windows_request(args: &Value) -> Result<DaemonRequest, String> {
+    validate_allowed_keys(
+        "windows",
+        args,
+        &["session", "action", "window", "x", "y", "width", "height"],
+    )?;
     let action_str = args.get("action").and_then(Value::as_str).unwrap_or("list");
     let action = match action_str {
         "list" => WindowOp::List,
@@ -387,6 +443,25 @@ fn handle_windows(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
 }
 
 fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
+    validate_allowed_keys(
+        "screenshot",
+        args,
+        &[
+            "session",
+            "window",
+            "region",
+            "format",
+            "quality",
+            "scale",
+            "grid",
+            "mark",
+            "save_name",
+            "sample",
+            "no_image",
+            "if_changed",
+            "cursor",
+        ],
+    )?;
     let (window_id, window_query) = parse_window_selector(args.get("window"));
     let region = parse_region(args.get("region"))?;
     let save_path = match args.get("save_name").and_then(Value::as_str) {
@@ -446,6 +521,43 @@ fn handle_screenshot(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, Tool
 }
 
 fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
+    validate_allowed_keys(
+        "click",
+        args,
+        &[
+            "session",
+            "action",
+            "x",
+            "y",
+            "dx",
+            "dy",
+            "steps",
+            "to_x",
+            "to_y",
+            "points",
+            "window",
+            "button",
+            "count",
+            "pace",
+            "hover_ms",
+            "hold_ms",
+            "duration_ms",
+            "direction",
+            "amount",
+            "scroll_dx",
+            "scroll_dy",
+            "modifiers",
+            "region",
+            "check_change",
+            "expect_change",
+            "min_change_pct",
+            "settle_ms",
+            "wait_ms",
+            "after",
+            "crop_pad",
+            "grid",
+        ],
+    )?;
     let mut action = match args
         .get("action")
         .and_then(Value::as_str)
@@ -510,6 +622,7 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         .get("expect_change")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let min_change_pct = opt_f64_range(args, "min_change_pct", 0.0, 100.0)?;
     let settle_ms = opt_u64_range(args, "settle_ms", 20, 3000)?.unwrap_or(350);
     let wait_ms = opt_u64_range(args, "wait_ms", 0, 15_000)?.unwrap_or(0);
 
@@ -590,6 +703,7 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         region,
         check_change,
         expect_change,
+        min_change_pct,
         settle_ms,
         wait_ms,
         after,
@@ -604,6 +718,37 @@ fn handle_click(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
 }
 
 fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
+    validate_allowed_keys(
+        "type",
+        args,
+        &[
+            "session",
+            "action",
+            "text",
+            "text_file",
+            "key",
+            "combo",
+            "x",
+            "y",
+            "window",
+            "pace",
+            "delay_ms",
+            "hold_ms",
+            "method",
+            "focus_click",
+            "clear",
+            "submit",
+            "region",
+            "check_change",
+            "expect_change",
+            "min_change_pct",
+            "settle_ms",
+            "wait_ms",
+            "after",
+            "crop_pad",
+            "grid",
+        ],
+    )?;
     let explicit_action = args.get("action").and_then(Value::as_str);
     let action = match explicit_action {
         Some("type") => KeyOp::Type,
@@ -673,6 +818,15 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
         return Err("invalid_args: hold_ms is only supported with action='key'".into());
     }
     let (window_id, window_query) = parse_window_selector(args.get("window"));
+    let focus_click = parse_focus_click(args.get("focus_click"))?;
+    if focus_click > 0 && x.is_none() {
+        return Err("invalid_args: focus_click requires x and y".into());
+    }
+    let clear = opt_bool(args, "clear")?.unwrap_or(false);
+    let submit = opt_bool(args, "submit")?.unwrap_or(false);
+    if (clear || submit) && action != KeyOp::Type {
+        return Err("invalid_args: clear and submit are only supported with action='type'".into());
+    }
     let check_change = args
         .get("check_change")
         .and_then(Value::as_bool)
@@ -681,6 +835,7 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
         .get("expect_change")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let min_change_pct = opt_f64_range(args, "min_change_pct", 0.0, 100.0)?;
     let settle_ms = opt_u64_range(args, "settle_ms", 20, 3000)?.unwrap_or(350);
     let wait_ms = opt_u64_range(args, "wait_ms", 0, 15_000)?.unwrap_or(0);
 
@@ -700,10 +855,14 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
         delay_ms,
         hold_ms,
         method,
+        focus_click,
+        clear,
+        submit,
         pace,
         region,
         check_change,
         expect_change,
+        min_change_pct,
         settle_ms,
         wait_ms,
         after,
@@ -718,6 +877,23 @@ fn handle_type(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError>
 }
 
 fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
+    validate_allowed_keys(
+        "wait",
+        args,
+        &[
+            "session",
+            "kind",
+            "window",
+            "region",
+            "ms",
+            "timeout_ms",
+            "quiet_ms",
+            "min_change_pct",
+            "after",
+            "crop_pad",
+            "grid",
+        ],
+    )?;
     let kind = match args.get("kind").and_then(Value::as_str).unwrap_or("time") {
         "time" => WaitKind::Time,
         "window" => WaitKind::Window,
@@ -756,6 +932,23 @@ fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
 }
 
 fn build_assert_request(args: &Value) -> Result<DaemonRequest, String> {
+    validate_allowed_keys(
+        "assert",
+        args,
+        &[
+            "kind",
+            "x",
+            "y",
+            "hex",
+            "tolerance",
+            "negate",
+            "window",
+            "name",
+            "dir",
+            "area",
+            "min_bytes",
+        ],
+    )?;
     let kind = args.get("kind").and_then(Value::as_str).ok_or_else(|| {
         "invalid_args: assert requires kind (pixel_equals, window_exists, or file_exists)"
             .to_string()
@@ -832,6 +1025,7 @@ fn handle_wait(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError>
 }
 
 fn build_clipboard_request(args: &Value) -> Result<DaemonRequest, String> {
+    validate_allowed_keys("clipboard", args, &["session", "action", "text"])?;
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -860,6 +1054,19 @@ const MAX_BATCH_STEPS: usize = 500;
 const MAX_REPEAT_DEPTH: usize = 4;
 
 fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
+    validate_allowed_keys(
+        "files",
+        args,
+        &[
+            "session",
+            "action",
+            "name",
+            "text",
+            "base64",
+            "encoding",
+            "overwrite",
+        ],
+    )?;
     let target = ctx.sessions.resolve(parse_session_selector(args))?;
     let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let state = session::load_live(&target.base).map_err(|e| e.to_string())?;
@@ -1019,6 +1226,18 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
 }
 
 fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
+    validate_allowed_keys(
+        "batch",
+        args,
+        &[
+            "session",
+            "vars",
+            "step_delay_ms",
+            "compact",
+            "continue_on_error",
+            "steps",
+        ],
+    )?;
     let steps = args
         .get("steps")
         .and_then(Value::as_array)
@@ -1040,12 +1259,33 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
         }
     }
 
-    let mut expanded = Vec::new();
-    expand_batch_steps(steps, &root_vars, 0, &mut expanded)?;
-    if expanded.is_empty() || expanded.len() > MAX_BATCH_STEPS {
+    let mut work_budget = 10_000usize;
+    let total_expanded = count_expanded_batch_steps(steps, &root_vars, 0, &mut work_budget)?;
+    if total_expanded == 0 {
         return Err(
             format!("invalid_args: batch requires 1 to {MAX_BATCH_STEPS} expanded steps").into(),
         );
+    }
+    if total_expanded > MAX_BATCH_STEPS {
+        return Err(format!(
+            "invalid_args: batch expanded to {total_expanded} steps; max is {MAX_BATCH_STEPS}"
+        )
+        .into());
+    }
+
+    let mut expanded = Vec::with_capacity(total_expanded);
+    expand_batch_steps(steps, &root_vars, 0, &mut expanded)?;
+    if expanded.is_empty() {
+        return Err(
+            format!("invalid_args: batch requires 1 to {MAX_BATCH_STEPS} expanded steps").into(),
+        );
+    }
+    if expanded.len() > MAX_BATCH_STEPS {
+        return Err(format!(
+            "invalid_args: batch expanded to {} steps; max is {MAX_BATCH_STEPS}",
+            expanded.len()
+        )
+        .into());
     }
 
     let mut batch_steps = Vec::with_capacity(expanded.len());
@@ -1083,9 +1323,11 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
             "exec" => build_exec_request(&step_args),
             "clipboard" => build_clipboard_request(&step_args),
             "assert" => build_assert_request(&step_args),
-            other => {
-                return Err(format!("invalid_args: step {idx} unsupported tool '{other}'").into());
-            }
+            "batch" => Err(
+                "invalid_args: nested tool 'batch' is not supported; for loops, use a repeat block with repeat + steps and no tool/args"
+                    .to_string(),
+            ),
+            other => Err(format!("invalid_args: step {idx} unsupported tool '{other}'")),
         }
         .map_err(|err| {
             let mut report = json!({
@@ -1164,6 +1406,108 @@ fn validate_batch_steps_tree(steps: &[Value], depth: usize) -> Result<(), String
         }
     }
     Ok(())
+}
+
+fn steps_contain_repeat(steps: &[Value]) -> bool {
+    steps
+        .iter()
+        .any(|s| s.as_object().is_some_and(|o| o.contains_key("repeat")))
+}
+
+fn count_expanded_batch_steps(
+    steps: &[Value],
+    vars: &BTreeMap<String, Value>,
+    depth: usize,
+    work_budget: &mut usize,
+) -> Result<usize, String> {
+    if depth > MAX_REPEAT_DEPTH {
+        return Err(format!(
+            "invalid_args: batch repeat nesting exceeds max depth of {MAX_REPEAT_DEPTH}"
+        ));
+    }
+    let mut total = 0usize;
+    for (idx, raw_step) in steps.iter().enumerate() {
+        let Some(obj) = raw_step.as_object() else {
+            return Err(format!("invalid_args: step {idx} must be an object"));
+        };
+        validate_batch_step_obj(idx, obj)?;
+        if let Some(repeat_spec) = obj.get("repeat") {
+            let sub_steps = obj.get("steps").and_then(Value::as_array).ok_or_else(|| {
+                format!("invalid_args: repeat block at step {idx} requires a steps array")
+            })?;
+            let resolved_repeat = substitute_value(repeat_spec, vars);
+            match resolved_repeat {
+                Value::Number(n) => {
+                    let count = n.as_u64().ok_or_else(|| {
+                        format!(
+                            "invalid_args: repeat count at step {idx} must be a non-negative integer"
+                        )
+                    })?;
+                    if count == 0 || !steps_contain_repeat(sub_steps) {
+                        validate_batch_steps_tree(sub_steps, depth + 1)?;
+                        let count_usize = usize::try_from(count).unwrap_or(usize::MAX);
+                        total = total.saturating_add(count_usize.saturating_mul(sub_steps.len()));
+                    } else {
+                        for i in 0..count {
+                            if *work_budget == 0 {
+                                return Ok(total.max(MAX_BATCH_STEPS + 1));
+                            }
+                            *work_budget -= 1;
+                            let mut scope = vars.clone();
+                            scope.insert("index".to_string(), json!(i));
+                            let sub = count_expanded_batch_steps(
+                                sub_steps,
+                                &scope,
+                                depth + 1,
+                                work_budget,
+                            )?;
+                            total = total.saturating_add(sub);
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    if items.is_empty() || !steps_contain_repeat(sub_steps) {
+                        validate_batch_steps_tree(sub_steps, depth + 1)?;
+                        total = total.saturating_add(items.len().saturating_mul(sub_steps.len()));
+                    } else {
+                        for (i, item) in items.into_iter().enumerate() {
+                            if *work_budget == 0 {
+                                return Ok(total.max(MAX_BATCH_STEPS + 1));
+                            }
+                            *work_budget -= 1;
+                            let mut scope = vars.clone();
+                            scope.insert("index".to_string(), json!(i));
+                            match item {
+                                Value::Object(map) => {
+                                    for (k, v) in map {
+                                        scope.insert(k, v);
+                                    }
+                                }
+                                other => {
+                                    scope.insert("item".to_string(), other);
+                                }
+                            }
+                            let sub = count_expanded_batch_steps(
+                                sub_steps,
+                                &scope,
+                                depth + 1,
+                                work_budget,
+                            )?;
+                            total = total.saturating_add(sub);
+                        }
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "invalid_args: repeat at step {idx} must be an integer or array"
+                    ));
+                }
+            }
+        } else {
+            total = total.saturating_add(1);
+        }
+    }
+    Ok(total)
 }
 
 fn expand_batch_steps(
@@ -1488,22 +1832,12 @@ fn parse_region(val: Option<&Value>) -> Result<Option<Rect>, String> {
         .as_array()
         .filter(|a| a.len() == 4)
         .ok_or_else(|| "invalid_args: region must be [x, y, width, height]".to_string())?;
-    let x = arr[0]
-        .as_i64()
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| "invalid_args: invalid region x".to_string())?;
-    let y = arr[1]
-        .as_i64()
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| "invalid_args: invalid region y".to_string())?;
-    let width = arr[2]
-        .as_u64()
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| "invalid_args: invalid region width".to_string())?;
-    let height = arr[3]
-        .as_u64()
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| "invalid_args: invalid region height".to_string())?;
+    let x = value_to_i32(&arr[0]).ok_or_else(|| "invalid_args: invalid region x".to_string())?;
+    let y = value_to_i32(&arr[1]).ok_or_else(|| "invalid_args: invalid region y".to_string())?;
+    let width =
+        value_to_u32(&arr[2]).ok_or_else(|| "invalid_args: invalid region width".to_string())?;
+    let height =
+        value_to_u32(&arr[3]).ok_or_else(|| "invalid_args: invalid region height".to_string())?;
     Ok(Some(Rect {
         x,
         y,
@@ -1526,14 +1860,8 @@ fn parse_mark(val: Option<&Value>) -> Result<Option<MarkSpec>, String> {
         .as_array()
         .filter(|a| a.len() == 2)
         .ok_or_else(|| "invalid_args: mark must be [x, y] or 'last'".to_string())?;
-    let x = arr[0]
-        .as_i64()
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| "invalid_args: invalid mark x".to_string())?;
-    let y = arr[1]
-        .as_i64()
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| "invalid_args: invalid mark y".to_string())?;
+    let x = value_to_i32(&arr[0]).ok_or_else(|| "invalid_args: invalid mark x".to_string())?;
+    let y = value_to_i32(&arr[1]).ok_or_else(|| "invalid_args: invalid mark y".to_string())?;
     Ok(Some(MarkSpec::Point([x, y])))
 }
 
@@ -1547,8 +1875,8 @@ fn parse_points(val: Option<&Value>) -> Result<Vec<[i32; 2]>, String> {
     let arr = v
         .as_array()
         .ok_or_else(|| "invalid_args: points must be an array of [x, y] pairs".to_string())?;
-    if arr.len() < 2 || arr.len() > 200 {
-        return Err("invalid_args: points must contain between 2 and 200 [x, y] pairs".into());
+    if arr.is_empty() || arr.len() > 200 {
+        return Err("invalid_args: points must contain between 1 and 200 [x, y] pairs".into());
     }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -1556,14 +1884,8 @@ fn parse_points(val: Option<&Value>) -> Result<Vec<[i32; 2]>, String> {
             .as_array()
             .filter(|a| a.len() == 2)
             .ok_or_else(|| "invalid_args: each point must be [x, y]".to_string())?;
-        let x = pt[0]
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
-            .ok_or_else(|| "invalid_args: invalid point x".to_string())?;
-        let y = pt[1]
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
-            .ok_or_else(|| "invalid_args: invalid point y".to_string())?;
+        let x = value_to_i32(&pt[0]).ok_or_else(|| "invalid_args: invalid point x".to_string())?;
+        let y = value_to_i32(&pt[1]).ok_or_else(|| "invalid_args: invalid point y".to_string())?;
         out.push([x, y]);
     }
     Ok(out)
@@ -1576,8 +1898,8 @@ fn parse_sample_points(val: Option<&Value>) -> Result<Vec<[i32; 2]>, String> {
     let arr = v
         .as_array()
         .ok_or_else(|| "invalid_args: sample must be an array of [x, y] points".to_string())?;
-    if arr.len() > 32 {
-        return Err("invalid_args: sample supports at most 32 points".into());
+    if arr.len() > 256 {
+        return Err("invalid_args: sample supports at most 256 points".into());
     }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -1585,14 +1907,8 @@ fn parse_sample_points(val: Option<&Value>) -> Result<Vec<[i32; 2]>, String> {
             .as_array()
             .filter(|a| a.len() == 2)
             .ok_or_else(|| "invalid_args: each sample point must be [x, y]".to_string())?;
-        let x = pt[0]
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
-            .ok_or_else(|| "invalid_args: invalid sample x".to_string())?;
-        let y = pt[1]
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
-            .ok_or_else(|| "invalid_args: invalid sample y".to_string())?;
+        let x = value_to_i32(&pt[0]).ok_or_else(|| "invalid_args: invalid sample x".to_string())?;
+        let y = value_to_i32(&pt[1]).ok_or_else(|| "invalid_args: invalid sample y".to_string())?;
         out.push([x, y]);
     }
     Ok(out)
@@ -1612,6 +1928,66 @@ fn safe_filename(raw: Option<&str>) -> Result<&str, String> {
     Ok(name)
 }
 
+fn value_to_i32(v: &Value) -> Option<i32> {
+    if let Some(i) = v.as_i64() {
+        return i32::try_from(i).ok();
+    }
+    if let Some(u) = v.as_u64() {
+        return i32::try_from(u).ok();
+    }
+    if let Some(f) = v.as_f64() {
+        if !f.is_finite() {
+            return None;
+        }
+        let rounded = f.round();
+        if rounded >= i32::MIN as f64 && rounded <= i32::MAX as f64 {
+            return Some(rounded as i32);
+        }
+    }
+    None
+}
+
+fn value_to_u32(v: &Value) -> Option<u32> {
+    if let Some(u) = v.as_u64() {
+        return u32::try_from(u).ok();
+    }
+    if let Some(i) = v.as_i64() {
+        return u32::try_from(i).ok();
+    }
+    if let Some(f) = v.as_f64() {
+        if !f.is_finite() || f < 0.0 {
+            return None;
+        }
+        let rounded = f.round();
+        if rounded <= u32::MAX as f64 {
+            return Some(rounded as u32);
+        }
+    }
+    None
+}
+
+fn parse_focus_click(val: Option<&Value>) -> Result<u32, String> {
+    match val {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Bool(false)) => Ok(0),
+        Some(Value::Bool(true)) => Ok(1),
+        Some(v) => match v.as_u64() {
+            Some(n) if n <= 3 => Ok(n as u32),
+            _ => Err(
+                "invalid_args: focus_click must be a boolean or an integer between 1 and 3".into(),
+            ),
+        },
+    }
+}
+
+fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("invalid_args: {key} must be a boolean")),
+    }
+}
+
 fn opt_u32(args: &Value, key: &str) -> Result<Option<u32>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1626,9 +2002,7 @@ fn opt_u32(args: &Value, key: &str) -> Result<Option<u32>, String> {
 fn opt_i32(args: &Value, key: &str) -> Result<Option<i32>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
+        Some(v) => value_to_i32(v)
             .map(Some)
             .ok_or_else(|| format!("invalid_args: {key} must be an integer")),
     }
@@ -1637,7 +2011,7 @@ fn opt_i32(args: &Value, key: &str) -> Result<Option<i32>, String> {
 fn opt_i32_range(args: &Value, key: &str, min: i32, max: i32) -> Result<Option<i32>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+        Some(v) => match value_to_i32(v) {
             Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
             _ => Err(format!(
                 "invalid_args: {key} must be an integer between {min} and {max}"
@@ -2127,9 +2501,14 @@ mod tests {
             other => panic!("expected Pointer request, got {other:?}"),
         }
         assert!(build_click_request(&json!({"action": "drag_path"})).is_err());
-        assert!(
-            build_click_request(&json!({"action": "drag_path", "points": [[10, 20]]})).is_err()
-        );
+        assert!(build_click_request(&json!({"action": "drag_path", "points": []})).is_err());
+        match build_click_request(&json!({"action": "drag_path", "points": [[10, 20]]})).unwrap() {
+            DaemonRequest::Pointer { action, points, .. } => {
+                assert_eq!(action, PointerOp::DragPath);
+                assert_eq!(points, vec![[10, 20]]);
+            }
+            other => panic!("expected 1-point DragPath, got {other:?}"),
+        }
         let too_many: Vec<Value> = (0..201).map(|i| json!([i, i])).collect();
         assert!(build_click_request(&json!({"action": "drag_path", "points": too_many})).is_err());
         assert!(
@@ -2266,5 +2645,252 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn rejects_unknown_argument_keys_and_hints_from_x_y_on_click() {
+        let from_err = build_click_request(&json!({
+            "action": "drag",
+            "from_x": 10,
+            "from_y": 20,
+            "to_x": 100,
+            "to_y": 100
+        }))
+        .unwrap_err();
+        assert!(from_err.starts_with("invalid_args:"), "got: {from_err}");
+        assert!(from_err.contains("from_x/from_y") && from_err.contains("x/y"));
+
+        for err in [
+            build_click_request(&json!({"x": 10, "bogus": true})).unwrap_err(),
+            build_type_request(&json!({"text": "hi", "typo_key": 1})).unwrap_err(),
+            build_screenshot_request(&json!({"grid": 50, "crop": [0, 0, 10, 10]})).unwrap_err(),
+            build_wait_request(&json!({"kind": "time", "delay": 100})).unwrap_err(),
+            build_windows_request(&json!({"action": "list", "title": "foo"})).unwrap_err(),
+            build_exec_request(&json!({"command": "true", "cmd": "true"})).unwrap_err(),
+            build_clipboard_request(&json!({"action": "read", "value": "x"})).unwrap_err(),
+            build_assert_request(&json!({"kind": "window_exists", "extra": 1})).unwrap_err(),
+        ] {
+            assert!(err.starts_with("invalid_args:"), "got: {err}");
+            assert!(err.contains("unknown argument key"), "got: {err}");
+        }
+
+        // Session, files, and batch top-level unknown keys also fail fast before touching any session.
+        let sessions = SessionManager::new(std::path::PathBuf::from("/tmp/unbox-test-keys"));
+        let policy = SandboxPolicy::default();
+        let ctx = Context {
+            sessions: &sessions,
+            default_resolution: Resolution::DEFAULT,
+            default_policy: &policy,
+        };
+        for (tool, args) in [
+            ("session", json!({"action": "status", "unknown_opt": 1})),
+            ("files", json!({"action": "list", "path": "/etc/passwd"})),
+            ("batch", json!({"steps": [], "parallel": true})),
+        ] {
+            let err = dispatch(&ctx, tool, &args).unwrap_err().message;
+            assert!(err.starts_with("invalid_args:"), "{tool} got: {err}");
+            assert!(err.contains("unknown argument key"), "{tool} got: {err}");
+        }
+    }
+
+    #[test]
+    fn accepts_and_rounds_finite_float_coordinates_and_rejects_invalid() {
+        match build_click_request(&json!({
+            "action": "drag",
+            "x": 100.0,
+            "y": 100.5,
+            "to_x": 250.4,
+            "to_y": 300.6,
+            "region": [10.4, 20.6, 100.5, 50.2],
+            "min_change_pct": 2.5
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Pointer {
+                x,
+                y,
+                to_x,
+                to_y,
+                region,
+                min_change_pct,
+                ..
+            } => {
+                assert_eq!(
+                    (x, y, to_x, to_y),
+                    (Some(100), Some(101), Some(250), Some(301))
+                );
+                assert_eq!(
+                    region,
+                    Some(Rect {
+                        x: 10,
+                        y: 21,
+                        width: 101,
+                        height: 50
+                    })
+                );
+                assert_eq!(min_change_pct, Some(2.5));
+            }
+            other => panic!("expected Pointer request, got {other:?}"),
+        }
+
+        match build_click_request(&json!({
+            "action": "drag_path",
+            "points": [[12.4, 18.6], [44.5, 99.1]]
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Pointer { points, .. } => {
+                assert_eq!(points, vec![[12, 19], [45, 99]]);
+            }
+            other => panic!("expected DragPath request, got {other:?}"),
+        }
+
+        match build_screenshot_request(&json!({
+            "mark": [55.5, 77.2],
+            "sample": [[1.4, 2.6], [10.0, 20.5]],
+            "region": [0.0, 5.5, 200.4, 100.6]
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Screenshot {
+                mark,
+                sample,
+                region,
+                ..
+            } => {
+                assert_eq!(mark, Some(MarkSpec::Point([56, 77])));
+                assert_eq!(sample, vec![[1, 3], [10, 21]]);
+                assert_eq!(
+                    region,
+                    Some(Rect {
+                        x: 0,
+                        y: 6,
+                        width: 200,
+                        height: 101
+                    })
+                );
+            }
+            other => panic!("expected Screenshot request, got {other:?}"),
+        }
+
+        // Strings, out-of-range floats, and negative region sizes are rejected.
+        assert!(build_click_request(&json!({"x": "100"})).is_err());
+        assert!(build_click_request(&json!({"x": 1e20})).is_err());
+        assert!(build_screenshot_request(&json!({"region": [0, 0, -5.0, 10]})).is_err());
+        assert!(build_screenshot_request(&json!({"mark": ["10", 20]})).is_err());
+    }
+
+    #[test]
+    fn type_form_fill_and_min_change_pct_and_sample_cap_256() {
+        match build_type_request(&json!({
+            "text": "hello",
+            "x": 100.5,
+            "y": 200.2,
+            "focus_click": true,
+            "clear": true,
+            "submit": true,
+            "min_change_pct": 1.25
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Keyboard {
+                x,
+                y,
+                focus_click,
+                clear,
+                submit,
+                min_change_pct,
+                ..
+            } => {
+                assert_eq!((x, y), (Some(101), Some(200)));
+                assert_eq!(focus_click, 1);
+                assert!(clear);
+                assert!(submit);
+                assert_eq!(min_change_pct, Some(1.25));
+            }
+            other => panic!("expected Keyboard request, got {other:?}"),
+        }
+
+        match build_type_request(&json!({
+            "text": "world",
+            "x": 50,
+            "y": 60,
+            "focus_click": 3
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Keyboard { focus_click, .. } => assert_eq!(focus_click, 3),
+            other => panic!("expected Keyboard request, got {other:?}"),
+        }
+
+        assert!(build_type_request(&json!({"text": "hi", "focus_click": true})).is_err());
+        assert!(
+            build_type_request(&json!({"text": "hi", "x": 10, "y": 10, "focus_click": 4})).is_err()
+        );
+        assert!(build_type_request(&json!({"action": "key", "key": "a", "clear": true})).is_err());
+        assert!(
+            build_type_request(&json!({"action": "hotkey", "combo": "ctrl+c", "submit": true}))
+                .is_err()
+        );
+        assert!(build_click_request(&json!({"min_change_pct": 101.0})).is_err());
+        assert!(build_type_request(&json!({"text": "a", "min_change_pct": -0.5})).is_err());
+
+        // Screenshot sample cap raised to 256.
+        let pts_256: Vec<Value> = (0..256).map(|i| json!([i, 0])).collect();
+        assert!(build_screenshot_request(&json!({"sample": pts_256})).is_ok());
+        let pts_257: Vec<Value> = (0..257).map(|i| json!([i, 0])).collect();
+        let cap_err = build_screenshot_request(&json!({"sample": pts_257})).unwrap_err();
+        assert!(cap_err.contains("256"), "got: {cap_err}");
+    }
+
+    #[test]
+    fn batch_reports_exact_expanded_count_and_nested_batch_hint() {
+        let sessions = SessionManager::new(std::path::PathBuf::from("/tmp/unbox-test-batch"));
+        let policy = SandboxPolicy::default();
+        let ctx = Context {
+            sessions: &sessions,
+            default_resolution: Resolution::DEFAULT,
+            default_policy: &policy,
+        };
+
+        // 306 * 2 = 612 expanded steps reports exact count cleanly without echoing payload.
+        let over_err = dispatch(
+            &ctx,
+            "batch",
+            &json!({
+                "steps": [{
+                    "repeat": 306,
+                    "steps": [
+                        {"tool": "wait", "args": {"kind": "time", "ms": 1}},
+                        {"tool": "wait", "args": {"kind": "time", "ms": 1}}
+                    ]
+                }]
+            }),
+        )
+        .unwrap_err()
+        .message;
+        assert_eq!(
+            over_err,
+            "invalid_args: batch expanded to 612 steps; max is 500"
+        );
+
+        // Nested tool: "batch" includes the repeat-block hint.
+        let nested_err = dispatch(
+            &ctx,
+            "batch",
+            &json!({
+                "steps": [{
+                    "tool": "batch",
+                    "args": {"steps": []}
+                }]
+            }),
+        )
+        .unwrap_err()
+        .message;
+        assert!(
+            nested_err
+                .contains("for loops, use a repeat block with repeat + steps and no tool/args"),
+            "got: {nested_err}"
+        );
     }
 }

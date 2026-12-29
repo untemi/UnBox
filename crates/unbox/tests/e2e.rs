@@ -2094,3 +2094,164 @@ fn xwayland_isolated_x11_window_render_input_and_cleanup() {
         host_sock.display()
     );
 }
+
+#[test]
+fn benchmark_audit_ergonomics_coordinates_and_validation_e2e() {
+    let base = temp_dir("unbox-e2e-audit");
+    let _guard = SessionGuard { base: base.clone() };
+    let mut mcp = McpClient::spawn(&base);
+
+    let (started, _) = mcp.call("session", json!({"action": "start", "res": "800x600"}));
+    assert_eq!(started["running"], true);
+
+    // 1. Unknown key rejection + from_x/from_y hint on click.
+    let from_err = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "click",
+            "arguments": {"action": "drag", "from_x": 10, "from_y": 20, "to_x": 80, "to_y": 90}
+        }),
+    );
+    assert_eq!(from_err["result"]["isError"], true);
+    let from_msg = from_err["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(from_msg.starts_with("invalid_args:") && from_msg.contains("x/y"));
+
+    let typo_err = mcp.rpc(
+        "tools/call",
+        json!({"name": "screenshot", "arguments": {"bogus_flag": true}}),
+    );
+    assert_eq!(typo_err["result"]["isError"], true);
+    assert!(
+        typo_err["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown argument key")
+    );
+
+    // 2. Screenshot region + screen-absolute sample & mark + >32 sample points + float rounding.
+    let sample_pts: Vec<Value> = (0..64)
+        .map(|i| json!([100.4 + i as f64 * 2.0, 200.6]))
+        .collect();
+    let (reg_shot, reg_img) = mcp.call(
+        "screenshot",
+        json!({
+            "region": [100.0, 150.0, 200.0, 120.0],
+            "sample": sample_pts,
+            "mark": [150.5, 210.4],
+            "grid": 20
+        }),
+    );
+    assert!(reg_img.is_some());
+    let samples = reg_shot["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 64);
+    assert_eq!(samples[0]["x"], 100);
+    assert_eq!(samples[0]["y"], 201);
+
+    // Screen-absolute sample outside screen framebuffer fails cleanly.
+    let oob_sample = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "screenshot",
+            "arguments": {"region": [100, 100, 100, 100], "sample": [[900, 100]], "no_image": true}
+        }),
+    );
+    assert_eq!(oob_sample["result"]["isError"], true);
+
+    // 3. 1-point drag_path acts as a click/dab with rounded float coordinates.
+    let (dab, _) = mcp.call(
+        "click",
+        json!({"action": "drag_path", "points": [[123.6, 234.2]]}),
+    );
+    assert_eq!(dab["ok"], true);
+    assert_eq!(dab["points"], 1);
+    assert_eq!(dab["from"], json!([124, 234]));
+    assert_eq!(dab["to"], json!([124, 234]));
+
+    // 4. Hotkey + modified click followed immediately by drag in batch leaves 0 modifiers stuck.
+    let (mod_batch, _) = mcp.call(
+        "batch",
+        json!({
+            "compact": false,
+            "step_delay_ms": 0,
+            "steps": [
+                {"tool": "type", "args": {"action": "hotkey", "combo": "shift+u", "pace": "fast"}},
+                {"tool": "type", "args": {"action": "hotkey", "combo": "ctrl+shift+n", "pace": "fast"}},
+                {"tool": "click", "args": {"x": 200, "y": 200, "modifiers": ["shift", "shift"], "pace": "fast"}},
+                {"tool": "click", "args": {"action": "drag", "x": 200, "y": 200, "to_x": 300, "to_y": 250, "duration_ms": 30, "pace": "fast"}},
+                {"tool": "type", "args": {"action": "release"}}
+            ]
+        }),
+    );
+    assert_eq!(mod_batch["ok"], true);
+    assert_eq!(mod_batch["steps"][4]["result"]["released"], 0);
+
+    // 5. Type form-fill ergonomics (focus_click, clear, submit) and min_change_pct on click/type.
+    let (typed, _) = mcp.call(
+        "type",
+        json!({
+            "text": "abc",
+            "x": 140.4,
+            "y": 160.6,
+            "focus_click": true,
+            "clear": true,
+            "submit": true,
+            "pace": "fast"
+        }),
+    );
+    assert_eq!(typed["ok"], true);
+    assert_eq!(typed["focus_clicked"], 1);
+    assert_eq!(typed["cleared"], true);
+    assert_eq!(typed["submitted"], true);
+
+    let no_chg = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "click",
+            "arguments": {"x": 100, "y": 100, "expect_change": true, "min_change_pct": 5.0, "settle_ms": 40}
+        }),
+    );
+    assert_eq!(no_chg["result"]["isError"], true);
+    let no_chg_msg = no_chg["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        no_chg_msg.starts_with("no_change:") && no_chg_msg.contains("5.00%"),
+        "got: {no_chg_msg}"
+    );
+
+    // 6. Batch error polish (>500 expanded count + nested tool='batch' hint).
+    let over_batch = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "batch",
+            "arguments": {
+                "steps": [{
+                    "repeat": 612,
+                    "steps": [{"tool": "wait", "args": {"kind": "time", "ms": 1}}]
+                }]
+            }
+        }),
+    );
+    assert_eq!(over_batch["result"]["isError"], true);
+    assert_eq!(
+        over_batch["result"]["content"][0]["text"].as_str().unwrap(),
+        "invalid_args: batch expanded to 612 steps; max is 500"
+    );
+
+    let nested_batch = mcp.rpc(
+        "tools/call",
+        json!({
+            "name": "batch",
+            "arguments": {
+                "steps": [{"tool": "batch", "args": {"steps": []}}]
+            }
+        }),
+    );
+    assert_eq!(nested_batch["result"]["isError"], true);
+    assert!(
+        nested_batch["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("for loops, use a repeat block with repeat + steps and no tool/args")
+    );
+
+    mcp.call("session", json!({"action": "stop"}));
+}

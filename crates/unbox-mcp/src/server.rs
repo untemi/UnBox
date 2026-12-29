@@ -29,11 +29,11 @@ Workflow (bias toward fast, batched execution and minimal turns):
    - Every screenshot automatically flushes pending Wayland frame callbacks and settles recent post-input commits (reporting frame_age_ms), saves under the session shots dir, and returns its host path in meta.path (pass save_name for a custom filename; ending in .png auto-selects PNG when format is omitted). To keep images compact and avoid harness offloading, prefer after: \"thumbnail\" (0.5x JPEG) or after: \"changed_crop\" or screenshot {scale: 0.5, quality: 70, grid: 100} (labeled screen-aligned grids work at any scale, including thumbnails). If your host offloads an MCP image block, always read path / shot_path from the JSON metadata directly (never an offloaded media_* path). When inline_preview: true is present, the inline image is a compact preview and path / shot_path holds the full-resolution capture.
    - Every screenshot draws the live pointer cursor with translucent cyan full-screen alignment hairlines and edge coordinate badges by default (pass cursor: false for a raw capture) and reports pointer: [x, y]. When a client holds a Wayland pointer lock (pointer_constraint: \"locked\"), UnBox suppresses the frozen compositor crosshair, omits stale pointer coordinates, and rejects absolute x/y clicks or drags so you move/click/drag cleanly with relative dx/dy deltas.
    - Use screenshot {grid: 100} (or scale: 0.5, grid: 100) for full-screen orientation, and screenshot {region: [x, y, w, h], grid: 50} (or grid: 50 on after: \"changed_crop\") for dense UI panels.
-   - Use screenshot {mark: \"last\"} to inspect where your last click landed, screenshot {sample: [[x, y]], no_image: true} for fast exact RGB hex checks without transferring an image, and screenshot {if_changed: true} to skip encoding/saving when nothing changed.
+   - Use screenshot {mark: \"last\"} (or mark: [x, y]) to inspect positions, screenshot {sample: [[x, y], ...], no_image: true} (up to 256 points) for fast exact RGB hex checks without transferring an image, and screenshot {if_changed: true} to skip encoding/saving when nothing changed. When window is unset, sample and mark: [x, y] use screen-absolute coordinates even when region is set (matching grid and cursor).
 4. Fast, reliable input, waits & batching:
-   - Pack multi-step GUI sequences into batch (up to 500 expanded steps, top-level vars + ${var} substitution, repeat blocks, lightweight assert steps for pixel_equals/window_exists/file_exists, step_delay_ms, optional continue_on_error: true, compact per-step trace, and optional final screenshot) instead of sending one tool call per click or key.
-   - click supports relative dx/dy (and optional steps/duration_ms) on action: \"move\", \"click\", \"drag\", \"down\", and \"up\" (so pointer-locked move+click or relative drags take one call); omitting x/y/dx/dy on click clicks in place while pointer-locked (no dx: 0, dy: 0 needed). Use click {action: \"drag_path\", points: [[x1, y1], [x2, y2], ...]} for continuous multi-point strokes or polylines without releasing the button. Choose pace: \"compat\" (default), \"fast\" (rapid local bursts), or \"slow\" (80ms hover, 100-110ms key/button holds for remote-rendered or frame-polled UIs). On type {action: \"key\"}, pass hold_ms (up to 10000ms) for sustained key holds in a single call. To type a credential or secret from a host file without exposing its text to the model, use type {action: \"type\", text_file: \"...\"} (preapproved for /sandbox/in or --allow-type-file dirs; otherwise opens the host approval overlay). Pass x and y on type/hotkey when targeting a specific sub-panel in pointer-routed apps. Pass wait_ms + after: \"thumbnail\"|\"changed_crop\"|\"region_crop\"|\"full\" (with optional grid) on click/type, or after + grid directly on wait, to fuse waiting and observation into a single round trip. Use after: \"region_crop\" with region: [x, y, w, h] to verify a specific panel at full 1:1 resolution in the same turn (note: after: \"full\" always saves 1:1 to shot_path, while host --max-inline-bytes still caps inline previews). For animated spinners or video streams, use wait {kind: \"change\", region: [...], min_change_pct: 15, timeout_ms: 180000, after: \"thumbnail\"} (min_change_pct is measured relative to region, so scope region tightly around a status area for subtle transitions). Wait timeouts and expect_change failures still save and attach the requested after capture (with shot path in the error message) so you can inspect the screen without an extra screenshot call.
-   - Pass expect_change: true (optionally scoped with region: [x, y, w, h]) on critical buttons/tabs/dialogs to fail fast with no_change: instead of running downstream steps blindly (baseline is taken after hover settles; default settle_ms is 350ms and exits early on first pixel change).
+   - Pack multi-step GUI sequences into batch (up to 500 expanded steps, top-level vars + ${var} substitution, repeat blocks with repeat + steps and no tool/args, step_delay_ms, optional continue_on_error: true, compact per-step trace) instead of sending one tool call per click or key. Individual click/type steps inside batch support per-step pace and wait_ms, and appending a trailing screenshot step (or after on the final step) fuses final capture while bypassing intermediate screenshot encoding. For batch tool: \"assert\", args accepts kind: \"pixel_equals\" ({kind, x, y, hex, tolerance?, negate?}), kind: \"window_exists\" ({kind, window?, negate?}), or kind: \"file_exists\" ({kind, name, dir?: \"out\"|\"in\"|\"shots\", min_bytes?, negate?}).
+   - click supports relative dx/dy (and optional steps/duration_ms) on action: \"move\", \"click\", \"drag\", \"down\", and \"up\" (so pointer-locked move+click or relative drags take one call); omitting x/y/dx/dy on click clicks in place while pointer-locked (no dx: 0, dy: 0 needed). For absolute drag, pass x/y (start) and to_x/to_y (end). Use click {action: \"drag_path\", points: [[x1, y1], ...]} (1 to 200 points; 1 point clicks/dabs) for continuous multi-point strokes or polylines without releasing the button. Choose pace: \"compat\" (default), \"fast\" (rapid local bursts), or \"slow\" (80ms hover, 100-110ms key/button holds for remote-rendered or frame-polled UIs). On type {action: \"key\"}, pass hold_ms (up to 10000ms) for sustained key holds in a single call. For form fields, type supports x/y + focus_click (true or 1-3 clicks), clear: true (ctrl+a + BackSpace), and submit: true (Return) in a single call. To type a credential or secret from a host file without exposing its text to the model, use type {action: \"type\", text_file: \"...\"} (preapproved for /sandbox/in or --allow-type-file dirs; otherwise opens the host approval overlay). Pass x and y on type/hotkey when targeting a specific sub-panel in pointer-routed apps. Pass wait_ms + after: \"thumbnail\"|\"changed_crop\"|\"region_crop\"|\"full\" (with optional grid) on click/type, or after + grid directly on wait, to fuse waiting and observation into a single round trip. Use after: \"region_crop\" with region: [x, y, w, h] to verify a specific panel at full 1:1 resolution in the same turn (note: after: \"full\" always saves 1:1 to shot_path, while host --max-inline-bytes still caps inline previews). For animated spinners or video streams, use wait {kind: \"change\", region: [...], min_change_pct: 15, timeout_ms: 180000, after: \"thumbnail\"} (min_change_pct is measured relative to region, so scope region tightly around a status area for subtle transitions). Wait timeouts and expect_change failures still save and attach the requested after capture (with shot path in the error message) so you can inspect the screen without an extra screenshot call.
+   - Pass expect_change: true (optionally scoped with region: [x, y, w, h] and min_change_pct: 0..100 to ignore tiny hover highlights or 1px cursor blinks) on critical buttons/tabs/dialogs to fail fast with no_change: instead of running downstream steps blindly (baseline is taken after hover settles; default settle_ms is 350ms and exits early on first qualifying pixel change).
    - Note: expect_change: true already waits for the screen change; do NOT immediately follow it with wait {kind: \"change\"} (use wait {kind: \"stable\", region: ...} if waiting for animations or UI updates to settle).
    - For scrolling, prefer click {action: \"scroll\", direction: \"up\"|\"down\"|\"left\"|\"right\", amount: 3}.
    - Use windows {action: \"list\"} to inspect both toplevel windows and live popup menu/tooltip bounds.
@@ -329,15 +329,21 @@ fn apply_inline_image_policy(
             if raw.len() <= limit {
                 return (meta, Some((data_b64, mime)));
             }
-            match capture::encode_inline_preview_jpeg(&raw, limit) {
-                Some(preview) => {
+            match capture::encode_inline_preview(&raw, limit) {
+                Some((preview, preview_mime)) => {
                     let preview_len = preview.len();
                     let preview_b64 = base64::engine::general_purpose::STANDARD.encode(&preview);
+                    let inline_format = match preview_mime {
+                        "image/webp" => "webp",
+                        "image/png" => "png",
+                        _ => "jpeg",
+                    };
                     if let Some(obj) = meta.as_object_mut() {
                         obj.insert("inline_preview".into(), json!(true));
                         obj.insert("inline_bytes".into(), json!(preview_len));
+                        obj.insert("inline_format".into(), json!(inline_format));
                     }
-                    (meta, Some((preview_b64, "image/jpeg".into())))
+                    (meta, Some((preview_b64, preview_mime.into())))
                 }
                 None => {
                     if let Some(obj) = meta.as_object_mut() {
@@ -365,9 +371,9 @@ fn apply_inline_image_policy_to_error(
             if raw.len() <= limit {
                 return Some((data_b64, mime));
             }
-            let preview = capture::encode_inline_preview_jpeg(&raw, limit)?;
+            let (preview, preview_mime) = capture::encode_inline_preview(&raw, limit)?;
             let preview_b64 = base64::engine::general_purpose::STANDARD.encode(&preview);
-            Some((preview_b64, "image/jpeg".into()))
+            Some((preview_b64, preview_mime.into()))
         }
     }
 }
@@ -403,6 +409,48 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOL_NAMES);
         assert_eq!(names.len(), 10);
+
+        let batch = tools.iter().find(|t| t["name"] == "batch").unwrap();
+        let batch_desc = batch["description"].as_str().unwrap();
+        for needle in [
+            "pixel_equals",
+            "window_exists",
+            "file_exists",
+            "pace",
+            "wait_ms",
+            "trailing screenshot",
+        ] {
+            assert!(
+                batch_desc.contains(needle),
+                "batch description missing '{needle}': {batch_desc}"
+            );
+        }
+        for needle in [
+            "pixel_equals",
+            "window_exists",
+            "file_exists",
+            "focus_click",
+        ] {
+            assert!(
+                SERVER_INSTRUCTIONS.contains(needle),
+                "SERVER_INSTRUCTIONS missing '{needle}'"
+            );
+        }
+        let screenshot = tools.iter().find(|t| t["name"] == "screenshot").unwrap();
+        assert_eq!(
+            screenshot["inputSchema"]["properties"]["sample"]["maxItems"],
+            256
+        );
+        let click = tools.iter().find(|t| t["name"] == "click").unwrap();
+        assert_eq!(click["inputSchema"]["properties"]["points"]["minItems"], 1);
+        assert!(click["inputSchema"]["properties"]["min_change_pct"].is_object());
+        let typ = tools.iter().find(|t| t["name"] == "type").unwrap();
+        for key in ["focus_click", "clear", "submit", "min_change_pct"] {
+            assert!(
+                typ["inputSchema"]["properties"][key].is_object(),
+                "type schema missing '{key}'"
+            );
+        }
     }
 
     #[test]
@@ -473,13 +521,20 @@ mod tests {
             InlineImagePolicy::MaxBytes(4096),
         );
         let (b64, mime) = img_capped.expect("preview image should be attached");
-        assert_eq!(mime, "image/jpeg");
+        assert!(
+            mime == "image/webp" || mime == "image/jpeg",
+            "unexpected mime: {mime}"
+        );
         let raw = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .unwrap();
         assert!(raw.len() <= 4096);
         assert_eq!(meta_capped["inline_preview"], true);
         assert_eq!(meta_capped["inline_bytes"], raw.len());
+        assert_eq!(
+            meta_capped["inline_format"],
+            if mime == "image/webp" { "webp" } else { "jpeg" }
+        );
     }
 
     #[test]
@@ -514,7 +569,10 @@ mod tests {
             InlineImagePolicy::MaxBytes(4096),
         )
         .expect("capped error image should attach preview");
-        assert_eq!(mime, "image/jpeg");
+        assert!(
+            mime == "image/webp" || mime == "image/jpeg",
+            "unexpected mime: {mime}"
+        );
         let raw = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .unwrap();

@@ -849,9 +849,24 @@ fn exec_unsandboxed(spec: &LaunchSpec) -> Result<i32> {
     Err(Error::Sandbox(format!("exec failed: {err}")))
 }
 
+/// Resolve the running executable path, stripping Linux's `" (deleted)"` suffix
+/// when a long-lived `unbox mcp` process spawns helpers after `cargo install --force`.
+pub fn current_exe_path() -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    if let Some(s) = exe.to_str()
+        && let Some(stripped) = s.strip_suffix(" (deleted)")
+    {
+        let candidate = std::path::PathBuf::from(stripped);
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Ok(exe)
+}
+
 /// Probe whether unprivileged user namespaces work on this host (for `unbox doctor`).
 pub fn probe_userns() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = current_exe_path() else {
         return false;
     };
     Command::new(exe)

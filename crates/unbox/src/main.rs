@@ -227,7 +227,7 @@ enum Command {
         #[command(flatten)]
         policy: PolicyArgs,
 
-        /// Cap inline MCP image blocks to at most N bytes via a compact JPEG preview (full capture still saved at meta.path).
+        /// Cap inline MCP image blocks to at most N bytes via a compact WebP preview with progressive JPEG fallback (full capture still saved at meta.path).
         #[arg(long, value_name = "BYTES", conflicts_with = "no_inline_images")]
         max_inline_bytes: Option<usize>,
 

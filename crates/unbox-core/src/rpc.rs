@@ -312,6 +312,8 @@ pub enum DaemonRequest {
         check_change: bool,
         #[serde(default)]
         expect_change: bool,
+        #[serde(default)]
+        min_change_pct: Option<f64>,
         #[serde(default = "default_settle_ms")]
         settle_ms: u64,
         #[serde(default)]
@@ -342,6 +344,12 @@ pub enum DaemonRequest {
         #[serde(default)]
         method: Option<String>,
         #[serde(default)]
+        focus_click: u32,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default)]
+        submit: bool,
+        #[serde(default)]
         pace: InputPace,
         #[serde(default)]
         region: Option<Rect>,
@@ -349,6 +357,8 @@ pub enum DaemonRequest {
         check_change: bool,
         #[serde(default)]
         expect_change: bool,
+        #[serde(default)]
+        min_change_pct: Option<f64>,
         #[serde(default = "default_settle_ms")]
         settle_ms: u64,
         #[serde(default)]

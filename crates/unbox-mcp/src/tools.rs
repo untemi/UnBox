@@ -124,19 +124,19 @@ pub fn list_tools() -> Vec<Value> {
                             { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
                             { "type": "string", "enum": ["last"] }
                         ],
-                        "description": "Draw a crosshair at [x, y] or 'last' (last clicked position)."
+                        "description": "Draw a crosshair at [x, y] (screen-absolute when window is unset, even with region; window-relative when window is set) or 'last' (last clicked position)."
                     },
                     "save_name": { "type": "string", "description": "Optional single filename (no slashes) to save under the session shots directory; returned in meta.path. Ending in .png auto-selects PNG when format is omitted." },
                     "sample": {
                         "type": "array",
-                        "maxItems": 32,
+                        "maxItems": 256,
                         "items": {
                             "type": "array",
                             "items": { "type": "integer" },
                             "minItems": 2,
                             "maxItems": 2
                         },
-                        "description": "Sample exact RGB hex colors at [[x, y], ...] before overlays are drawn."
+                        "description": "Sample exact RGB hex colors at [[x, y], ...] before overlays are drawn (screen-absolute when window is unset, even with region; window-relative when window is set; up to 256 points)."
                     },
                     "no_image": { "type": "boolean", "default": false, "description": "Return only metadata/samples/hash without attaching a base64 image." },
                     "if_changed": { "type": "boolean", "default": false, "description": "Skip encoding and disk write if the frame is unchanged since the last screenshot." },
@@ -146,7 +146,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "click",
-            "description": "Send pointer input (click, move, drag, drag_path, scroll, down, up) directly to the embedded compositor (including Wayland relative pointer motion and pointer constraints). On action='move' or action='click', pass either absolute x/y or relative dx/dy deltas (with optional steps and duration_ms for smooth multi-step relative motion, including move+click in one call on pointer-locked surfaces); omitting x/y/dx/dy on action='click' clicks in place (including while pointer_constraint='locked', no dx: 0/dy: 0 needed). Use action='drag_path' (or action='drag' with points) with points: [[x1, y1], [x2, y2], ...] to drag continuously across 2 to 200 waypoints without releasing the button. Pace profiles: 'compat' (default: 40ms hover, 50ms hold), 'fast' (0ms hover, 8ms hold), or 'slow' (80ms hover, 110ms hold for remote-rendered or frame-polled UIs). Optional wait_ms pauses after the input before settling/capturing after='changed_crop'|'region_crop'|'full'|'thumbnail' (all supporting true-screen-coordinate grid).",
+            "description": "Send pointer input (click, move, drag, drag_path, scroll, down, up) directly to the embedded compositor (including Wayland relative pointer motion and pointer constraints). On action='move' or action='click', pass either absolute x/y or relative dx/dy deltas (with optional steps and duration_ms for smooth multi-step relative motion, including move+click in one call on pointer-locked surfaces); omitting x/y/dx/dy on action='click' clicks in place (including while pointer_constraint='locked', no dx: 0/dy: 0 needed). For action='drag', pass x/y for the start point and to_x/to_y for the end point (never from_x/from_y). Use action='drag_path' (or action='drag' with points) with points: [[x1, y1], ...] to drag continuously across 1 to 200 waypoints without releasing the button (1 point clicks/dabs at that point). Pace profiles: 'compat' (default: 40ms hover, 50ms hold), 'fast' (0ms hover, 8ms hold), or 'slow' (80ms hover, 110ms hold for remote-rendered or frame-polled UIs). Optional wait_ms pauses after the input before settling/capturing after='changed_crop'|'region_crop'|'full'|'thumbnail' (all supporting true-screen-coordinate grid).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -161,7 +161,7 @@ pub fn list_tools() -> Vec<Value> {
                     "to_y": { "type": "integer" },
                     "points": {
                         "type": "array",
-                        "minItems": 2,
+                        "minItems": 1,
                         "maxItems": 200,
                         "items": {
                             "type": "array",
@@ -169,7 +169,7 @@ pub fn list_tools() -> Vec<Value> {
                             "minItems": 2,
                             "maxItems": 2
                         },
-                        "description": "Ordered [[x1, y1], [x2, y2], ...] waypoints for action='drag_path' (also accepted on action='drag'; mutually exclusive with x/y/to_x/to_y/dx/dy/steps)."
+                        "description": "Ordered [[x1, y1], ...] waypoints for action='drag_path' (also accepted on action='drag'; 1 point clicks/dabs at that point, 2 to 200 drags continuously; mutually exclusive with x/y/to_x/to_y/dx/dy/steps)."
                     },
                     "window": { "type": ["integer", "string"] },
                     "button": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1 },
@@ -192,6 +192,7 @@ pub fn list_tools() -> Vec<Value> {
                     },
                     "check_change": { "type": "boolean", "default": false, "description": "Return whether pixels changed and changed_box [x, y, w, h]." },
                     "expect_change": { "type": "boolean", "default": false, "description": "Fail with no_change: if the action produces no visible screen change within settle_ms." },
+                    "min_change_pct": { "type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "Minimum percentage of pixels differing beyond noise tolerance (4/255) before resolving change checks (measured relative to region when set; prevents expect_change from resolving prematurely on tiny hover highlights or 1px cursor blinks)." },
                     "settle_ms": { "type": "integer", "minimum": 20, "maximum": 3000, "default": 350, "description": "Max wait for screen diff when check_change, expect_change, or after='changed_crop' is set." },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 0, "description": "Optional extra delay in ms pumped after input before settling and capturing the after image." },
                     "after": { "type": "string", "enum": ["none", "changed_crop", "region_crop", "full", "thumbnail"], "default": "none", "description": "Attach a post-action observation image in the same response: 'changed_crop' crops around changed_box padded by crop_pad; 'region_crop' returns a 1:1 crop of region (even when unchanged); 'full' saves 1:1 to shot_path (inline previews still obey host --max-inline-bytes; read shot_path or use 'region_crop' for tiny text); 'thumbnail' returns a compact 0.5x JPEG (supports screen-aligned grid). 'full', 'thumbnail', and 'region_crop' also attach on expect_change 'no_change:' errors." },
@@ -202,7 +203,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "type",
-            "description": "Send keyboard input directly to the focused (or specified) window: type text, tap/hold/release a key (supports XKB/numpad names like KP_0-KP_9, KP_Decimal, KP_Enter, F1-F24, and standard aliases), send a hotkey combo (e.g. ctrl+c), or release all held keys. Optionally pass x and y to move the pointer into a target sub-panel first for pointer-routed apps. Supports pace ('compat'|'fast'|'slow'), wait_ms, scoped region diff, check_change/expect_change, and fused post-action capture via after.",
+            "description": "Send keyboard input directly to the focused (or specified) window: type text, tap/hold/release a key (supports XKB/numpad names like KP_0-KP_9, KP_Decimal, KP_Enter, F1-F24, and standard aliases), send a hotkey combo (e.g. ctrl+c), or release all held keys. Optionally pass x and y to move the pointer into a target sub-panel first (plus focus_click: true or 1-3 to click to focus before typing), clear: true (sends ctrl+a + BackSpace before typing), and submit: true (sends Return after typing). Supports pace ('compat'|'fast'|'slow'), wait_ms, scoped region diff, check_change/expect_change/min_change_pct, and fused post-action capture via after.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -219,6 +220,16 @@ pub fn list_tools() -> Vec<Value> {
                     "delay_ms": { "type": "integer", "minimum": 1, "maximum": 5000, "description": "Per-keystroke delay for action='type' (1-250ms, default 4 compat / 1 fast / 100 slow) or key hold duration for action='key' (1-5000ms, default 20 compat / 1 fast / 100 slow)." },
                     "hold_ms": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Optional hold duration in ms for action='key' (overrides delay_ms, up to 10000ms)." },
                     "method": { "type": "string", "enum": ["auto", "keys", "paste"], "default": "auto", "description": "Typing method: 'auto' chooses keys (<=128 ASCII chars) or clipboard paste (>128 chars or non-ASCII)." },
+                    "focus_click": {
+                        "oneOf": [
+                            { "type": "boolean" },
+                            { "type": "integer", "minimum": 1, "maximum": 3 }
+                        ],
+                        "default": false,
+                        "description": "Requires x and y: click left button at (x, y) before sending keyboard input (true = single click, or integer 1-3 for multi-click focus/selection)."
+                    },
+                    "clear": { "type": "boolean", "default": false, "description": "For action='type': send ctrl+a followed by BackSpace before typing." },
+                    "submit": { "type": "boolean", "default": false, "description": "For action='type': send Return after typing." },
                     "region": {
                         "type": "array",
                         "items": { "type": "integer" },
@@ -228,6 +239,7 @@ pub fn list_tools() -> Vec<Value> {
                     },
                     "check_change": { "type": "boolean", "default": false },
                     "expect_change": { "type": "boolean", "default": false },
+                    "min_change_pct": { "type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "Minimum percentage of pixels differing beyond noise tolerance (4/255) before resolving change checks (measured relative to region when set; prevents expect_change from resolving prematurely on tiny hover highlights or 1px cursor blinks)." },
                     "settle_ms": { "type": "integer", "minimum": 20, "maximum": 3000, "default": 350 },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 0, "description": "Optional extra delay in ms pumped after input before settling and capturing the after image." },
                     "after": { "type": "string", "enum": ["none", "changed_crop", "region_crop", "full", "thumbnail"], "default": "none", "description": "Attach a post-action observation image ('full' saves 1:1 to shot_path while inline previews still obey host --max-inline-bytes). 'full', 'thumbnail', and 'region_crop' also attach on expect_change 'no_change:' errors." },
@@ -299,7 +311,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "batch",
-            "description": "Run up to 500 expanded click/type/wait/windows/screenshot/exec/clipboard/assert steps in a single round trip. Supports top-level vars, ${var} substitution, and nested repeat blocks (count or array of objects). Stops on first error (including no_change and assertion_failed) and attaches the last captured image (screenshot or after crop).",
+            "description": "Run up to 500 expanded click/type/wait/windows/screenshot/exec/clipboard/assert steps in a single round trip. Supports top-level vars, ${var} substitution, and nested repeat blocks (count or array of objects, with no top-level tool/args). Individual click/type steps support per-step pace and wait_ms, and appending a trailing screenshot step (or after on the final step) fuses final capture while bypassing intermediate screenshot encoding. For tool='assert', args accepts kind: 'pixel_equals' ({kind, x, y, hex, tolerance?, negate?}), 'window_exists' ({kind, window?, negate?}), or 'file_exists' ({kind, name, dir?: 'out'|'in'|'shots', min_bytes?, negate?}). Stops on first error (including no_change and assertion_failed) and attaches the last captured image (screenshot or after crop).",
             "inputSchema": {
                 "type": "object",
                 "required": ["steps"],
@@ -318,7 +330,7 @@ pub fn list_tools() -> Vec<Value> {
                             "properties": {
                                 "label": { "type": "string", "description": "Optional human-readable label echoed in results and errors." },
                                 "tool": { "type": "string", "enum": ["click", "type", "wait", "windows", "screenshot", "exec", "clipboard", "assert"] },
-                                "args": { "type": "object" },
+                                "args": { "type": "object", "description": "Arguments for the step tool. click/type steps support per-step pace and wait_ms. For tool='assert': kind='pixel_equals' ({kind, x, y, hex, tolerance?, negate?}), kind='window_exists' ({kind, window?, negate?}), or kind='file_exists' ({kind, name, dir?: 'out'|'in'|'shots', min_bytes?, negate?})." },
                                 "repeat": {
                                     "oneOf": [
                                         { "type": "integer", "minimum": 0, "maximum": 500 },

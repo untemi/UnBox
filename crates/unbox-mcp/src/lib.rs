@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 //! Clean, 10-tool stdio JSON-RPC 2.0 MCP server for UnBox.
 

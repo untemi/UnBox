@@ -264,6 +264,18 @@ pub fn lookup_key(name: &str) -> Result<KeyPress> {
     })
 }
 
+/// Parse and deduplicate a list of modifier names into Linux evdev keycodes.
+pub fn parse_modifiers(names: &[String]) -> Result<Vec<u32>> {
+    let mut mods = Vec::with_capacity(names.len());
+    for name in names {
+        let code = modifier_evdev(name)?;
+        if !mods.contains(&code) {
+            mods.push(code);
+        }
+    }
+    Ok(mods)
+}
+
 /// Parse a hotkey combo like `"ctrl+shift+c"` into `(modifier_evdevs, main_key)`.
 pub fn parse_combo(combo: &str) -> Result<(Vec<u32>, KeyPress)> {
     let parts: Vec<&str> = combo
@@ -278,7 +290,7 @@ pub fn parse_combo(combo: &str) -> Result<(Vec<u32>, KeyPress)> {
     let mut mods = Vec::new();
     for &part in &parts[..parts.len() - 1] {
         let m = modifier_evdev(part)?;
-        if !mods.contains(&m) {
+        if m != key.evdev && !mods.contains(&m) {
             mods.push(m);
         }
     }
@@ -331,5 +343,26 @@ mod tests {
 
         let err = lookup_key("NotARealKey").unwrap_err().to_string();
         assert!(err.contains("KP_Decimal") && err.contains("Return"));
+    }
+
+    #[test]
+    fn deduplicates_modifiers_in_combo_and_list() {
+        let (mods, key) = parse_combo("ctrl+control+shift+shift_l+n").unwrap();
+        assert_eq!(mods, vec![EVDEV_LEFTCTRL, EVDEV_LEFTSHIFT]);
+        assert_eq!(key.evdev, 49);
+
+        // Main key matching a modifier is not duplicated into mods.
+        let (mods2, key2) = parse_combo("shift+shift").unwrap();
+        assert!(mods2.is_empty());
+        assert_eq!(key2.evdev, EVDEV_LEFTSHIFT);
+
+        let parsed = parse_modifiers(&[
+            "shift".into(),
+            "shift_l".into(),
+            "ctrl".into(),
+            "control".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed, vec![EVDEV_LEFTSHIFT, EVDEV_LEFTCTRL]);
     }
 }

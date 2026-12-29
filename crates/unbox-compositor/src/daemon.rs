@@ -809,30 +809,14 @@ fn dispatch_rpc_inner(
                 .unwrap_or(rendered.origin);
 
             // Sample RGB hex colors BEFORE drawing grid/mark overlays so colors are exact.
+            // Coordinates are screen-absolute when `window` is unset (matching `grid`
+            // and `cursor`) and window-relative when `window` is set.
             let samples = if sample.is_empty() {
                 None
             } else {
-                let adjusted: Vec<[i32; 2]> = if let Some(r) = region {
-                    sample
-                        .iter()
-                        .map(|&[sx, sy]| [sx + r.x, sy + r.y])
-                        .collect()
-                } else {
-                    sample.clone()
-                };
-                match capture::sample_rgba(
-                    &rendered.rgba,
-                    rendered.width,
-                    rendered.height,
-                    &adjusted,
-                ) {
-                    Ok(mut colors) => {
-                        for (c, &[ux, uy]) in colors.iter_mut().zip(sample.iter()) {
-                            c.x = ux;
-                            c.y = uy;
-                        }
-                        Some(colors)
-                    }
+                match capture::sample_rgba(&rendered.rgba, rendered.width, rendered.height, &sample)
+                {
+                    Ok(colors) => Some(colors),
                     Err(err) => return err_resp(err),
                 }
             };
@@ -897,9 +881,15 @@ fn dispatch_rpc_inner(
                             "mark string must be 'last', got '{tag}'"
                         )));
                     }
-                    state
-                        .last_click_pos
-                        .map(|[lx, ly]| [lx - resolved_origin[0], ly - resolved_origin[1]])
+                    state.last_click_pos.and_then(|[lx, ly]| {
+                        let mx = lx - rendered.origin[0];
+                        let my = ly - rendered.origin[1];
+                        (mx >= 0
+                            && my >= 0
+                            && mx < rendered.width as i32
+                            && my < rendered.height as i32)
+                            .then_some([mx, my])
+                    })
                 }
             };
 
@@ -1060,6 +1050,7 @@ fn dispatch_rpc_inner(
             region,
             check_change,
             expect_change,
+            min_change_pct,
             settle_ms,
             wait_ms,
             after,
@@ -1089,6 +1080,7 @@ fn dispatch_rpc_inner(
             region,
             check_change,
             expect_change,
+            min_change_pct,
             settle_ms,
             wait_ms,
             after,
@@ -1113,10 +1105,14 @@ fn dispatch_rpc_inner(
             delay_ms,
             hold_ms,
             method,
+            focus_click,
+            clear,
+            submit,
             pace,
             region,
             check_change,
             expect_change,
+            min_change_pct,
             settle_ms,
             wait_ms,
             after,
@@ -1135,10 +1131,14 @@ fn dispatch_rpc_inner(
             delay_ms,
             hold_ms,
             method.as_deref(),
+            focus_click,
+            clear,
+            submit,
             pace,
             region,
             check_change,
             expect_change,
+            min_change_pct,
             settle_ms,
             wait_ms,
             after,
@@ -1743,6 +1743,7 @@ fn handle_pointer(
     region: Option<Rect>,
     check_change: bool,
     expect_change: bool,
+    min_change_pct: Option<f64>,
     settle_ms: u64,
     wait_ms: u64,
     after: AfterAction,
@@ -1754,6 +1755,13 @@ fn handle_pointer(
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
+    if let Some(pct) = min_change_pct
+        && (!pct.is_finite() || !(0.0..=100.0).contains(&pct))
+    {
+        return err_resp(Error::InvalidArgument(
+            "min_change_pct must be between 0 and 100".into(),
+        ));
+    }
     let fast = pace == InputPace::Fast;
     let default_hover = match pace {
         InputPace::Fast => 0,
@@ -1767,6 +1775,11 @@ fn handle_pointer(
     };
     let resolved_hover = hover_ms.unwrap_or(default_hover).min(500);
     let resolved_hold = hold_ms.unwrap_or(default_hold).clamp(5, 500);
+    let end_dwell_ms = match pace {
+        InputPace::Fast => 0,
+        InputPace::Compat => 16,
+        InputPace::Slow => 24,
+    };
     let focus_pump_ms = match pace {
         InputPace::Fast => 4,
         InputPace::Compat => 15,
@@ -1820,13 +1833,10 @@ fn handle_pointer(
         (0, 0)
     };
 
-    let mut mod_codes = Vec::new();
-    for m in modifiers {
-        match keys::modifier_evdev(m) {
-            Ok(code) => mod_codes.push(code),
-            Err(err) => return err_resp(err),
-        }
-    }
+    let mod_codes = match keys::parse_modifiers(modifiers) {
+        Ok(codes) => codes,
+        Err(err) => return err_resp(err),
+    };
 
     let want_diff = check_change || expect_change || after != AfterAction::None;
     let cur_x = state.pointer_pos.x.round() as i32;
@@ -2112,6 +2122,15 @@ fn handle_pointer(
                     state,
                     last_frame_tick,
                 );
+                if end_dwell_ms > 0 {
+                    pump_for(
+                        Duration::from_millis(end_dwell_ms),
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
                 state.pointer_button(btn, false);
                 let [end_x, end_y] = state.pointer_xy();
                 state.emit_event(AgentEventKind::DragEnd {
@@ -2200,13 +2219,28 @@ fn handle_pointer(
                 state.pointer_move(px, py);
                 pump_for(step_delay, display, wl_listener, state, last_frame_tick);
             }
+            if end_dwell_ms > 0 {
+                pump_for(
+                    Duration::from_millis(end_dwell_ms),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+            }
             state.pointer_button(btn, false);
             state.emit_event(AgentEventKind::DragEnd {
                 from: [sx, sy],
                 to: [ex, ey],
                 button,
             });
-            pump_wayland(display, wl_listener, state, last_frame_tick);
+            pump_for(
+                Duration::from_millis(release_pump_ms),
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
             Ok(json!({"ok": true, "from": [sx, sy], "to": [ex, ey], "button": button}))
         }
         PointerOp::DragPath => {
@@ -2215,9 +2249,9 @@ fn handle_pointer(
                     "pointer is locked by the focused client; drag_path requires absolute coordinates".into(),
                 ));
             }
-            if points.len() < 2 || points.len() > 200 {
+            if points.is_empty() || points.len() > 200 {
                 return Err(Error::InvalidArgument(
-                    "drag_path requires between 2 and 200 [x, y] points".into(),
+                    "drag_path requires between 1 and 200 [x, y] points".into(),
                 ));
             }
             if x.is_some()
@@ -2265,41 +2299,60 @@ fn handle_pointer(
             });
             pump_wayland(display, wl_listener, state, last_frame_tick);
 
-            let seg_count = pts.len() - 1;
-            let lengths: Vec<f64> = pts
-                .windows(2)
-                .map(|w| ((w[1][0] - w[0][0]) as f64).hypot((w[1][1] - w[0][1]) as f64))
-                .collect();
-            let total_len: f64 = lengths.iter().sum();
-            let drag_dur_ms = duration_ms
-                .unwrap_or_else(|| ((seg_count as u64) * 40).clamp(150, 2000))
-                .clamp(10, 5000);
-            let total_steps = (drag_dur_ms / 8).clamp(seg_count as u64, 300) as usize;
-            let extra = total_steps.saturating_sub(seg_count);
-            let seg_steps: Vec<usize> = lengths
-                .iter()
-                .map(|&len| {
-                    if extra == 0 || total_len <= f64::EPSILON {
-                        1
-                    } else {
-                        1 + ((extra as f64) * (len / total_len)).round() as usize
-                    }
-                })
-                .collect();
-            let actual_steps: usize = seg_steps.iter().sum();
-            let step_delay =
-                Duration::from_millis((drag_dur_ms / actual_steps.max(1) as u64).max(2));
+            if pts.len() == 1 {
+                pump_for(
+                    Duration::from_millis(resolved_hold),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+            } else {
+                let seg_count = pts.len() - 1;
+                let lengths: Vec<f64> = pts
+                    .windows(2)
+                    .map(|w| ((w[1][0] - w[0][0]) as f64).hypot((w[1][1] - w[0][1]) as f64))
+                    .collect();
+                let total_len: f64 = lengths.iter().sum();
+                let drag_dur_ms = duration_ms
+                    .unwrap_or_else(|| ((seg_count as u64) * 40).clamp(150, 2000))
+                    .clamp(10, 5000);
+                let total_steps = (drag_dur_ms / 8).clamp(seg_count as u64, 300) as usize;
+                let extra = total_steps.saturating_sub(seg_count);
+                let seg_steps: Vec<usize> = lengths
+                    .iter()
+                    .map(|&len| {
+                        if extra == 0 || total_len <= f64::EPSILON {
+                            1
+                        } else {
+                            1 + ((extra as f64) * (len / total_len)).round() as usize
+                        }
+                    })
+                    .collect();
+                let actual_steps: usize = seg_steps.iter().sum();
+                let step_delay =
+                    Duration::from_millis((drag_dur_ms / actual_steps.max(1) as u64).max(2));
 
-            for (seg_idx, w) in pts.windows(2).enumerate() {
-                let a = w[0];
-                let b = w[1];
-                let n = seg_steps[seg_idx];
-                for s in 1..=n {
-                    let t = s as f64 / n as f64;
-                    let px = a[0] as f64 + (b[0] - a[0]) as f64 * t;
-                    let py = a[1] as f64 + (b[1] - a[1]) as f64 * t;
-                    state.pointer_move(px, py);
-                    pump_for(step_delay, display, wl_listener, state, last_frame_tick);
+                for (seg_idx, w) in pts.windows(2).enumerate() {
+                    let a = w[0];
+                    let b = w[1];
+                    let n = seg_steps[seg_idx];
+                    for s in 1..=n {
+                        let t = s as f64 / n as f64;
+                        let px = a[0] as f64 + (b[0] - a[0]) as f64 * t;
+                        let py = a[1] as f64 + (b[1] - a[1]) as f64 * t;
+                        state.pointer_move(px, py);
+                        pump_for(step_delay, display, wl_listener, state, last_frame_tick);
+                    }
+                }
+                if end_dwell_ms > 0 {
+                    pump_for(
+                        Duration::from_millis(end_dwell_ms),
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
                 }
             }
             state.pointer_button(btn, false);
@@ -2308,7 +2361,13 @@ fn handle_pointer(
                 to: last,
                 button,
             });
-            pump_wayland(display, wl_listener, state, last_frame_tick);
+            pump_for(
+                Duration::from_millis(release_pump_ms),
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
             Ok(
                 json!({"ok": true, "from": first, "to": last, "points": pts.len(), "button": button}),
             )
@@ -2450,19 +2509,31 @@ fn handle_pointer(
         }
     })();
 
-    for &mc in mod_codes.iter().rev() {
-        state.send_evdev(mc, false);
+    if !mod_codes.is_empty() {
+        for &mc in mod_codes.iter().rev() {
+            state.send_evdev(mc, false);
+        }
+        pump_for(
+            Duration::from_millis(mod_pump_ms),
+            display,
+            wl_listener,
+            state,
+            last_frame_tick,
+        );
+    } else {
+        pump_wayland(display, wl_listener, state, last_frame_tick);
     }
-    pump_wayland(display, wl_listener, state, last_frame_tick);
 
     finish_with_change_check(
         outcome,
         before,
         before_gen,
         popups_before,
+        pace,
         region,
         check_change,
         expect_change,
+        min_change_pct,
         settle_ms,
         wait_ms,
         after,
@@ -2482,9 +2553,11 @@ fn finish_with_change_check(
     before: Option<crate::state::RenderedFrame>,
     before_gen: u64,
     popups_before: usize,
+    pace: InputPace,
     region: Option<Rect>,
     check_change: bool,
     expect_change: bool,
+    min_change_pct: Option<f64>,
     settle_ms: u64,
     wait_ms: u64,
     after: AfterAction,
@@ -2512,6 +2585,7 @@ fn finish_with_change_check(
         );
     }
     let want_diff = check_change || expect_change || after != AfterAction::None;
+    let threshold = min_change_pct.unwrap_or(0.0);
     let mut changed_stats: Option<capture::DiffStats> = None;
 
     // Immediately deliver pending wl_surface.frame callbacks so clients start
@@ -2569,6 +2643,8 @@ fn finish_with_change_check(
         } else {
             0
         };
+        let mut last_observed_pct = 0.0f64;
+        let mut peak_observed_pct = 0.0f64;
         loop {
             pump_wayland(display, wl_listener, state, last_frame_tick);
             if state.has_screen_changed_since(last_checked_gen) {
@@ -2576,9 +2652,15 @@ fn finish_with_change_check(
                 if let Ok(cur_after) = state.render_screen_cached()
                     && let Some(stats) = compute_diff(cur_after)
                 {
-                    changed_stats = Some(stats);
-                    last_checked_gen = cur_gen;
-                    break;
+                    last_observed_pct = stats.changed_pct;
+                    peak_observed_pct = peak_observed_pct.max(last_observed_pct);
+                    if stats.changed_pct >= threshold {
+                        changed_stats = Some(stats);
+                        last_checked_gen = cur_gen;
+                        break;
+                    }
+                } else {
+                    last_observed_pct = 0.0;
                 }
                 last_checked_gen = cur_gen;
             }
@@ -2600,17 +2682,22 @@ fn finish_with_change_check(
         }
 
         // When capturing an `after` image, wait one brief quiet window after the
-        // first frame commit so multi-frame popups and dialogs finish painting
-        // instead of capturing an intermediate highlight frame.
+        // first frame commit so multi-frame popups and dialogs finish animating
+        // open instead of capturing an intermediate highlight frame.
         if after != AfterAction::None && changed_stats.is_some() {
-            let quiet_target = Duration::from_millis(32);
-            let grace_deadline = Instant::now() + Duration::from_millis(64);
+            flush_frame_callbacks_now(display, wl_listener, state, last_frame_tick);
+            let quiet_target = Duration::from_millis(if pace == InputPace::Fast { 32 } else { 40 });
+            let grace_cap = Duration::from_millis(if pace == InputPace::Fast { 64 } else { 160 });
+            let grace_deadline = Instant::now() + grace_cap;
             let mut quiet_since = Instant::now();
             let mut seen_gen = last_checked_gen;
+            let mut seen_popups = state.list_popups().len();
             while Instant::now() < grace_deadline {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
-                if state.has_screen_changed_since(seen_gen) {
+                let cur_popups = state.list_popups().len();
+                if state.has_screen_changed_since(seen_gen) || cur_popups != seen_popups {
                     seen_gen = state.frame_gen;
+                    seen_popups = cur_popups;
                     quiet_since = Instant::now();
                 }
                 if quiet_since.elapsed() >= quiet_target {
@@ -2632,6 +2719,7 @@ fn finish_with_change_check(
             }
             if let Ok(settled_after) = state.render_screen_cached()
                 && let Some(settled_stats) = compute_diff(settled_after)
+                && settled_stats.changed_pct >= threshold
             {
                 changed_stats = Some(settled_stats);
             }
@@ -2642,13 +2730,30 @@ fn finish_with_change_check(
             if let Ok(final_after) = state.render_screen_cached()
                 && let Some(stats) = compute_diff(final_after)
             {
-                changed_stats = Some(stats);
+                last_observed_pct = stats.changed_pct;
+                peak_observed_pct = peak_observed_pct.max(last_observed_pct);
+                if stats.changed_pct >= threshold {
+                    changed_stats = Some(stats);
+                }
             }
         }
 
         if expect_change && changed_stats.is_none() {
+            let msg = if threshold > 0.0 {
+                if (peak_observed_pct - last_observed_pct).abs() >= 0.01 {
+                    format!(
+                        "action produced screen change below {threshold:.2}% (last observed: {last_observed_pct:.2}%, peak: {peak_observed_pct:.2}%)"
+                    )
+                } else {
+                    format!(
+                        "action produced screen change below {threshold:.2}% (last observed: {last_observed_pct:.2}%)"
+                    )
+                }
+            } else {
+                "action produced no visible screen change".into()
+            };
             return err_resp_with_after(
-                Error::NoChange("action produced no visible screen change".into()),
+                Error::NoChange(msg),
                 after,
                 region,
                 false,
@@ -2868,10 +2973,14 @@ fn handle_keyboard(
     delay_ms: u64,
     hold_ms: Option<u64>,
     method: Option<&str>,
+    focus_click: u32,
+    clear: bool,
+    submit: bool,
     pace: InputPace,
     region: Option<Rect>,
     check_change: bool,
     expect_change: bool,
+    min_change_pct: Option<f64>,
     settle_ms: u64,
     wait_ms: u64,
     after: AfterAction,
@@ -2889,6 +2998,28 @@ fn handle_keyboard(
         return err_resp(Error::InvalidArgument(format!(
             "unknown type method '{m}' (expected auto, keys, or paste)"
         )));
+    }
+    if focus_click > 3 {
+        return err_resp(Error::InvalidArgument(
+            "focus_click must be false, true, or an integer between 1 and 3".into(),
+        ));
+    }
+    if focus_click > 0 && (x.is_none() || y.is_none()) {
+        return err_resp(Error::InvalidArgument(
+            "focus_click requires x and y".into(),
+        ));
+    }
+    if (clear || submit) && action != KeyOp::Type {
+        return err_resp(Error::InvalidArgument(
+            "clear and submit are only supported with action='type'".into(),
+        ));
+    }
+    if let Some(pct) = min_change_pct
+        && (!pct.is_finite() || !(0.0..=100.0).contains(&pct))
+    {
+        return err_resp(Error::InvalidArgument(
+            "min_change_pct must be between 0 and 100".into(),
+        ));
     }
     if let Some(r) = region
         && let Err(err) = validate_screen_region(r, state)
@@ -2962,6 +3093,26 @@ fn handle_keyboard(
         InputPace::Compat => 12,
         InputPace::Slow => 30,
     };
+    let click_hold_ms = match pace {
+        InputPace::Fast => 8,
+        InputPace::Compat => 50,
+        InputPace::Slow => 110,
+    };
+    let click_rel_ms = match pace {
+        InputPace::Fast => 2,
+        InputPace::Compat => 8,
+        InputPace::Slow => 20,
+    };
+    let click_gap_ms = match pace {
+        InputPace::Fast => 20,
+        InputPace::Compat => 50,
+        InputPace::Slow => 80,
+    };
+    let aux_tap_ms = match pace {
+        InputPace::Fast => 4,
+        InputPace::Compat => 20,
+        InputPace::Slow => 60,
+    };
 
     let origin = if window_id.is_some() || window_query.is_some() {
         match state.resolve_window(window_id, window_query) {
@@ -2998,6 +3149,12 @@ fn handle_keyboard(
 
     // Optional pre-keyboard pointer targeting for pointer-routed apps.
     if let (Some(px), Some(py)) = (x, y) {
+        if focus_click > 0 && state.pointer_constraint_kind() == Some("locked") {
+            return err_resp(Error::InvalidArgument(
+                "pointer is locked by the focused client; focus_click requires an unlocked pointer"
+                    .into(),
+            ));
+        }
         let cur_x = state.pointer_pos.x.round() as i32;
         let cur_y = state.pointer_pos.y.round() as i32;
         let hover_dwell = if fast { 0 } else { 25 };
@@ -3023,109 +3180,188 @@ fn handle_keyboard(
     let before_gen = state.frame_gen;
 
     let delay = Duration::from_millis(delay_ms.clamp(1, 250));
-    let outcome: Result<serde_json::Value> = (|| match action {
-        KeyOp::Type => {
-            if let Some(raw_file) = text_file {
-                if text.is_some() {
-                    return Err(Error::InvalidArgument(
-                        "specify either text or text_file, not both".into(),
-                    ));
-                }
-                let canon =
-                    access::validate_type_file_path(raw_file, &config.host_home, &config.paths)?;
-                let preapproved = access::is_type_file_preapproved(
-                    &canon,
-                    &config.paths,
-                    &config.policy.allow_type_file_dirs,
+    let outcome: Result<serde_json::Value> = (|| {
+        if focus_click > 0 {
+            let btn = keys::mouse_button_code(1)?;
+            let [fx, fy] = state.pointer_xy();
+            state.last_click_pos = Some([fx, fy]);
+            state.emit_event(AgentEventKind::Click {
+                x: fx,
+                y: fy,
+                button: 1,
+                count: focus_click,
+            });
+            for i in 0..focus_click {
+                state.pointer_button(btn, true);
+                pump_for(
+                    Duration::from_millis(click_hold_ms),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
                 );
-                if !preapproved {
-                    if let Some(last_denied) = state.last_access_denial {
-                        let elapsed = last_denied.elapsed().as_secs();
-                        if elapsed < access::DENIAL_COOLDOWN_SECS {
-                            let wait = access::DENIAL_COOLDOWN_SECS - elapsed;
-                            return Err(Error::InvalidArgument(format!(
-                                "access request was recently denied; wait {wait}s before requesting again"
+                state.pointer_button(btn, false);
+                pump_for(
+                    Duration::from_millis(click_rel_ms),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                if i + 1 < focus_click {
+                    pump_for(
+                        Duration::from_millis(click_gap_ms),
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+            }
+            pump_for(
+                Duration::from_millis(focus_pump_ms),
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
+        }
+
+        let mut res = match action {
+            KeyOp::Type => {
+                if let Some(raw_file) = text_file {
+                    if text.is_some() {
+                        return Err(Error::InvalidArgument(
+                            "specify either text or text_file, not both".into(),
+                        ));
+                    }
+                    let canon = access::validate_type_file_path(
+                        raw_file,
+                        &config.host_home,
+                        &config.paths,
+                    )?;
+                    let preapproved = access::is_type_file_preapproved(
+                        &canon,
+                        &config.paths,
+                        &config.policy.allow_type_file_dirs,
+                    );
+                    if !preapproved {
+                        if let Some(last_denied) = state.last_access_denial {
+                            let elapsed = last_denied.elapsed().as_secs();
+                            if elapsed < access::DENIAL_COOLDOWN_SECS {
+                                let wait = access::DENIAL_COOLDOWN_SECS - elapsed;
+                                return Err(Error::InvalidArgument(format!(
+                                    "access request was recently denied; wait {wait}s before requesting again"
+                                )));
+                            }
+                        }
+                        if !access::has_host_display() {
+                            return Err(Error::Protocol(
+                            "cannot display interactive approval overlay for text_file because no host WAYLAND_DISPLAY or DISPLAY is available; start unbox with --allow-type-file <DIR> or stage the file into /sandbox/in".into(),
+                        ));
+                        }
+                        let nonce = access::generate_request_nonce()?;
+                        let spec = AccessPromptSpec {
+                            request_id: nonce,
+                            session_id: config.session_id.clone(),
+                            reason: format!(
+                                "Type contents of host file '{}' into the focused window (contents are never shown to the agent)",
+                                canon.display()
+                            ),
+                            net: false,
+                            mounts: Vec::new(),
+                            type_file: Some(canon.clone()),
+                            timeout_secs: access::PROMPT_TIMEOUT_SECS,
+                        };
+                        let prompt_outcome =
+                            run_host_prompt(&spec, display, wl_listener, state, last_frame_tick)?;
+                        if !prompt_outcome.approved {
+                            state.last_access_denial = Some(Instant::now());
+                            return Err(Error::Protocol(format!(
+                                "host user {} typing file '{}'",
+                                prompt_outcome.status.as_str(),
+                                canon.display()
                             )));
                         }
                     }
-                    if !access::has_host_display() {
-                        return Err(Error::Protocol(
-                            "cannot display interactive approval overlay for text_file because no host WAYLAND_DISPLAY or DISPLAY is available; start unbox with --allow-type-file <DIR> or stage the file into /sandbox/in".into(),
-                        ));
-                    }
-                    let nonce = access::generate_request_nonce()?;
-                    let spec = AccessPromptSpec {
-                        request_id: nonce,
-                        session_id: config.session_id.clone(),
-                        reason: format!(
-                            "Type contents of host file '{}' into the focused window (contents are never shown to the agent)",
-                            canon.display()
-                        ),
-                        net: false,
-                        mounts: Vec::new(),
-                        type_file: Some(canon.clone()),
-                        timeout_secs: access::PROMPT_TIMEOUT_SECS,
-                    };
-                    let prompt_outcome =
-                        run_host_prompt(&spec, display, wl_listener, state, last_frame_tick)?;
-                    if !prompt_outcome.approved {
-                        state.last_access_denial = Some(Instant::now());
-                        return Err(Error::Protocol(format!(
-                            "host user {} typing file '{}'",
-                            prompt_outcome.status.as_str(),
-                            canon.display()
+                    let bytes = fs::read(&canon).map_err(|source| Error::Io {
+                        path: canon.clone(),
+                        source,
+                    })?;
+                    if bytes.len() as u64 > access::MAX_TYPE_FILE_BYTES {
+                        return Err(Error::InvalidArgument(format!(
+                            "text_file '{}' exceeds {} byte limit",
+                            canon.display(),
+                            access::MAX_TYPE_FILE_BYTES
                         )));
                     }
-                }
-                let bytes = fs::read(&canon).map_err(|source| Error::Io {
-                    path: canon.clone(),
-                    source,
-                })?;
-                if bytes.len() as u64 > access::MAX_TYPE_FILE_BYTES {
-                    return Err(Error::InvalidArgument(format!(
-                        "text_file '{}' exceeds {} byte limit",
-                        canon.display(),
-                        access::MAX_TYPE_FILE_BYTES
-                    )));
-                }
-                let raw_text = String::from_utf8(bytes).map_err(|_| {
-                    Error::InvalidArgument("text_file must contain valid UTF-8 text".into())
-                })?;
-                let secret_text = raw_text.trim_end_matches(['\r', '\n']);
-                // Always type via keystrokes (never clipboard) and redact the
-                // content from logs, events, errors, and MCP responses.
-                let presses: Vec<keys::KeyPress> = secret_text
-                    .chars()
-                    .map(|ch| {
-                        keys::lookup_char(ch).ok_or_else(|| {
-                            Error::InvalidArgument(
-                                "text_file contains a character unsupported by method='keys'"
-                                    .into(),
-                            )
+                    let raw_text = String::from_utf8(bytes).map_err(|_| {
+                        Error::InvalidArgument("text_file must contain valid UTF-8 text".into())
+                    })?;
+                    let secret_text = raw_text.trim_end_matches(['\r', '\n']);
+                    // Always type via keystrokes (never clipboard) and redact the
+                    // content from logs, events, errors, and MCP responses.
+                    let presses: Vec<keys::KeyPress> = secret_text
+                        .chars()
+                        .map(|ch| {
+                            keys::lookup_char(ch).ok_or_else(|| {
+                                Error::InvalidArgument(
+                                    "text_file contains a character unsupported by method='keys'"
+                                        .into(),
+                                )
+                            })
                         })
-                    })
-                    .collect::<Result<_>>()?;
-                let chars = presses.len();
-                state.emit_event(AgentEventKind::Type {
-                    summary: "<redacted file>".into(),
-                    chars,
-                    method: "keys".into(),
-                });
-                let mut shift_held = false;
-                for kp in presses {
-                    if kp.shift && !shift_held {
-                        state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
-                        shift_held = true;
-                        pump_for(
-                            Duration::from_millis(shift_pump_ms),
+                        .collect::<Result<_>>()?;
+                    if clear {
+                        send_clear_field(
+                            hk_mod_ms,
+                            hk_hold_ms,
+                            hk_rel_ms,
+                            hk_after_ms,
+                            aux_tap_ms,
+                            tap_after_ms,
                             display,
                             wl_listener,
                             state,
                             last_frame_tick,
                         );
-                    } else if !kp.shift && shift_held {
+                    }
+                    let chars = presses.len();
+                    state.emit_event(AgentEventKind::Type {
+                        summary: "<redacted file>".into(),
+                        chars,
+                        method: "keys".into(),
+                    });
+                    let mut shift_held = false;
+                    for kp in presses {
+                        if kp.shift && !shift_held {
+                            state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
+                            shift_held = true;
+                            pump_for(
+                                Duration::from_millis(shift_pump_ms),
+                                display,
+                                wl_listener,
+                                state,
+                                last_frame_tick,
+                            );
+                        } else if !kp.shift && shift_held {
+                            state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+                            shift_held = false;
+                            pump_for(
+                                Duration::from_millis(shift_pump_ms),
+                                display,
+                                wl_listener,
+                                state,
+                                last_frame_tick,
+                            );
+                        }
+                        state.send_evdev(kp.evdev, true);
+                        pump_for(delay, display, wl_listener, state, last_frame_tick);
+                        state.send_evdev(kp.evdev, false);
+                        pump_for(delay, display, wl_listener, state, last_frame_tick);
+                    }
+                    if shift_held {
                         state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
-                        shift_held = false;
                         pump_for(
                             Duration::from_millis(shift_pump_ms),
                             display,
@@ -3134,111 +3370,185 @@ fn handle_keyboard(
                             last_frame_tick,
                         );
                     }
-                    state.send_evdev(kp.evdev, true);
-                    pump_for(delay, display, wl_listener, state, last_frame_tick);
-                    state.send_evdev(kp.evdev, false);
-                    pump_for(delay, display, wl_listener, state, last_frame_tick);
+                    if submit {
+                        send_submit_return(
+                            aux_tap_ms,
+                            tap_after_ms,
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                    }
+                    json!({
+                        "ok": true,
+                        "typed_file": true,
+                        "chars": chars,
+                        "method": "keys",
+                    })
+                } else {
+                    let text =
+                        text.ok_or_else(|| Error::InvalidArgument("text is required".into()))?;
+                    if text.len() > 65_536 {
+                        return Err(Error::InvalidArgument("text exceeds 65536 bytes".into()));
+                    }
+                    let use_paste = match method.unwrap_or("auto") {
+                        "paste" => true,
+                        "keys" => false,
+                        _ => !text.is_ascii() || text.len() > 128,
+                    };
+                    // Pre-resolve all key presses before clearing or typing so an
+                    // unmapped char never clears a field or leaves Shift stuck.
+                    let presses: Option<Vec<keys::KeyPress>> = if use_paste {
+                        None
+                    } else {
+                        Some(
+                            text.chars()
+                                .map(|ch| {
+                                    keys::lookup_char(ch).ok_or_else(|| {
+                                        Error::InvalidArgument(format!("unmapped char: {ch:?}"))
+                                    })
+                                })
+                                .collect::<Result<_>>()?,
+                        )
+                    };
+                    if clear {
+                        send_clear_field(
+                            hk_mod_ms,
+                            hk_hold_ms,
+                            hk_rel_ms,
+                            hk_after_ms,
+                            aux_tap_ms,
+                            tap_after_ms,
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                    }
+                    state.emit_event(AgentEventKind::Type {
+                        summary: preview_text(text, 32),
+                        chars: text.chars().count(),
+                        method: if use_paste { "paste" } else { "keys" }.into(),
+                    });
+                    if let Some(presses) = presses {
+                        let mut shift_held = false;
+                        for kp in presses {
+                            if kp.shift && !shift_held {
+                                state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
+                                shift_held = true;
+                                pump_for(
+                                    Duration::from_millis(shift_pump_ms),
+                                    display,
+                                    wl_listener,
+                                    state,
+                                    last_frame_tick,
+                                );
+                            } else if !kp.shift && shift_held {
+                                state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+                                shift_held = false;
+                                pump_for(
+                                    Duration::from_millis(shift_pump_ms),
+                                    display,
+                                    wl_listener,
+                                    state,
+                                    last_frame_tick,
+                                );
+                            }
+                            state.send_evdev(kp.evdev, true);
+                            pump_for(delay, display, wl_listener, state, last_frame_tick);
+                            state.send_evdev(kp.evdev, false);
+                            pump_for(delay, display, wl_listener, state, last_frame_tick);
+                        }
+                        if shift_held {
+                            state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+                            pump_for(
+                                Duration::from_millis(shift_pump_ms),
+                                display,
+                                wl_listener,
+                                state,
+                                last_frame_tick,
+                            );
+                        }
+                        if submit {
+                            send_submit_return(
+                                aux_tap_ms,
+                                tap_after_ms,
+                                display,
+                                wl_listener,
+                                state,
+                                last_frame_tick,
+                            );
+                        }
+                        json!({"ok": true, "chars": text.chars().count(), "method": "keys"})
+                    } else {
+                        let v_code = keys::lookup_char('v').map(|kp| kp.evdev).unwrap_or(47);
+                        state.set_clipboard(text.to_string());
+                        pump_for(
+                            Duration::from_millis(paste_clip_ms),
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                        state.send_evdev(keys::EVDEV_LEFTCTRL, true);
+                        pump_for(
+                            Duration::from_millis(paste_mod_ms),
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                        state.send_evdev(v_code, true);
+                        pump_for(
+                            Duration::from_millis(paste_hold_ms),
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                        state.send_evdev(v_code, false);
+                        pump_for(
+                            Duration::from_millis(paste_rel_ms),
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                        state.send_evdev(keys::EVDEV_LEFTCTRL, false);
+                        pump_for(
+                            Duration::from_millis(paste_after_ms),
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                        if submit {
+                            send_submit_return(
+                                aux_tap_ms,
+                                tap_after_ms,
+                                display,
+                                wl_listener,
+                                state,
+                                last_frame_tick,
+                            );
+                        }
+                        json!({"ok": true, "chars": text.chars().count(), "method": "paste"})
+                    }
                 }
-                if shift_held {
-                    state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
-                    pump_for(
-                        Duration::from_millis(shift_pump_ms),
-                        display,
-                        wl_listener,
-                        state,
-                        last_frame_tick,
-                    );
-                }
-                return Ok(json!({
-                    "ok": true,
-                    "typed_file": true,
-                    "chars": chars,
-                    "method": "keys",
-                }));
             }
-            let text = text.ok_or_else(|| Error::InvalidArgument("text is required".into()))?;
-            if text.len() > 65_536 {
-                return Err(Error::InvalidArgument("text exceeds 65536 bytes".into()));
-            }
-            let use_paste = match method.unwrap_or("auto") {
-                "paste" => true,
-                "keys" => false,
-                _ => !text.is_ascii() || text.len() > 128,
-            };
-            state.emit_event(AgentEventKind::Type {
-                summary: preview_text(text, 32),
-                chars: text.chars().count(),
-                method: if use_paste { "paste" } else { "keys" }.into(),
-            });
-            if use_paste {
-                let v_code = keys::lookup_char('v').map(|kp| kp.evdev).unwrap_or(47);
-                state.set_clipboard(text.to_string());
-                pump_for(
-                    Duration::from_millis(paste_clip_ms),
-                    display,
-                    wl_listener,
-                    state,
-                    last_frame_tick,
-                );
-                state.send_evdev(keys::EVDEV_LEFTCTRL, true);
-                pump_for(
-                    Duration::from_millis(paste_mod_ms),
-                    display,
-                    wl_listener,
-                    state,
-                    last_frame_tick,
-                );
-                state.send_evdev(v_code, true);
-                pump_for(
-                    Duration::from_millis(paste_hold_ms),
-                    display,
-                    wl_listener,
-                    state,
-                    last_frame_tick,
-                );
-                state.send_evdev(v_code, false);
-                pump_for(
-                    Duration::from_millis(paste_rel_ms),
-                    display,
-                    wl_listener,
-                    state,
-                    last_frame_tick,
-                );
-                state.send_evdev(keys::EVDEV_LEFTCTRL, false);
-                pump_for(
-                    Duration::from_millis(paste_after_ms),
-                    display,
-                    wl_listener,
-                    state,
-                    last_frame_tick,
-                );
-                return Ok(json!({"ok": true, "chars": text.chars().count(), "method": "paste"}));
-            }
-            // Pre-resolve all key presses so an unmapped char never leaves Shift stuck.
-            let presses: Vec<keys::KeyPress> = text
-                .chars()
-                .map(|ch| {
-                    keys::lookup_char(ch)
-                        .ok_or_else(|| Error::InvalidArgument(format!("unmapped char: {ch:?}")))
-                })
-                .collect::<Result<_>>()?;
-            let mut shift_held = false;
-            for kp in presses {
-                if kp.shift && !shift_held {
+            KeyOp::Tap => {
+                let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
+                let kp = keys::lookup_key(name)?;
+                let tap_hold = Duration::from_millis(hold_ms.unwrap_or(delay_ms).clamp(1, 10_000));
+                state.emit_event(AgentEventKind::Key {
+                    action: "key".into(),
+                    label: name.to_string(),
+                });
+                if kp.shift {
                     state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
-                    shift_held = true;
                     pump_for(
-                        Duration::from_millis(shift_pump_ms),
-                        display,
-                        wl_listener,
-                        state,
-                        last_frame_tick,
-                    );
-                } else if !kp.shift && shift_held {
-                    state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
-                    shift_held = false;
-                    pump_for(
-                        Duration::from_millis(shift_pump_ms),
+                        Duration::from_millis(tap_shift_ms),
                         display,
                         wl_listener,
                         state,
@@ -3246,145 +3556,128 @@ fn handle_keyboard(
                     );
                 }
                 state.send_evdev(kp.evdev, true);
-                pump_for(delay, display, wl_listener, state, last_frame_tick);
+                pump_for(tap_hold, display, wl_listener, state, last_frame_tick);
                 state.send_evdev(kp.evdev, false);
-                pump_for(delay, display, wl_listener, state, last_frame_tick);
-            }
-            if shift_held {
-                state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+                if kp.shift {
+                    pump_for(
+                        Duration::from_millis(tap_shift_ms),
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                    state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+                }
                 pump_for(
-                    Duration::from_millis(shift_pump_ms),
+                    Duration::from_millis(tap_after_ms),
                     display,
                     wl_listener,
                     state,
                     last_frame_tick,
                 );
+                json!({"ok": true, "key": name, "hold_ms": tap_hold.as_millis() as u64})
             }
-            Ok(json!({"ok": true, "chars": text.chars().count(), "method": "keys"}))
-        }
-        KeyOp::Tap => {
-            let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
-            let kp = keys::lookup_key(name)?;
-            let tap_hold = Duration::from_millis(hold_ms.unwrap_or(delay_ms).clamp(1, 10_000));
-            state.emit_event(AgentEventKind::Key {
-                action: "key".into(),
-                label: name.to_string(),
-            });
-            if kp.shift {
-                state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
+            KeyOp::Down => {
+                let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
+                let kp = keys::lookup_key(name)?;
+                state.emit_event(AgentEventKind::Key {
+                    action: "down".into(),
+                    label: name.to_string(),
+                });
+                state.send_evdev(kp.evdev, true);
+                pump_wayland(display, wl_listener, state, last_frame_tick);
+                json!({"ok": true, "key": name, "state": "down"})
+            }
+            KeyOp::Up => {
+                let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
+                let kp = keys::lookup_key(name)?;
+                state.emit_event(AgentEventKind::Key {
+                    action: "up".into(),
+                    label: name.to_string(),
+                });
+                state.send_evdev(kp.evdev, false);
+                pump_wayland(display, wl_listener, state, last_frame_tick);
+                json!({"ok": true, "key": name, "state": "up"})
+            }
+            KeyOp::Hotkey => {
+                let raw =
+                    combo.ok_or_else(|| Error::InvalidArgument("combo is required".into()))?;
+                let (mods, kp) = keys::parse_combo(raw)?;
+                let need_implicit_shift = kp.shift
+                    && !mods.contains(&keys::EVDEV_LEFTSHIFT)
+                    && !mods.contains(&keys::EVDEV_RIGHTSHIFT);
+                state.emit_event(AgentEventKind::Hotkey {
+                    combo: raw.to_string(),
+                });
+                for &m in &mods {
+                    state.send_evdev(m, true);
+                }
+                if need_implicit_shift {
+                    state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
+                }
+                // Flush and wait briefly so Wayland clients apply wl_keyboard.modifiers
+                // with an earlier timestamp before receiving the main key press.
                 pump_for(
-                    Duration::from_millis(tap_shift_ms),
+                    Duration::from_millis(hk_mod_ms),
                     display,
                     wl_listener,
                     state,
                     last_frame_tick,
                 );
-            }
-            state.send_evdev(kp.evdev, true);
-            pump_for(tap_hold, display, wl_listener, state, last_frame_tick);
-            state.send_evdev(kp.evdev, false);
-            if kp.shift {
+                state.send_evdev(kp.evdev, true);
                 pump_for(
-                    Duration::from_millis(tap_shift_ms),
+                    Duration::from_millis(hk_hold_ms),
                     display,
                     wl_listener,
                     state,
                     last_frame_tick,
                 );
-                state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+                state.send_evdev(kp.evdev, false);
+                pump_for(
+                    Duration::from_millis(hk_rel_ms),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                if need_implicit_shift {
+                    state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+                }
+                for &m in mods.iter().rev() {
+                    state.send_evdev(m, false);
+                }
+                pump_for(
+                    Duration::from_millis(hk_after_ms),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                json!({"ok": true, "combo": raw})
             }
-            pump_for(
-                Duration::from_millis(tap_after_ms),
-                display,
-                wl_listener,
-                state,
-                last_frame_tick,
-            );
-            Ok(json!({"ok": true, "key": name, "hold_ms": tap_hold.as_millis() as u64}))
-        }
-        KeyOp::Down => {
-            let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
-            let kp = keys::lookup_key(name)?;
-            state.emit_event(AgentEventKind::Key {
-                action: "down".into(),
-                label: name.to_string(),
-            });
-            state.send_evdev(kp.evdev, true);
-            pump_wayland(display, wl_listener, state, last_frame_tick);
-            Ok(json!({"ok": true, "key": name, "state": "down"}))
-        }
-        KeyOp::Up => {
-            let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
-            let kp = keys::lookup_key(name)?;
-            state.emit_event(AgentEventKind::Key {
-                action: "up".into(),
-                label: name.to_string(),
-            });
-            state.send_evdev(kp.evdev, false);
-            pump_wayland(display, wl_listener, state, last_frame_tick);
-            Ok(json!({"ok": true, "key": name, "state": "up"}))
-        }
-        KeyOp::Hotkey => {
-            let raw = combo.ok_or_else(|| Error::InvalidArgument("combo is required".into()))?;
-            let (mods, kp) = keys::parse_combo(raw)?;
-            state.emit_event(AgentEventKind::Hotkey {
-                combo: raw.to_string(),
-            });
-            for &m in &mods {
-                state.send_evdev(m, true);
+            KeyOp::ReleaseAll => {
+                let released = state.release_all_keys();
+                state.emit_event(AgentEventKind::Key {
+                    action: "release".into(),
+                    label: format!("{released} keys"),
+                });
+                pump_wayland(display, wl_listener, state, last_frame_tick);
+                json!({"ok": true, "released": released})
             }
-            if kp.shift && !mods.contains(&keys::EVDEV_LEFTSHIFT) {
-                state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
+        };
+
+        if let Some(obj) = res.as_object_mut() {
+            if focus_click > 0 {
+                obj.insert("focus_clicked".into(), json!(focus_click));
             }
-            // Flush and wait briefly so Wayland clients apply wl_keyboard.modifiers
-            // with an earlier timestamp before receiving the main key press.
-            pump_for(
-                Duration::from_millis(hk_mod_ms),
-                display,
-                wl_listener,
-                state,
-                last_frame_tick,
-            );
-            state.send_evdev(kp.evdev, true);
-            pump_for(
-                Duration::from_millis(hk_hold_ms),
-                display,
-                wl_listener,
-                state,
-                last_frame_tick,
-            );
-            state.send_evdev(kp.evdev, false);
-            pump_for(
-                Duration::from_millis(hk_rel_ms),
-                display,
-                wl_listener,
-                state,
-                last_frame_tick,
-            );
-            if kp.shift && !mods.contains(&keys::EVDEV_LEFTSHIFT) {
-                state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+            if clear {
+                obj.insert("cleared".into(), json!(true));
             }
-            for &m in mods.iter().rev() {
-                state.send_evdev(m, false);
+            if submit {
+                obj.insert("submitted".into(), json!(true));
             }
-            pump_for(
-                Duration::from_millis(hk_after_ms),
-                display,
-                wl_listener,
-                state,
-                last_frame_tick,
-            );
-            Ok(json!({"ok": true, "combo": raw}))
         }
-        KeyOp::ReleaseAll => {
-            let released = state.release_all_keys();
-            state.emit_event(AgentEventKind::Key {
-                action: "release".into(),
-                label: format!("{released} keys"),
-            });
-            pump_wayland(display, wl_listener, state, last_frame_tick);
-            Ok(json!({"ok": true, "released": released}))
-        }
+        Ok(res)
     })();
 
     finish_with_change_check(
@@ -3392,9 +3685,11 @@ fn handle_keyboard(
         before,
         before_gen,
         popups_before,
+        pace,
         region,
         check_change,
         expect_change,
+        min_change_pct,
         settle_ms,
         wait_ms,
         after,
@@ -3406,6 +3701,100 @@ fn handle_keyboard(
         state,
         last_frame_tick,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_clear_field(
+    hk_mod_ms: u64,
+    hk_hold_ms: u64,
+    hk_rel_ms: u64,
+    hk_after_ms: u64,
+    tap_hold_ms: u64,
+    tap_after_ms: u64,
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+) {
+    let a_code = keys::lookup_char('a').map(|kp| kp.evdev).unwrap_or(30);
+    let bs_code = keys::lookup_key("BackSpace")
+        .map(|kp| kp.evdev)
+        .unwrap_or(14);
+    state.send_evdev(keys::EVDEV_LEFTCTRL, true);
+    pump_for(
+        Duration::from_millis(hk_mod_ms),
+        display,
+        wl_listener,
+        state,
+        last_frame_tick,
+    );
+    state.send_evdev(a_code, true);
+    pump_for(
+        Duration::from_millis(hk_hold_ms),
+        display,
+        wl_listener,
+        state,
+        last_frame_tick,
+    );
+    state.send_evdev(a_code, false);
+    pump_for(
+        Duration::from_millis(hk_rel_ms),
+        display,
+        wl_listener,
+        state,
+        last_frame_tick,
+    );
+    state.send_evdev(keys::EVDEV_LEFTCTRL, false);
+    pump_for(
+        Duration::from_millis(hk_after_ms),
+        display,
+        wl_listener,
+        state,
+        last_frame_tick,
+    );
+    state.send_evdev(bs_code, true);
+    pump_for(
+        Duration::from_millis(tap_hold_ms),
+        display,
+        wl_listener,
+        state,
+        last_frame_tick,
+    );
+    state.send_evdev(bs_code, false);
+    pump_for(
+        Duration::from_millis(tap_after_ms),
+        display,
+        wl_listener,
+        state,
+        last_frame_tick,
+    );
+}
+
+fn send_submit_return(
+    tap_hold_ms: u64,
+    tap_after_ms: u64,
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+) {
+    let ret_code = keys::lookup_key("Return").map(|kp| kp.evdev).unwrap_or(28);
+    state.send_evdev(ret_code, true);
+    pump_for(
+        Duration::from_millis(tap_hold_ms),
+        display,
+        wl_listener,
+        state,
+        last_frame_tick,
+    );
+    state.send_evdev(ret_code, false);
+    pump_for(
+        Duration::from_millis(tap_after_ms),
+        display,
+        wl_listener,
+        state,
+        last_frame_tick,
+    );
 }
 
 fn read_clipboard(
@@ -3514,7 +3903,7 @@ fn handle_exec(
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
-    let exe = match std::env::current_exe() {
+    let exe = match unbox_sandbox::ns::current_exe_path() {
         Ok(p) => p,
         Err(err) => return err_resp(Error::Protocol(format!("current_exe failed: {err}"))),
     };
@@ -4603,7 +4992,7 @@ fn run_host_prompt(
 ) -> Result<access::AccessPromptOutcome> {
     let spec_json = serde_json::to_string(spec)
         .map_err(|err| Error::Protocol(format!("encode prompt spec: {err}")))?;
-    let exe = std::env::current_exe()
+    let exe = unbox_sandbox::ns::current_exe_path()
         .map_err(|err| Error::Protocol(format!("current_exe failed: {err}")))?;
 
     let mut child = Command::new(exe)
@@ -4823,5 +5212,189 @@ mod tests {
         assert_eq!(highest_existing_auto_shot_seq(&dir), 12);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_hotkey_and_modified_click_before_drag_leave_zero_modifiers_stuck() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("unbox-mod-test-{}-{nanos}", std::process::id()));
+        let paths = SessionPaths::for_session(&base, "s1");
+        fs::create_dir_all(&paths.work).unwrap();
+        fs::create_dir_all(&paths.shots).unwrap();
+
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let dh = display.handle();
+        let wl_listener = ListeningSocket::bind_absolute(paths.wayland_sock.clone()).unwrap();
+        let res = Resolution::new(800, 600).unwrap();
+        let mut state = UnboxCompositor::new(dh, res, false).unwrap();
+        let mut config = DaemonConfig {
+            session_id: "s1".into(),
+            host_home: base.clone(),
+            resolution: res,
+            policy: SandboxPolicy::default(),
+            paths: paths.clone(),
+        };
+        let mut last_frame_tick = Instant::now();
+
+        let steps = vec![
+            BatchStep {
+                label: Some("hk-shift-u".into()),
+                tool: "type".into(),
+                request: DaemonRequest::Keyboard {
+                    action: KeyOp::Hotkey,
+                    text: None,
+                    text_file: None,
+                    key: None,
+                    combo: Some("shift+u".into()),
+                    x: None,
+                    y: None,
+                    window_id: None,
+                    window_query: None,
+                    delay_ms: 4,
+                    hold_ms: None,
+                    method: None,
+                    focus_click: 0,
+                    clear: false,
+                    submit: false,
+                    pace: InputPace::Fast,
+                    region: None,
+                    check_change: false,
+                    expect_change: false,
+                    min_change_pct: None,
+                    settle_ms: 100,
+                    wait_ms: 0,
+                    after: AfterAction::None,
+                    crop_pad: 24,
+                    grid: 0,
+                },
+            },
+            BatchStep {
+                label: Some("hk-ctrl-shift-n".into()),
+                tool: "type".into(),
+                request: DaemonRequest::Keyboard {
+                    action: KeyOp::Hotkey,
+                    text: None,
+                    text_file: None,
+                    key: None,
+                    combo: Some("ctrl+shift+shift+n".into()),
+                    x: None,
+                    y: None,
+                    window_id: None,
+                    window_query: None,
+                    delay_ms: 4,
+                    hold_ms: None,
+                    method: None,
+                    focus_click: 0,
+                    clear: false,
+                    submit: false,
+                    pace: InputPace::Fast,
+                    region: None,
+                    check_change: false,
+                    expect_change: false,
+                    min_change_pct: None,
+                    settle_ms: 100,
+                    wait_ms: 0,
+                    after: AfterAction::None,
+                    crop_pad: 24,
+                    grid: 0,
+                },
+            },
+            BatchStep {
+                label: Some("mod-click".into()),
+                tool: "click".into(),
+                request: DaemonRequest::Pointer {
+                    action: PointerOp::Click,
+                    x: Some(120),
+                    y: Some(120),
+                    dx: None,
+                    dy: None,
+                    steps: None,
+                    to_x: None,
+                    to_y: None,
+                    points: Vec::new(),
+                    window_id: None,
+                    window_query: None,
+                    button: 1,
+                    count: 1,
+                    hover_ms: Some(0),
+                    hold_ms: Some(8),
+                    duration_ms: None,
+                    scroll_dx: 0,
+                    scroll_dy: 0,
+                    modifiers: vec!["shift".into(), "shift_l".into(), "ctrl".into()],
+                    pace: InputPace::Fast,
+                    region: None,
+                    check_change: false,
+                    expect_change: false,
+                    min_change_pct: None,
+                    settle_ms: 100,
+                    wait_ms: 0,
+                    after: AfterAction::None,
+                    crop_pad: 24,
+                    grid: 0,
+                },
+            },
+            BatchStep {
+                label: Some("drag-after".into()),
+                tool: "click".into(),
+                request: DaemonRequest::Pointer {
+                    action: PointerOp::Drag,
+                    x: Some(150),
+                    y: Some(150),
+                    dx: None,
+                    dy: None,
+                    steps: None,
+                    to_x: Some(250),
+                    to_y: Some(200),
+                    points: Vec::new(),
+                    window_id: None,
+                    window_query: None,
+                    button: 1,
+                    count: 1,
+                    hover_ms: Some(0),
+                    hold_ms: Some(8),
+                    duration_ms: Some(20),
+                    scroll_dx: 0,
+                    scroll_dy: 0,
+                    modifiers: Vec::new(),
+                    pace: InputPace::Fast,
+                    region: None,
+                    check_change: false,
+                    expect_change: false,
+                    min_change_pct: None,
+                    settle_ms: 100,
+                    wait_ms: 0,
+                    after: AfterAction::None,
+                    crop_pad: 24,
+                    grid: 0,
+                },
+            },
+        ];
+
+        let resp = handle_batch(
+            steps,
+            0,
+            false,
+            false,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut config,
+            &mut last_frame_tick,
+        );
+        assert!(matches!(resp, DaemonResponse::Ok { .. }), "got: {resp:?}");
+        assert!(
+            state.pressed_evdev.is_empty(),
+            "expected zero stuck keys, found: {:?}",
+            state.pressed_evdev
+        );
+        let mods = state.seat.get_keyboard().unwrap().modifier_state();
+        assert!(!mods.ctrl && !mods.shift && !mods.alt && !mods.logo);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

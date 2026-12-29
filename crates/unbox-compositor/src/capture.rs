@@ -4,6 +4,9 @@
 
 use std::io::Cursor;
 
+use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
+use gamut_jpeg::{ChromaSubsampling, JpegEncoder as GamutJpegEncoder, Process, ProgressiveScript};
+use gamut_webp::{Effort, WebpEncoder};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
@@ -287,6 +290,14 @@ pub fn process_rgba(
     let mut img = RgbaImage::from_raw(src_width, src_height, rgba)
         .ok_or_else(|| Error::Protocol("framebuffer size mismatch".into()))?;
 
+    if let Some([mx, my]) = mark
+        && (mx < 0 || my < 0 || mx >= src_width as i32 || my >= src_height as i32)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "mark [{mx}, {my}] outside image {src_width}x{src_height}"
+        )));
+    }
+
     if let Some(r) = region {
         if r.x < 0
             || r.y < 0
@@ -306,22 +317,19 @@ pub fn process_rgba(
     let pre_scale_w = img.width() as i32;
     let pre_scale_h = img.height() as i32;
 
-    if let Some([mx, my]) = mark
-        && (mx < 0 || my < 0 || mx >= pre_scale_w || my >= pre_scale_h)
-    {
-        return Err(Error::InvalidArgument(
-            "mark coordinates must be inside the image".into(),
-        ));
-    }
-
     if (scale - 1.0).abs() > f32::EPSILON {
         let nw = ((img.width() as f32) * scale).round().max(1.0) as u32;
         let nh = ((img.height() as f32) * scale).round().max(1.0) as u32;
-        img = image::imageops::resize(&img, nw, nh, FilterType::Triangle);
+        let filter = if scale < 1.0 {
+            FilterType::CatmullRom
+        } else {
+            FilterType::Triangle
+        };
+        img = image::imageops::resize(&img, nw, nh, filter);
     }
 
+    let (ox, oy) = region.map(|r| (r.x, r.y)).unwrap_or((0, 0));
     if grid > 0 {
-        let (ox, oy) = region.map(|r| (r.x, r.y)).unwrap_or((0, 0));
         draw_grid(
             &mut img,
             grid.max(20),
@@ -340,13 +348,17 @@ pub fn process_rgba(
         }
     }
     if let Some([mx, my]) = mark {
-        let px = ((mx as f32) * scale)
-            .round()
-            .clamp(0.0, img.width().saturating_sub(1) as f32) as i32;
-        let py = ((my as f32) * scale)
-            .round()
-            .clamp(0.0, img.height().saturating_sub(1) as f32) as i32;
-        draw_mark(&mut img, px, py);
+        let local_x = mx - ox;
+        let local_y = my - oy;
+        if local_x >= 0 && local_y >= 0 && local_x < pre_scale_w && local_y < pre_scale_h {
+            let px = ((local_x as f32) * scale)
+                .round()
+                .clamp(0.0, img.width().saturating_sub(1) as f32) as i32;
+            let py = ((local_y as f32) * scale)
+                .round()
+                .clamp(0.0, img.height().saturating_sub(1) as f32) as i32;
+            draw_mark(&mut img, px, py, mx, my);
+        }
     }
 
     let width = img.width();
@@ -398,6 +410,51 @@ fn encode_rgb_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+fn encode_rgb_jpeg_progressive(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
+    let dims = Dimensions::new(w, h)
+        .map_err(|err| Error::Protocol(format!("invalid preview dimensions: {err}")))?;
+    let image = ImageRef::<Rgb8>::new(rgb, dims)
+        .map_err(|err| Error::Protocol(format!("invalid preview image buffer: {err}")))?;
+    GamutJpegEncoder::new()
+        .with_quality(quality.clamp(1, 100))
+        .with_subsampling(ChromaSubsampling::Cs420)
+        .with_process(Process::Progressive(ProgressiveScript::Mozjpeg))
+        .encode_to_vec(image)
+        .map_err(|err| Error::Protocol(format!("progressive jpeg encode failed: {err}")))
+}
+
+fn encode_rgb_webp_lossy(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
+    let dims = Dimensions::new(w, h)
+        .map_err(|err| Error::Protocol(format!("invalid preview dimensions: {err}")))?;
+    let image = ImageRef::<Rgb8>::new(rgb, dims)
+        .map_err(|err| Error::Protocol(format!("invalid preview image buffer: {err}")))?;
+    WebpEncoder::lossy(quality.clamp(0, 100))
+        .with_effort(Effort::Default)
+        .encode_to_vec(image)
+        .map_err(|err| Error::Protocol(format!("webp encode failed: {err}")))
+}
+
+fn label_scale_for_dims(w: u32, h: u32) -> i32 {
+    if w.min(h) >= 500 { 2 } else { 1 }
+}
+
+fn grid_label_scale(w: u32, h: u32, scaled_step_px: f32) -> i32 {
+    if w.min(h) >= 500 && scaled_step_px >= 64.0 {
+        2
+    } else {
+        1
+    }
+}
+
+fn label_width(text: &str, scale: i32) -> i32 {
+    let s = scale.max(1);
+    (text.len() as i32) * 4 * s + 2 * s
+}
+
+fn label_height(scale: i32) -> i32 {
+    7 * scale.max(1)
+}
+
 fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>) {
     if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 {
         return;
@@ -422,6 +479,10 @@ fn draw_grid(
 ) {
     let w = img.width() as i32;
     let h = img.height() as i32;
+    let scaled_step_px = step as f32 * scale;
+    let label_scale = grid_label_scale(img.width(), img.height(), scaled_step_px);
+    let label_h = label_height(label_scale);
+    let label_gap = 2 * label_scale;
     let step_i = step as i32;
     let line = Rgba([255, 59, 48, 105]);
     let sub_line = Rgba([255, 255, 255, 48]);
@@ -442,7 +503,6 @@ fn draw_grid(
 
     // Draw a subtle dashed half-step sub-grid only when scaled step spacing is
     // wide enough; compact thumbnails skip it to avoid cluttering busy UIs.
-    let scaled_step_px = step as f32 * scale;
     if step >= 40 && scaled_step_px >= 64.0 {
         let half = (step / 2) as i32;
         let mut wx = first_multiple(origin_x, half);
@@ -471,6 +531,8 @@ fn draw_grid(
         }
     }
 
+    let mut last_x_label_end: Option<i32> = None;
+    let mut top_left_x_occupied = false;
     let mut wx = first_multiple(origin_x, step_i);
     if wx == 0 {
         wx = step_i;
@@ -480,10 +542,25 @@ fn draw_grid(
         for y in 0..h {
             blend_pixel(img, x, y, line);
         }
-        draw_label(img, x + 2, 2, &wx.to_string(), label_fg, label_bg);
+        let txt = wx.to_string();
+        let lx = x + 2;
+        let lw = label_width(&txt, label_scale);
+        let collides = last_x_label_end.is_some_and(|prev_end| lx < prev_end + label_gap);
+        if !collides && lx < w {
+            draw_label(img, lx, 2, &txt, label_fg, label_bg, label_scale);
+            last_x_label_end = Some(lx + lw);
+            if lx < 2 + label_width("9999", label_scale) {
+                top_left_x_occupied = true;
+            }
+        }
         wx += step_i;
     }
 
+    let mut last_y_label_end: Option<i32> = if top_left_x_occupied {
+        Some(2 + label_h)
+    } else {
+        None
+    };
     let mut wy = first_multiple(origin_y, step_i);
     if wy == 0 {
         wy = step_i;
@@ -493,7 +570,13 @@ fn draw_grid(
         for x in 0..w {
             blend_pixel(img, x, y, line);
         }
-        draw_label(img, 2, y + 2, &wy.to_string(), label_fg, label_bg);
+        let txt = wy.to_string();
+        let ly = y + 2;
+        let collides = last_y_label_end.is_some_and(|prev_end| ly < prev_end + label_gap);
+        if !collides && ly < h {
+            draw_label(img, 2, ly, &txt, label_fg, label_bg, label_scale);
+            last_y_label_end = Some(ly + label_h);
+        }
         wy += step_i;
     }
 }
@@ -549,20 +632,26 @@ fn draw_cursor(img: &mut RgbaImage, px: i32, py: i32, label_x: i32, label_y: i32
 
     // Compact edge coordinate badges when the image is large enough.
     if w >= 80 && h >= 60 {
+        let label_scale = label_scale_for_dims(img.width(), img.height());
         let fg = Rgba([0, 229, 255, 255]);
         let bg = Rgba([0, 0, 0, 195]);
         let x_txt = label_x.to_string();
-        let x_badge_w = (x_txt.len() as i32) * 4 + 2;
+        let x_badge_w = (x_txt.len() as i32) * 4 * label_scale + 2 * label_scale;
         let x_badge_x = if px + 2 + x_badge_w < w {
             px + 2
         } else {
             (px - x_badge_w - 2).max(2)
         };
-        draw_label(img, x_badge_x, 2, &x_txt, fg, bg);
+        draw_label(img, x_badge_x, 2, &x_txt, fg, bg, label_scale);
 
         let y_txt = label_y.to_string();
-        let y_badge_y = if py + 9 < h { py + 2 } else { (py - 9).max(2) };
-        draw_label(img, 2, y_badge_y, &y_txt, fg, bg);
+        let badge_h = 7 * label_scale;
+        let y_badge_y = if py + 2 + badge_h < h {
+            py + 2
+        } else {
+            (py - badge_h - 2).max(2)
+        };
+        draw_label(img, 2, y_badge_y, &y_txt, fg, bg, label_scale);
     }
 
     // Crisp classic pointer arrow anchored at (px, py).
@@ -582,7 +671,7 @@ fn draw_cursor(img: &mut RgbaImage, px: i32, py: i32, label_x: i32, label_y: i32
     }
 }
 
-fn draw_mark(img: &mut RgbaImage, cx: i32, cy: i32) {
+fn draw_mark(img: &mut RgbaImage, cx: i32, cy: i32, label_x: i32, label_y: i32) {
     let red = Rgba([255, 59, 48, 255]);
     let yellow = Rgba([255, 214, 10, 255]);
     let bg = Rgba([0, 0, 0, 200]);
@@ -598,19 +687,192 @@ fn draw_mark(img: &mut RgbaImage, cx: i32, cy: i32) {
         let py = cy + (rad.sin() * 10.0).round() as i32;
         blend_pixel(img, px, py, red);
     }
+    let label_scale = label_scale_for_dims(img.width(), img.height());
+    let label_txt = format!("{label_x},{label_y}");
+    let lw = label_width(&label_txt, label_scale);
+    let lx = if cx + 14 + lw < img.width() as i32 {
+        cx + 14
+    } else {
+        (cx - 14 - lw).max(2)
+    };
     draw_label(
         img,
-        cx + 14,
-        (cy - 12).max(2),
-        &format!("{cx},{cy}"),
+        lx,
+        (cy - 6 * label_scale - 6).max(2),
+        &label_txt,
         yellow,
         bg,
+        label_scale,
     );
 }
 
-/// Re-encode an already-encoded PNG/JPEG image into a compact JPEG preview that
-/// fits strictly within `max_bytes` (for MCP hosts with small inline media caps),
+const PREVIEW_SCALES: &[(f32, u8)] = &[
+    (1.0, 28),
+    (0.85, 26),
+    (0.75, 24),
+    (0.65, 22),
+    (0.55, 20),
+    (0.50, 18),
+    (0.45, 18),
+    (0.40, 16),
+    (0.35, 14),
+    (0.30, 14),
+    (0.25, 12),
+    (0.20, 12),
+    (0.15, 10),
+    (0.12, 10),
+    (0.10, 10),
+];
+
+fn encode_inline_preview_with<F>(
+    rgba: &RgbaImage,
+    max_bytes: usize,
+    max_q: u8,
+    encode_fn: F,
+) -> Option<Vec<u8>>
+where
+    F: Fn(&[u8], u32, u32, u8) -> Result<Vec<u8>>,
+{
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    // Deduplicate target dimensions across the scale ladder (largest first).
+    let mut candidates: Vec<(u32, u32, u8)> = Vec::with_capacity(PREVIEW_SCALES.len());
+    for &(scale, min_q) in PREVIEW_SCALES {
+        let (min_w, min_h) = if scale < 0.15 { (32, 18) } else { (64, 36) };
+        let tw = ((w as f32 * scale).round() as u32).max(min_w).min(w);
+        let th = ((h as f32 * scale).round() as u32).max(min_h).min(h);
+        if candidates
+            .last()
+            .is_some_and(|&(pw, ph, _)| pw == tw && ph == th)
+        {
+            continue;
+        }
+        candidates.push((tw, th, min_q));
+    }
+
+    let make_rgb = |tw: u32, th: u32| -> Vec<u8> {
+        let resized;
+        let target = if tw == w && th == h {
+            rgba
+        } else {
+            resized = image::imageops::resize(rgba, tw, th, FilterType::CatmullRom);
+            &resized
+        };
+        let mut rgb = Vec::with_capacity(tw as usize * th as usize * 3);
+        for px in target.as_raw().as_chunks::<4>().0 {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        rgb
+    };
+
+    // Binary-search the largest resolution whose `min_q` fits `max_bytes`
+    // so full-size frames are never wasted on oversized codecs.
+    struct WinningPreview {
+        rgb: Vec<u8>,
+        width: u32,
+        height: u32,
+        min_q: u8,
+        bytes: Vec<u8>,
+    }
+    let mut lo = 0usize;
+    let mut hi = candidates.len();
+    let mut winning: Option<WinningPreview> = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (tw, th, min_q) = candidates[mid];
+        let rgb = make_rgb(tw, th);
+        match encode_fn(&rgb, tw, th, min_q) {
+            Ok(bytes) if bytes.len() <= max_bytes => {
+                winning = Some(WinningPreview {
+                    rgb,
+                    width: tw,
+                    height: th,
+                    min_q,
+                    bytes,
+                });
+                hi = mid;
+            }
+            _ => {
+                lo = mid + 1;
+            }
+        }
+    }
+
+    let WinningPreview {
+        rgb,
+        width: tw,
+        height: th,
+        min_q,
+        bytes: mut best,
+    } = winning?;
+    let target_fill = max_bytes * 96 / 100;
+    if best.len() >= target_fill {
+        return Some(best);
+    }
+
+    let mut qlo = min_q + 1;
+    let mut qhi = max_q;
+    while qlo <= qhi {
+        let mid = qlo + (qhi - qlo) / 2;
+        match encode_fn(&rgb, tw, th, mid) {
+            Ok(cand) if cand.len() <= max_bytes => {
+                best = cand;
+                if best.len() >= target_fill {
+                    break;
+                }
+                qlo = mid + 1;
+            }
+            _ => {
+                if mid == 0 {
+                    break;
+                }
+                qhi = mid - 1;
+            }
+        }
+    }
+    Some(best)
+}
+
+/// Re-encode an already-encoded PNG/JPEG image into a compact lossy WebP (or
+/// progressive JPEG fallback) preview that fits strictly within `max_bytes`,
 /// leaving the full-resolution file saved on disk untouched.
+///
+/// Returns `(bytes, mime_type)`, or `None` if decoding fails or even the
+/// smallest preview exceeds `max_bytes`.
+pub fn encode_inline_preview(
+    raw_image_bytes: &[u8],
+    max_bytes: usize,
+) -> Option<(Vec<u8>, &'static str)> {
+    if max_bytes < 512 {
+        return None;
+    }
+    if raw_image_bytes.len() <= max_bytes {
+        let mime = if raw_image_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if raw_image_bytes.starts_with(b"RIFF") {
+            "image/webp"
+        } else {
+            "image/jpeg"
+        };
+        return Some((raw_image_bytes.to_vec(), mime));
+    }
+    let decoded = image::load_from_memory(raw_image_bytes).ok()?;
+    let rgba = decoded.to_rgba8();
+    if let Some(webp) = encode_inline_preview_with(&rgba, max_bytes, 85, encode_rgb_webp_lossy) {
+        return Some((webp, "image/webp"));
+    }
+    encode_inline_preview_with(&rgba, max_bytes, 82, encode_rgb_jpeg_progressive)
+        .map(|jpg| (jpg, "image/jpeg"))
+}
+
+/// Re-encode an already-encoded PNG/JPEG image into a compact progressive JPEG
+/// preview that fits strictly within `max_bytes` (for MCP hosts with small
+/// inline media caps), leaving the full-resolution file saved on disk untouched.
 ///
 /// Returns `None` if decoding fails or even the smallest preview exceeds `max_bytes`.
 pub fn encode_inline_preview_jpeg(raw_image_bytes: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
@@ -622,82 +884,7 @@ pub fn encode_inline_preview_jpeg(raw_image_bytes: &[u8], max_bytes: usize) -> O
     }
     let decoded = image::load_from_memory(raw_image_bytes).ok()?;
     let rgba = decoded.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-
-    // Step smoothly down a fine scale ladder and binary-search the highest
-    // legible JPEG quality at the largest resolution that fits `max_bytes`.
-    const SCALES: &[(f32, u8)] = &[
-        (1.0, 42),
-        (0.85, 42),
-        (0.75, 40),
-        (0.65, 38),
-        (0.55, 36),
-        (0.5, 34),
-        (0.45, 32),
-        (0.4, 30),
-        (0.35, 28),
-        (0.3, 26),
-        (0.25, 22),
-        (0.2, 18),
-        (0.15, 14),
-        (0.12, 12),
-        (0.1, 10),
-    ];
-
-    let mut prev_dims: Option<(u32, u32)> = None;
-    for &(scale, min_q) in SCALES {
-        let (min_w, min_h) = if scale < 0.15 { (32, 18) } else { (64, 36) };
-        let tw = ((w as f32 * scale).round() as u32).max(min_w).min(w);
-        let th = ((h as f32 * scale).round() as u32).max(min_h).min(h);
-        if prev_dims == Some((tw, th)) {
-            continue;
-        }
-        prev_dims = Some((tw, th));
-
-        let resized;
-        let target = if tw == w && th == h {
-            &rgba
-        } else {
-            resized = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
-            &resized
-        };
-        let mut rgb = Vec::with_capacity(tw as usize * th as usize * 3);
-        for px in target.as_raw().as_chunks::<4>().0 {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
-        }
-
-        let Ok(mut best) = encode_rgb_jpeg(&rgb, tw, th, min_q) else {
-            continue;
-        };
-        if best.len() > max_bytes {
-            continue;
-        }
-
-        let mut lo = min_q + 1;
-        let mut hi = 82u8;
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            match encode_rgb_jpeg(&rgb, tw, th, mid) {
-                Ok(cand) if cand.len() <= max_bytes => {
-                    best = cand;
-                    lo = mid + 1;
-                }
-                _ => {
-                    if mid == 0 {
-                        break;
-                    }
-                    hi = mid - 1;
-                }
-            }
-        }
-        return Some(best);
-    }
-    None
+    encode_inline_preview_with(&rgba, max_bytes, 82, encode_rgb_jpeg_progressive)
 }
 
 /// Tiny built-in 3x5 bitmap font for digits and `,` (zero font dependencies).
@@ -718,24 +905,38 @@ fn glyph(ch: char) -> [u8; 5] {
     }
 }
 
-fn draw_label(img: &mut RgbaImage, x: i32, y: i32, text: &str, fg: Rgba<u8>, bg: Rgba<u8>) {
-    let total_w = (text.len() as i32) * 4 + 2;
-    for dy in 0..7 {
+fn draw_label(
+    img: &mut RgbaImage,
+    x: i32,
+    y: i32,
+    text: &str,
+    fg: Rgba<u8>,
+    bg: Rgba<u8>,
+    scale: i32,
+) {
+    let s = scale.max(1);
+    let total_w = (text.len() as i32) * 4 * s + 2 * s;
+    let total_h = 7 * s;
+    for dy in 0..total_h {
         for dx in 0..total_w {
             blend_pixel(img, x + dx, y + dy, bg);
         }
     }
-    let mut cursor = x + 1;
+    let mut cursor = x + s;
     for ch in text.chars() {
         let rows = glyph(ch);
         for (ry, &bits) in rows.iter().enumerate() {
             for rx in 0..3 {
                 if (bits >> (2 - rx)) & 1 == 1 {
-                    blend_pixel(img, cursor + rx, y + 1 + ry as i32, fg);
+                    for sy in 0..s {
+                        for sx in 0..s {
+                            blend_pixel(img, cursor + rx * s + sx, y + s + ry as i32 * s + sy, fg);
+                        }
+                    }
                 }
             }
         }
-        cursor += 4;
+        cursor += 4 * s;
     }
 }
 
@@ -946,5 +1147,130 @@ mod tests {
             let crop_dec = image::load_from_memory(&crop_preview).expect("decode crop preview");
             assert_eq!((crop_dec.width(), crop_dec.height()), (320, 120));
         }
+
+        let (webp_preview, mime) =
+            encode_inline_preview(&full, 9_800).expect("inline preview should fit cap");
+        assert_eq!(mime, "image/webp");
+        assert!(
+            webp_preview.len() <= 9_800,
+            "got {} bytes",
+            webp_preview.len()
+        );
+        assert!(webp_preview.starts_with(b"RIFF") && &webp_preview[8..12] == b"WEBP");
+    }
+
+    #[test]
+    fn grid_labels_scale_2x_on_large_frames() {
+        let mut small = RgbaImage::from_pixel(640, 360, Rgba([10, 10, 10, 255]));
+        draw_grid(&mut small, 100, 0, 0, 640, 360, 1.0);
+        // At 640x360, label_scale=1: badge height is 7px (y=2..9). y=12 is untouched background.
+        assert_eq!(small.get_pixel(105, 12), &Rgba([10, 10, 10, 255]));
+
+        let mut large = RgbaImage::from_pixel(1280, 720, Rgba([10, 10, 10, 255]));
+        draw_grid(&mut large, 100, 0, 0, 1280, 720, 1.0);
+        // At 1280x720, label_scale=2: badge height is 14px (y=2..16). y=12 is inside badge bg.
+        assert_ne!(large.get_pixel(105, 12), &Rgba([10, 10, 10, 255]));
+    }
+
+    #[test]
+    fn narrow_crops_and_tight_grids_stay_1x_and_skip_colliding_labels() {
+        // 48x600 narrow vertical toolbar crop with grid: 20 must stay 1x (not 2x).
+        let mut narrow = RgbaImage::from_pixel(48, 600, Rgba([10, 10, 10, 255]));
+        draw_grid(&mut narrow, 20, 0, 0, 48, 600, 1.0);
+        // Horizontal line at y=20 has a 1x label at y=22..29; y=32 must remain untouched background
+        // (at 2x the label would extend down to y=36).
+        assert_eq!(narrow.get_pixel(6, 32), &Rgba([10, 10, 10, 255]));
+        assert_ne!(narrow.get_pixel(6, 25), &Rgba([10, 10, 10, 255]));
+
+        // Large 1280x720 frame with tight grid: 20 also stays 1x.
+        let mut tight = RgbaImage::from_pixel(1280, 720, Rgba([10, 10, 10, 255]));
+        draw_grid(&mut tight, 20, 0, 0, 1280, 720, 1.0);
+        assert_eq!(tight.get_pixel(25, 12), &Rgba([10, 10, 10, 255]));
+
+        // Very tight scaled grid (step=20 at scale=0.25 => 5px spacing): second vertical label
+        // collides with the first (width 10px + 2px gap) and is skipped rather than overlapping.
+        let mut cramped = RgbaImage::from_pixel(100, 60, Rgba([10, 10, 10, 255]));
+        draw_grid(&mut cramped, 20, 0, 0, 400, 240, 0.25);
+        // Line 1 is at x=5 (label "20" occupies x=7..17); line 2 at x=10 would collide and is skipped;
+        // line 3 at x=15 (lx=17 < 19) is also skipped; line 4 at x=20 (lx=22 >= 19) is drawn.
+        // Between x=17 and x=21 at y=4 (except the red grid line at x=15/20), x=18 stays untouched bg!
+        assert_eq!(cramped.get_pixel(18, 4), &Rgba([10, 10, 10, 255]));
+    }
+
+    #[test]
+    fn region_capture_uses_screen_absolute_mark_coordinates() {
+        let rgba = vec![20u8; 4 * 400 * 300];
+        let region = Some(Rect {
+            x: 100,
+            y: 50,
+            width: 120,
+            height: 100,
+        });
+        // Mark at screen-absolute [160, 100] lands at crop-local (60, 50).
+        let with_mark = process_rgba(
+            rgba.clone(),
+            400,
+            300,
+            region,
+            1.0,
+            ImageFormat::Png,
+            80,
+            0,
+            Some([160, 100]),
+            None,
+        )
+        .expect("screen-absolute mark inside region");
+        let decoded = image::load_from_memory(&with_mark.bytes)
+            .unwrap()
+            .to_rgba8();
+        // Crosshair center at crop-local (60, 50) is red.
+        assert_eq!(decoded.get_pixel(60, 50), &Rgba([255, 59, 48, 255]));
+
+        // Mark inside screen bounds [10, 10] but outside region [100, 50, 120, 100] succeeds
+        // cleanly without drawing inside the crop.
+        let outside_crop = process_rgba(
+            rgba.clone(),
+            400,
+            300,
+            region,
+            1.0,
+            ImageFormat::Png,
+            80,
+            0,
+            Some([10, 10]),
+            None,
+        )
+        .expect("screen-valid mark outside region should succeed");
+        let plain = process_rgba(
+            rgba.clone(),
+            400,
+            300,
+            region,
+            1.0,
+            ImageFormat::Png,
+            80,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outside_crop.sha256, plain.sha256);
+
+        // Mark outside full framebuffer bounds fails cleanly.
+        assert!(
+            process_rgba(
+                rgba,
+                400,
+                300,
+                region,
+                1.0,
+                ImageFormat::Png,
+                80,
+                0,
+                Some([450, 100]),
+                None,
+            )
+            .is_err()
+        );
     }
 }

@@ -409,15 +409,16 @@ pub fn start_named(
     let payload_str = serde_json::to_string(&daemon_payload)
         .map_err(|err| Error::Protocol(format!("encode daemon config: {err}")))?;
 
-    let exe = std::env::current_exe().map_err(|err| Error::Protocol(err.to_string()))?;
-    let mut cmd = Command::new(exe);
+    let exe =
+        unbox_sandbox::ns::current_exe_path().map_err(|err| Error::Protocol(err.to_string()))?;
+    let mut cmd = Command::new(&exe);
     cmd.arg("internal-daemon")
         .env(ENV_DAEMON_CONFIG, payload_str)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))
         .process_group(0);
-    let mut child = cmd.spawn().map_err(|source| io_err(&paths.work, source))?;
+    let mut child = cmd.spawn().map_err(|source| io_err(&exe, source))?;
 
     let daemon_pid = child.id();
     let Some(daemon_start) = read_start_time(daemon_pid) else {
