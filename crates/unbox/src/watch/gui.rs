@@ -19,8 +19,8 @@ use base64::Engine as _;
 use egui::{
     Align, Color32, ColorImage, CornerRadius, CursorGrab, FontData, FontDefinitions, FontFamily,
     FontId, Frame, Id, Key, Layout, Margin, Modal, Pos2, Rect, RichText, ScrollArea, Sense, Shadow,
-    Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, ViewportBuilder, ViewportCommand, pos2,
-    vec2,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UserAttentionType, ViewportBuilder,
+    ViewportCommand, pos2, vec2,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -82,6 +82,7 @@ const UI_STALL_PAUSE_AFTER: Duration = Duration::from_millis(750);
 enum WorkerCmd {
     SelectSession(String),
     StopSession { session_id: String, base: PathBuf },
+    SetControlActive(bool),
     SendInput(WatchInput),
     SendHumanAction(HumanControlAction),
     SetFollow(bool),
@@ -454,6 +455,15 @@ fn run_watch_worker(
                         retry_after = Instant::now();
                     }
                 }
+                WorkerCmd::SetControlActive(active) => {
+                    if let Some(ref mut c) = client {
+                        let _ = c.send_control(&WatchControl {
+                            control_active: Some(active),
+                            input: (!active).then_some(WatchInput::ReleaseAll),
+                            ..Default::default()
+                        });
+                    }
+                }
                 WorkerCmd::SendInput(input) => {
                     if let Some(ref mut c) = client {
                         let _ = c.send_control(&WatchControl {
@@ -803,7 +813,9 @@ fn run_watch_worker(
                     }
                     WorkerCmd::SetFollow(enabled) => follow_enabled = enabled,
                     WorkerCmd::SetPaused(p) => paused = p,
-                    WorkerCmd::SendInput(_) | WorkerCmd::SendHumanAction(_) => {}
+                    WorkerCmd::SetControlActive(_)
+                    | WorkerCmd::SendInput(_)
+                    | WorkerCmd::SendHumanAction(_) => {}
                 }
             }
         }
@@ -1081,6 +1093,7 @@ impl GuiWatchApp {
         self.last_control_xy = None;
         self.last_locked_hover_pos = None;
         self.prev_control_mods = (false, false, false, false);
+        let _ = self.cmd_tx.send(WorkerCmd::SetControlActive(true));
     }
 
     fn disable_control(&mut self) {
@@ -1090,9 +1103,7 @@ impl GuiWatchApp {
             self.last_control_xy = None;
             self.last_locked_hover_pos = None;
             self.prev_control_mods = (false, false, false, false);
-            let _ = self
-                .cmd_tx
-                .send(WorkerCmd::SendInput(WatchInput::ReleaseAll));
+            let _ = self.cmd_tx.send(WorkerCmd::SetControlActive(false));
         }
     }
 
@@ -1283,6 +1294,9 @@ impl GuiWatchApp {
                         self.human_request = Some((
                             reason.unwrap_or_else(|| "Human intervention requested".into()),
                             timeout_ms,
+                        ));
+                        ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                            UserAttentionType::Critical,
                         ));
                     } else {
                         self.human_request = None;
@@ -1701,7 +1715,7 @@ impl GuiWatchApp {
                             };
                             if toggle_pill(ui, ctrl_lbl, self.control_enabled, ACCENT_AMBER)
                                 .on_hover_text(
-                                    "Take interactive mouse/keyboard control of sandbox [F9]",
+                                    "Take interactive control (pauses agent mutations until released) [F9]",
                                 )
                                 .clicked()
                             {

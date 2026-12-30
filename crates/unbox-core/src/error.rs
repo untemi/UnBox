@@ -24,6 +24,9 @@ pub enum Error {
     #[error("assertion_failed: {0}")]
     AssertionFailed(String),
 
+    #[error("human_in_control: {0}")]
+    HumanInControl(String),
+
     #[error("sandbox_error: {0}")]
     Sandbox(String),
 
@@ -47,6 +50,7 @@ impl Error {
             Self::Timeout(_) => "timed_out",
             Self::NoChange(_) => "no_change",
             Self::AssertionFailed(_) => "assertion_failed",
+            Self::HumanInControl(_) => "human_in_control",
             Self::Sandbox(_) => "sandbox_error",
             Self::Protocol(_) => "protocol_error",
             Self::Io { .. } => "io_error",

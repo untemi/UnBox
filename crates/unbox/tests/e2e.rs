@@ -269,6 +269,7 @@ impl McpClient {
     fn spawn(base: &Path) -> Self {
         let mut child = Command::new(bin())
             .args(["--base", base.to_str().unwrap(), "mcp", "--res", "800x600"])
+            .env("UNBOX_NO_NOTIFY", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -2565,6 +2566,102 @@ fn complete_clipboard_batch_after_regions_find_color_and_human_control_e2e() {
         }
         other => panic!("expected Batch response from RequestHuman, got {other:?}"),
     }
+
+    // 5. Manual [CONTROL] lockout: mutating agent calls pause while human holds CONTROL,
+    // skip the stale action on release, and return human_in_control with a fresh screenshot.
+    watcher
+        .send_control(&WatchControl {
+            control_active: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    let ctrl_deadline = Instant::now() + Duration::from_secs(2);
+    let mut locked_out = false;
+    while Instant::now() < ctrl_deadline {
+        let (st, _) = mcp.call("session", json!({"action": "status"}));
+        if st["human_control"] == true {
+            locked_out = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(locked_out, "status did not report human_control=true");
+
+    // Fire a mutating agent move while human holds CONTROL.
+    let base_for_agent = base.clone();
+    let agent_handle = std::thread::spawn(move || {
+        session::send(
+            &base_for_agent,
+            &DaemonRequest::Pointer {
+                action: unbox_core::PointerOp::Move,
+                x: Some(50),
+                y: Some(50),
+                dx: None,
+                dy: None,
+                steps: None,
+                to_x: None,
+                to_y: None,
+                points: Vec::new(),
+                window_id: None,
+                window_query: None,
+                button: 1,
+                count: 1,
+                hover_ms: Some(0),
+                hold_ms: None,
+                duration_ms: None,
+                scroll_dx: 0,
+                scroll_dy: 0,
+                modifiers: Vec::new(),
+                pace: unbox_core::InputPace::Fast,
+                region: None,
+                check_change: false,
+                expect_change: false,
+                min_change_pct: None,
+                settle_ms: 50,
+                wait_ms: 0,
+                after: AfterAction::None,
+                crop_pad: 24,
+                grid: 0,
+            },
+        )
+        .expect("agent pointer rpc")
+    });
+
+    // While agent is paused, human moves pointer to (444, 333) without collision.
+    std::thread::sleep(Duration::from_millis(80));
+    watcher
+        .send_control(&WatchControl {
+            input: Some(WatchInput::PointerMove { x: 444, y: 333 }),
+            ..Default::default()
+        })
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    // Release manual CONTROL -> agent unblocks with human_in_control + fresh screenshot,
+    // and stale (50, 50) move is NOT executed.
+    watcher
+        .send_control(&WatchControl {
+            control_active: Some(false),
+            input: Some(WatchInput::ReleaseAll),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let agent_resp = agent_handle.join().expect("agent thread join");
+    match agent_resp {
+        DaemonResponse::Err {
+            code,
+            image_base64,
+            mime,
+            ..
+        } => {
+            assert_eq!(code, "human_in_control");
+            assert!(image_base64.is_some());
+            assert_eq!(mime.as_deref(), Some("image/jpeg"));
+        }
+        other => panic!("expected human_in_control error with screenshot, got {other:?}"),
+    }
+    let (after_ctrl_st, _) = mcp.call("session", json!({"action": "status"}));
+    assert_eq!(after_ctrl_st["pointer"], json!([444, 333]));
 
     drop(watcher);
     mcp.call("session", json!({"action": "stop"}));

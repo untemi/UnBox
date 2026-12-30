@@ -722,6 +722,8 @@ pub struct WatchControl {
     #[serde(default)]
     pub follow: Option<bool>,
     #[serde(default)]
+    pub control_active: Option<bool>,
+    #[serde(default)]
     pub input: Option<WatchInput>,
     #[serde(default)]
     pub human_action: Option<HumanControlAction>,

@@ -67,6 +67,7 @@ struct WatchSubscriber {
     shm: bool,
     paused: bool,
     follow: bool,
+    control_active: bool,
     sent_control_input: bool,
     last_sent_gen: u64,
     last_frame_at: Instant,
@@ -97,6 +98,7 @@ impl WatchSubscriber {
             shm,
             paused: false,
             follow: false,
+            control_active: false,
             sent_control_input: false,
             last_sent_gen: 0,
             last_frame_at: Instant::now() - min_interval,
@@ -217,6 +219,9 @@ impl WatchSubscriber {
         if let Some(follow) = ctrl.follow {
             self.follow = follow;
         }
+        if let Some(active) = ctrl.control_active {
+            self.control_active = active;
+        }
         if let Some(input) = ctrl.input {
             self.sent_control_input = !matches!(input, WatchInput::ReleaseAll);
             if out.inputs.len() < MAX_INPUTS_PER_POLL {
@@ -284,6 +289,10 @@ impl WatchHub {
 
     pub fn subscriber_fds(&self) -> Vec<BorrowedFd<'_>> {
         self.subscribers.iter().map(|s| s.stream.as_fd()).collect()
+    }
+
+    pub fn has_active_controller(&self) -> bool {
+        self.subscribers.iter().any(|s| s.control_active)
     }
 
     pub fn has_pending_writes(&self) -> bool {
@@ -437,7 +446,7 @@ impl WatchHub {
         let mut need_release = false;
         self.subscribers.retain_mut(|sub| {
             let alive = sub.poll_controls(&mut out) && sub.flush_nonblocking();
-            if !alive && sub.sent_control_input {
+            if !alive && (sub.sent_control_input || sub.control_active) {
                 need_release = true;
             }
             alive
@@ -1238,6 +1247,7 @@ mod tests {
         .unwrap();
 
         let ctrl1 = WatchControl {
+            control_active: Some(true),
             input: Some(WatchInput::PointerMove { x: 120, y: 80 }),
             ..Default::default()
         };
@@ -1252,6 +1262,7 @@ mod tests {
         client.write_all(&payload).unwrap();
 
         let polled = hub.poll_and_drain();
+        assert!(hub.has_active_controller());
         assert_eq!(polled.inputs.len(), 1);
         assert!(matches!(
             polled.inputs[0],
@@ -1259,9 +1270,10 @@ mod tests {
         ));
         assert_eq!(polled.human_action, Some(HumanControlAction::Resume));
 
-        // Disconnecting an interactive subscriber must automatically emit ReleaseAll.
+        // Disconnecting an interactive subscriber clears control_active and emits ReleaseAll.
         drop(client);
         let after_drop = hub.poll_and_drain();
+        assert!(!hub.has_active_controller());
         assert!(
             after_drop
                 .inputs

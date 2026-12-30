@@ -632,6 +632,83 @@ fn resolve_wait_after_region(
     })
 }
 
+fn is_mutating_agent_request(req: &DaemonRequest) -> bool {
+    match req {
+        DaemonRequest::Pointer { .. }
+        | DaemonRequest::Keyboard { .. }
+        | DaemonRequest::Batch { .. }
+        | DaemonRequest::Exec { .. }
+        | DaemonRequest::ClipboardWrite { .. }
+        | DaemonRequest::ClipboardClear
+        | DaemonRequest::Resize { .. } => true,
+        DaemonRequest::WindowAction { action, .. } => !matches!(action, WindowOp::List),
+        DaemonRequest::Ping
+        | DaemonRequest::Status
+        | DaemonRequest::Screenshot { .. }
+        | DaemonRequest::ClipboardRead { .. }
+        | DaemonRequest::ClipboardMimes
+        | DaemonRequest::Wait { .. }
+        | DaemonRequest::Assert(_)
+        | DaemonRequest::Subscribe { .. }
+        | DaemonRequest::RequestAccess { .. }
+        | DaemonRequest::RequestHuman { .. }
+        | DaemonRequest::Shutdown => false,
+    }
+}
+
+/// While a human holds interactive `[CONTROL]` in `unbox watch`, pump Wayland
+/// and watcher sockets smoothly until they release control (or `max_wait`
+/// elapses) so agent RPCs never fight the human's cursor or keyboard.
+fn wait_until_human_releases_control(
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+    max_wait: Duration,
+) -> bool {
+    let deadline = Instant::now() + max_wait;
+    while state.watch.has_active_controller() && Instant::now() < deadline {
+        pump_wayland(display, wl_listener, state, last_frame_tick);
+        if !state.watch.has_active_controller() {
+            return true;
+        }
+        let rem = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(20));
+        wait_wayland_or_timeout(
+            display,
+            wl_listener,
+            None,
+            state,
+            rem,
+            last_frame_tick,
+            !state.windows.is_empty() || state.watch.has_subscribers(),
+        );
+    }
+    !state.watch.has_active_controller()
+}
+
+fn spawn_desktop_notification(session_id: &str, reason: &str) {
+    if std::env::var_os("UNBOX_NO_NOTIFY").is_some() {
+        return;
+    }
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        return;
+    }
+    let title = "UnBox needs your help".to_string();
+    let body = format!("{reason}\nOpen: unbox watch --session {session_id}");
+    let _ = thread::Builder::new()
+        .name("unbox-notify".into())
+        .spawn(move || {
+            let _ = Command::new("notify-send")
+                .args(["-u", "critical", "-a", "UnBox", &title, &body])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
+}
+
 fn dispatch_rpc(
     req: DaemonRequest,
     display: &mut Display<UnboxCompositor>,
@@ -640,6 +717,32 @@ fn dispatch_rpc(
     config: &mut DaemonConfig,
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
+    pump_wayland(display, wl_listener, state, last_frame_tick);
+    if is_mutating_agent_request(&req) && state.watch.has_active_controller() {
+        let released = wait_until_human_releases_control(
+            display,
+            wl_listener,
+            state,
+            last_frame_tick,
+            Duration::from_secs(120),
+        );
+        flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+        let msg = if released {
+            "user took manual [CONTROL] in unbox watch and released it; action was skipped so inspect the attached current screenshot before continuing".into()
+        } else {
+            "user still holds manual [CONTROL] in unbox watch; wait before sending mutating actions"
+                .into()
+        };
+        return err_resp_with_after(
+            Error::HumanInControl(msg),
+            AfterAction::Thumbnail,
+            None,
+            true,
+            100,
+            config,
+            state,
+        );
+    }
     dispatch_rpc_inner(
         req,
         display,
@@ -686,6 +789,9 @@ fn dispatch_rpc_inner(
                 "policy": config.policy,
             });
             if let Some(obj) = data.as_object_mut() {
+                if state.watch.has_active_controller() {
+                    obj.insert("human_control".into(), json!(true));
+                }
                 if pointer_constraint != Some("locked") {
                     obj.insert(
                         "pointer".into(),
@@ -1576,6 +1682,67 @@ fn handle_batch(
     let mut last_image: Option<(String, String)> = None;
 
     for (idx, step) in steps.into_iter().enumerate() {
+        pump_wayland(display, wl_listener, state, last_frame_tick);
+        if state.watch.has_active_controller() {
+            let released = wait_until_human_releases_control(
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+                Duration::from_secs(120),
+            );
+            flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+            let reason = if released {
+                "human_in_control: user took manual [CONTROL] in unbox watch and released it; remaining batch steps were skipped so inspect the attached current screenshot before continuing"
+            } else {
+                "human_in_control: user still holds manual [CONTROL] in unbox watch"
+            };
+            let mut report = json!({
+                "ok": false,
+                "interrupted_before_step": idx,
+                "completed_steps": idx,
+                "error": reason,
+                "trace": trace,
+            });
+            let mut final_img = None;
+            let mut final_mime = None;
+            let cap_mode = if batch_after != AfterAction::None {
+                batch_after
+            } else {
+                AfterAction::Thumbnail
+            };
+            let cap_grid = if batch_grid > 0 { batch_grid } else { 100 };
+            if let DaemonResponse::Batch {
+                data: cap_meta,
+                image_base64: cap_b64,
+                mime: cap_mime,
+            } = attach_after_capture(
+                json!({}),
+                cap_mode,
+                None,
+                None,
+                true,
+                24,
+                cap_grid,
+                config,
+                state,
+            ) {
+                if let Some(path) = cap_meta.get("shot_path")
+                    && let Some(obj) = report.as_object_mut()
+                {
+                    obj.insert("shot_path".into(), path.clone());
+                }
+                final_img = cap_b64;
+                final_mime = cap_mime;
+            }
+            return DaemonResponse::Err {
+                code: "human_in_control".into(),
+                message: serde_json::to_string(&report).unwrap_or_else(|_| reason.into()),
+                image_base64: final_img,
+                mime: final_mime,
+            };
+        }
+
         let BatchStep {
             label,
             tool,
@@ -4388,6 +4555,7 @@ fn handle_request_human(
     state
         .watch
         .broadcast_human_request(true, Some(clean_reason.clone()), Some(timeout_clamped));
+    spawn_desktop_notification(&config.session_id, &clean_reason);
     state.emit_event(AgentEventKind::Wait {
         kind: "human".into(),
         detail: preview_text(&clean_reason, 36),
