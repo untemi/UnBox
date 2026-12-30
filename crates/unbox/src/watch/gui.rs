@@ -6,6 +6,8 @@
 //! freezes when agents are mid-RPC or when resizing the window and panels.
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -15,11 +17,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use egui::{
-    Align, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
-    Id, Key, Layout, Margin, Modal, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, ViewportBuilder, ViewportCommand, pos2, vec2,
+    Align, Color32, ColorImage, CornerRadius, CursorGrab, FontData, FontDefinitions, FontFamily,
+    FontId, Frame, Id, Key, Layout, Margin, Modal, Pos2, Rect, RichText, ScrollArea, Sense, Shadow,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, ViewportBuilder, ViewportCommand, pos2,
+    vec2,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use unbox_compositor::session;
 use unbox_compositor::watch::WatchClient;
 use unbox_core::{
@@ -85,6 +89,32 @@ enum WorkerCmd {
     Shutdown,
 }
 
+struct WorkerHandle {
+    tx: Sender<WorkerCmd>,
+    wake_tx: Option<File>,
+}
+
+impl WorkerHandle {
+    fn send(&self, cmd: WorkerCmd) -> std::result::Result<(), mpsc::SendError<WorkerCmd>> {
+        let res = self.tx.send(cmd);
+        if let Some(ref f) = self.wake_tx {
+            let mut f_ref = f;
+            let _ = f_ref.write(&[1u8]);
+        }
+        res
+    }
+}
+
+fn make_nonblocking_pipe() -> Option<(File, File)> {
+    let (rfd, wfd) = rustix::pipe::pipe().ok()?;
+    for fd in [&rfd, &wfd] {
+        if let Ok(flags) = fcntl_getfl(fd) {
+            let _ = fcntl_setfl(fd, flags | OFlags::NONBLOCK);
+        }
+    }
+    Some((File::from(rfd), File::from(wfd)))
+}
+
 struct FramePayload {
     rgba: Vec<u8>,
     width: u32,
@@ -95,6 +125,7 @@ struct FramePayload {
     windows: usize,
     renderer: String,
     changed_box: Option<[u32; 4]>,
+    pointer_constraint: Option<String>,
 }
 
 enum WorkerEvent {
@@ -114,6 +145,7 @@ enum WorkerEvent {
         pointer: [i32; 2],
         windows: usize,
     },
+    PointerConstraint(Option<String>),
     HumanRequest {
         active: bool,
         reason: Option<String>,
@@ -306,21 +338,39 @@ fn spawn_watch_worker(
     cfg: WorkerConfig,
     ctx: egui::Context,
     mailbox: Arc<WatchMailbox>,
-) -> (Sender<WorkerCmd>, JoinHandle<()>) {
+) -> (WorkerHandle, JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (wake_rx, wake_tx) = match make_nonblocking_pipe() {
+        Some((r, w)) => (Some(r), Some(w)),
+        None => (None, None),
+    };
 
     let handle = thread::Builder::new()
         .name("unbox-watch-io".into())
-        .spawn(move || run_watch_worker(cfg, ctx, cmd_rx, mailbox))
+        .spawn(move || run_watch_worker(cfg, ctx, cmd_rx, wake_rx, mailbox))
         .expect("spawn unbox-watch-io thread");
 
-    (cmd_tx, handle)
+    (
+        WorkerHandle {
+            tx: cmd_tx,
+            wake_tx,
+        },
+        handle,
+    )
+}
+
+fn drain_wake_pipe(wake_rx: &mut Option<File>) {
+    if let Some(ref mut f) = *wake_rx {
+        let mut buf = [0u8; 64];
+        while matches!(f.read(&mut buf), Ok(n) if n > 0) {}
+    }
 }
 
 fn run_watch_worker(
     cfg: WorkerConfig,
     ctx: egui::Context,
     cmd_rx: Receiver<WorkerCmd>,
+    mut wake_rx: Option<File>,
     mailbox: Arc<WatchMailbox>,
 ) {
     let emit_sessions = |list: Vec<RegisteredSession>| -> bool {
@@ -573,14 +623,26 @@ fn run_watch_worker(
             }
         }
 
-        // 4. Wait reactively on the active watch socket (or idle-sleep when standby).
+        // 4. Wait reactively on both the active watch socket AND the UI wakeup
+        // pipe so interactive [CONTROL] inputs leave the viewer in <0.5ms.
         if let Some(ref mut active_client) = client {
-            let mut pfd = [PollFd::new(&*active_client, PollFlags::IN)];
             let wait = Timespec {
                 tv_sec: 0,
-                tv_nsec: 25_000_000, // 25ms max latency for UI commands / wakeups
+                tv_nsec: 25_000_000,
             };
-            let _ = poll(&mut pfd, Some(&wait));
+            if let Some(ref wake) = wake_rx {
+                let mut pfds = [
+                    PollFd::new(&*active_client, PollFlags::IN),
+                    PollFd::new(wake, PollFlags::IN),
+                ];
+                let _ = poll(&mut pfds, Some(&wait));
+                if pfds[1].revents().contains(PollFlags::IN) {
+                    drain_wake_pipe(&mut wake_rx);
+                }
+            } else {
+                let mut pfd = [PollFd::new(&*active_client, PollFlags::IN)];
+                let _ = poll(&mut pfd, Some(&wait));
+            }
 
             let mut disconnected = false;
             match active_client.drain_messages() {
@@ -599,6 +661,7 @@ fn run_watch_worker(
                                 renderer,
                                 windows,
                                 pointer,
+                                pointer_constraint,
                                 human_request,
                                 ..
                             } => {
@@ -613,6 +676,9 @@ fn run_watch_worker(
                                 }) {
                                     return;
                                 }
+                                if !emit_event(WorkerEvent::PointerConstraint(pointer_constraint)) {
+                                    return;
+                                }
                                 if let Some(req) = human_request
                                     && !emit_event(WorkerEvent::HumanRequest {
                                         active: true,
@@ -620,6 +686,11 @@ fn run_watch_worker(
                                         timeout_ms: Some(req.timeout_ms),
                                     })
                                 {
+                                    return;
+                                }
+                            }
+                            WatchMessage::PointerConstraint { constraint } => {
+                                if !emit_event(WorkerEvent::PointerConstraint(constraint)) {
                                     return;
                                 }
                             }
@@ -754,6 +825,7 @@ fn decode_frame_message(
             windows,
             renderer,
             changed_box,
+            pointer_constraint,
             shm_path,
             slot_offset,
             byte_len,
@@ -774,6 +846,7 @@ fn decode_frame_message(
                     windows,
                     renderer,
                     changed_box,
+                    pointer_constraint,
                 });
             }
             None
@@ -785,6 +858,7 @@ fn decode_frame_message(
             windows,
             renderer,
             changed_box,
+            pointer_constraint,
             data_base64,
             ..
         } => {
@@ -806,6 +880,7 @@ fn decode_frame_message(
                 windows,
                 renderer,
                 changed_box,
+                pointer_constraint,
             })
         }
         _ => None,
@@ -820,7 +895,7 @@ enum ConnectionStatus {
 }
 
 struct GuiWatchApp {
-    cmd_tx: Sender<WorkerCmd>,
+    cmd_tx: WorkerHandle,
     mailbox: Arc<WatchMailbox>,
     worker: Option<JoinHandle<()>>,
 
@@ -843,8 +918,12 @@ struct GuiWatchApp {
     hud_enabled: bool,
     paused: bool,
     control_enabled: bool,
+    cursor_grabbed: bool,
+    pointer_constraint: Option<String>,
+    control_buttons_down: u8,
     last_control_xy: Option<[i32; 2]>,
-    prev_control_mods: (bool, bool, bool),
+    last_locked_hover_pos: Option<Pos2>,
+    prev_control_mods: (bool, bool, bool, bool),
     human_request: Option<(String, Option<u64>)>,
     show_picker: bool,
     picker_cursor: usize,
@@ -894,8 +973,12 @@ impl GuiWatchApp {
             hud_enabled: opts.hud,
             paused: false,
             control_enabled: false,
+            cursor_grabbed: false,
+            pointer_constraint: None,
+            control_buttons_down: 0,
             last_control_xy: None,
-            prev_control_mods: (false, false, false),
+            last_locked_hover_pos: None,
+            prev_control_mods: (false, false, false, false),
             human_request: None,
             show_picker: opts.picker,
             picker_cursor: 0,
@@ -994,18 +1077,38 @@ impl GuiWatchApp {
             let _ = self.cmd_tx.send(WorkerCmd::SetPaused(false));
         }
         self.control_enabled = true;
+        self.control_buttons_down = 0;
         self.last_control_xy = None;
-        self.prev_control_mods = (false, false, false);
+        self.last_locked_hover_pos = None;
+        self.prev_control_mods = (false, false, false, false);
     }
 
     fn disable_control(&mut self) {
         if self.control_enabled {
             self.control_enabled = false;
+            self.control_buttons_down = 0;
             self.last_control_xy = None;
-            self.prev_control_mods = (false, false, false);
+            self.last_locked_hover_pos = None;
+            self.prev_control_mods = (false, false, false, false);
             let _ = self
                 .cmd_tx
                 .send(WorkerCmd::SendInput(WatchInput::ReleaseAll));
+        }
+    }
+
+    fn sync_cursor_grab(&mut self, ctx: &egui::Context) {
+        let want_grab =
+            self.control_enabled && self.pointer_constraint.as_deref() == Some("locked");
+        if want_grab != self.cursor_grabbed {
+            self.cursor_grabbed = want_grab;
+            self.last_locked_hover_pos = None;
+            if want_grab {
+                ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::Locked));
+                ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
+                ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+            }
         }
     }
 
@@ -1168,6 +1271,9 @@ impl GuiWatchApp {
                         _ => {}
                     }
                 }
+                WorkerEvent::PointerConstraint(constraint) => {
+                    self.pointer_constraint = constraint;
+                }
                 WorkerEvent::HumanRequest {
                     active,
                     reason,
@@ -1184,6 +1290,7 @@ impl GuiWatchApp {
                 }
                 WorkerEvent::Disconnected => {
                     self.disable_control();
+                    self.pointer_constraint = None;
                     self.human_request = None;
                     self.status = ConnectionStatus::Standby;
                     self.texture = None;
@@ -1199,6 +1306,7 @@ impl GuiWatchApp {
             self.pointer = frame.pointer;
             self.windows = frame.windows;
             self.renderer = frame.renderer;
+            self.pointer_constraint = frame.pointer_constraint;
             self.camera.set_desktop_size(self.src_w, self.src_h);
             self.kinetic
                 .set_pointer(frame.pointer[0], frame.pointer[1], now);
@@ -1255,27 +1363,38 @@ impl GuiWatchApp {
         }
 
         if self.control_enabled {
-            // Forward modifiers + keys directly into the sandboxed compositor
-            // instead of triggering unbox watch hotkeys.
-            let (mods, key_events) = ctx.input(|i| {
-                let mods = (i.modifiers.shift, i.modifiers.ctrl, i.modifiers.alt);
+            // Forward modifiers, keys, and egui-intercepted Copy/Cut/Paste
+            // directly into the sandboxed compositor instead of viewer hotkeys.
+            let (mods, key_events, combos) = ctx.input(|i| {
+                let mods = (
+                    i.modifiers.shift,
+                    i.modifiers.ctrl,
+                    i.modifiers.alt,
+                    i.modifiers.mac_cmd || i.modifiers.command && !i.modifiers.ctrl,
+                );
                 let mut evs = Vec::new();
+                let mut combos = Vec::new();
                 for ev in &i.events {
-                    if let egui::Event::Key {
-                        key,
-                        pressed,
-                        repeat: false,
-                        ..
-                    } = ev
-                        && *key != Key::F9
-                        && let Some(xkb) = egui_key_to_xkb(*key)
-                    {
-                        evs.push((xkb, *pressed));
+                    match ev {
+                        egui::Event::Key {
+                            key,
+                            pressed,
+                            repeat: false,
+                            ..
+                        } if *key != Key::F9 => {
+                            if let Some(xkb) = egui_key_to_xkb(*key) {
+                                evs.push((xkb, *pressed));
+                            }
+                        }
+                        egui::Event::Copy => combos.push("ctrl+c"),
+                        egui::Event::Cut => combos.push("ctrl+x"),
+                        egui::Event::Paste(_) => combos.push("ctrl+v"),
+                        _ => {}
                     }
                 }
-                (mods, evs)
+                (mods, evs, combos)
             });
-            let (ps, pc, pa) = self.prev_control_mods;
+            let (ps, pc, pa, psuper) = self.prev_control_mods;
             if mods.0 != ps {
                 let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Key {
                     key: "Shift_L".into(),
@@ -1294,11 +1413,22 @@ impl GuiWatchApp {
                     pressed: mods.2,
                 }));
             }
+            if mods.3 != psuper {
+                let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Key {
+                    key: "Super_L".into(),
+                    pressed: mods.3,
+                }));
+            }
             self.prev_control_mods = mods;
             for (key, pressed) in key_events {
                 let _ = self
                     .cmd_tx
                     .send(WorkerCmd::SendInput(WatchInput::Key { key, pressed }));
+            }
+            for combo in combos {
+                let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Combo {
+                    combo: combo.into(),
+                }));
             }
             return;
         }
@@ -1561,7 +1691,11 @@ impl GuiWatchApp {
 
                         if matches!(self.status, ConnectionStatus::Connected(_)) {
                             let ctrl_lbl = if self.control_enabled {
-                                "CONTROL:ON"
+                                if self.pointer_constraint.as_deref() == Some("locked") {
+                                    "CONTROL:LOCKED"
+                                } else {
+                                    "CONTROL:ON"
+                                }
                             } else {
                                 "CONTROL"
                             };
@@ -1779,10 +1913,19 @@ impl GuiWatchApp {
                             .paint(&painter, fit_rect, viewport, self.trails_enabled, now);
 
                         if self.control_enabled {
+                            // Claim full click-and-drag ownership over the video canvas so
+                            // dragging works smoothly without egui panels stealing focus.
+                            let _ = ui.allocate_rect(fit_rect, Sense::click_and_drag());
+                            let border_col = if self.pointer_constraint.as_deref() == Some("locked")
+                            {
+                                ACCENT_CYAN
+                            } else {
+                                ACCENT_AMBER
+                            };
                             painter.rect_stroke(
                                 fit_rect,
                                 0.0,
-                                Stroke::new(2.0, ACCENT_AMBER),
+                                Stroke::new(2.0, border_col),
                                 StrokeKind::Inside,
                             );
                             self.forward_pointer_control(ui, fit_rect, viewport);
@@ -1863,6 +2006,7 @@ impl GuiWatchApp {
         if fit_rect.width() <= 1.0 || fit_rect.height() <= 1.0 {
             return;
         }
+        let is_locked = self.pointer_constraint.as_deref() == Some("locked");
         let map_pos = |pos: Pos2| -> [i32; 2] {
             let nx = ((pos.x - fit_rect.min.x) / fit_rect.width()).clamp(0.0, 1.0);
             let ny = ((pos.y - fit_rect.min.y) / fit_rect.height()).clamp(0.0, 1.0);
@@ -1875,12 +2019,19 @@ impl GuiWatchApp {
             [x, y]
         };
 
-        let (hover_pos, btn_events, scroll_delta) = ui.ctx().input(|i| {
-            let hover = i.pointer.hover_pos();
-            let mut btns = Vec::new();
-            let mut scroll = egui::Vec2::ZERO;
+        enum PtrEv {
+            Moved(Pos2),
+            RawDelta(egui::Vec2),
+            Button { pos: Pos2, code: u32, pressed: bool },
+            Wheel(egui::Vec2),
+        }
+
+        let events: Vec<PtrEv> = ui.ctx().input(|i| {
+            let mut out = Vec::with_capacity(i.events.len());
             for ev in &i.events {
                 match ev {
+                    egui::Event::PointerMoved(pos) => out.push(PtrEv::Moved(*pos)),
+                    egui::Event::MouseMoved(delta) => out.push(PtrEv::RawDelta(*delta)),
                     egui::Event::PointerButton {
                         pos,
                         button,
@@ -1894,53 +2045,102 @@ impl GuiWatchApp {
                             egui::PointerButton::Extra1 => 4u32,
                             egui::PointerButton::Extra2 => 5u32,
                         };
-                        btns.push((*pos, code, *pressed));
+                        out.push(PtrEv::Button {
+                            pos: *pos,
+                            code,
+                            pressed: *pressed,
+                        });
                     }
-                    egui::Event::MouseWheel { delta, .. } => {
-                        scroll += *delta;
-                    }
+                    egui::Event::MouseWheel { delta, .. } => out.push(PtrEv::Wheel(*delta)),
                     _ => {}
                 }
             }
-            (hover, btns, scroll)
+            out
         });
 
-        if let Some(pos) = hover_pos
-            && fit_rect.contains(pos)
-        {
-            let xy = map_pos(pos);
-            if self.last_control_xy != Some(xy) {
-                self.last_control_xy = Some(xy);
-                let _ = self
-                    .cmd_tx
-                    .send(WorkerCmd::SendInput(WatchInput::PointerMove {
-                        x: xy[0],
-                        y: xy[1],
-                    }));
+        let mut raw_delta = egui::Vec2::ZERO;
+        let mut saw_raw_delta = false;
+        let mut scroll_delta = egui::Vec2::ZERO;
+
+        for ev in events {
+            match ev {
+                PtrEv::RawDelta(d) => {
+                    if is_locked {
+                        raw_delta += d;
+                        saw_raw_delta = true;
+                    }
+                }
+                PtrEv::Moved(pos) => {
+                    if is_locked {
+                        // Fallback if the host compositor denied CursorGrab::Locked
+                        // and only emits logical PointerMoved deltas.
+                        if !saw_raw_delta {
+                            if let Some(prev) = self.last_locked_hover_pos {
+                                let dx = (pos.x - prev.x) as f64;
+                                let dy = (pos.y - prev.y) as f64;
+                                if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                    let _ = self.cmd_tx.send(WorkerCmd::SendInput(
+                                        WatchInput::PointerRelative { dx, dy },
+                                    ));
+                                }
+                            }
+                            self.last_locked_hover_pos = Some(pos);
+                        }
+                    } else if fit_rect.contains(pos) || self.control_buttons_down != 0 {
+                        // While dragging (any button held), keep forwarding edge-clamped
+                        // positions even if the cursor reaches or leaves the canvas border.
+                        let xy = map_pos(pos);
+                        if self.last_control_xy != Some(xy) {
+                            self.last_control_xy = Some(xy);
+                            let _ =
+                                self.cmd_tx
+                                    .send(WorkerCmd::SendInput(WatchInput::PointerMove {
+                                        x: xy[0],
+                                        y: xy[1],
+                                    }));
+                        }
+                    }
+                }
+                PtrEv::Button { pos, code, pressed } => {
+                    let bit = 1u8 << code.saturating_sub(1).min(7);
+                    if !is_locked {
+                        if pressed && !fit_rect.contains(pos) {
+                            continue;
+                        }
+                        if fit_rect.contains(pos) || self.control_buttons_down != 0 {
+                            let xy = map_pos(pos);
+                            if self.last_control_xy != Some(xy) {
+                                self.last_control_xy = Some(xy);
+                                let _ = self.cmd_tx.send(WorkerCmd::SendInput(
+                                    WatchInput::PointerMove { x: xy[0], y: xy[1] },
+                                ));
+                            }
+                        }
+                    }
+                    if pressed {
+                        self.control_buttons_down |= bit;
+                    } else {
+                        self.control_buttons_down &= !bit;
+                    }
+                    let _ = self
+                        .cmd_tx
+                        .send(WorkerCmd::SendInput(WatchInput::PointerButton {
+                            button: code,
+                            pressed,
+                        }));
+                }
+                PtrEv::Wheel(d) => {
+                    scroll_delta += d;
+                }
             }
         }
 
-        for (pos, button, pressed) in btn_events {
-            if pressed && !fit_rect.contains(pos) {
-                continue;
-            }
-            if fit_rect.contains(pos) {
-                let xy = map_pos(pos);
-                if self.last_control_xy != Some(xy) {
-                    self.last_control_xy = Some(xy);
-                    let _ = self
-                        .cmd_tx
-                        .send(WorkerCmd::SendInput(WatchInput::PointerMove {
-                            x: xy[0],
-                            y: xy[1],
-                        }));
-                }
-            }
+        if is_locked && (raw_delta.x.abs() > 0.01 || raw_delta.y.abs() > 0.01) {
             let _ = self
                 .cmd_tx
-                .send(WorkerCmd::SendInput(WatchInput::PointerButton {
-                    button,
-                    pressed,
+                .send(WorkerCmd::SendInput(WatchInput::PointerRelative {
+                    dx: raw_delta.x as f64,
+                    dy: raw_delta.y as f64,
                 }));
         }
 
@@ -2153,6 +2353,7 @@ impl eframe::App for GuiWatchApp {
 
         self.drain_worker_events(&ctx, now);
         self.handle_shortcuts(&ctx, now);
+        self.sync_cursor_grab(&ctx);
 
         let animating = if matches!(self.status, ConnectionStatus::Connected(_)) {
             if !self.paused {
@@ -2172,8 +2373,11 @@ impl eframe::App for GuiWatchApp {
         self.render_viewport(ui, now);
         self.render_session_picker(&ctx);
 
+        // Sync cursor grab again in case top bar or banner toggled CONTROL this frame.
+        self.sync_cursor_grab(&ctx);
+
         // Clean repaint pacing without spinning CPU when idle.
-        if animating {
+        if animating || self.control_enabled {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if !matches!(self.status, ConnectionStatus::Connected(_)) || self.texture.is_none() {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -2553,6 +2757,7 @@ mod tests {
             windows: 1,
             renderer: "gles".into(),
             changed_box: None,
+            pointer_constraint: None,
         }
     }
 

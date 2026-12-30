@@ -684,6 +684,7 @@ pub enum WatchInput {
     PointerButton { button: u32, pressed: bool },
     PointerScroll { dx: i32, dy: i32 },
     Key { key: String, pressed: bool },
+    Combo { combo: String },
     ReleaseAll,
 }
 
@@ -743,7 +744,13 @@ pub enum WatchMessage {
         #[serde(default)]
         popups: Vec<PopupInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        pointer_constraint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         human_request: Option<HumanRequestInfo>,
+    },
+    PointerConstraint {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        constraint: Option<String>,
     },
     HumanRequest {
         active: bool,
@@ -772,6 +779,8 @@ pub enum WatchMessage {
         popups: Vec<PopupInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         changed_box: Option<[u32; 4]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pointer_constraint: Option<String>,
         format: ImageFormat,
         data_base64: String,
     },
@@ -788,6 +797,8 @@ pub enum WatchMessage {
         popups: Vec<PopupInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         changed_box: Option<[u32; 4]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pointer_constraint: Option<String>,
         shm_path: String,
         slot_offset: usize,
         byte_len: usize,

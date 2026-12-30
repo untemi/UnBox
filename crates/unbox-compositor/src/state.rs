@@ -489,6 +489,7 @@ pub struct UnboxCompositor {
     pub x11_owns_clipboard: bool,
     pub active_human_request: Option<ActiveHumanRequest>,
     pub pending_human_action: Option<unbox_core::HumanControlAction>,
+    pub last_watch_pointer_constraint: Option<&'static str>,
     pub last_frame_hash: Option<String>,
     pub last_shot_key: Option<ShotCacheKey>,
     pub last_shot_bytes: usize,
@@ -645,6 +646,7 @@ impl UnboxCompositor {
             x11_owns_clipboard: false,
             active_human_request: None,
             pending_human_action: None,
+            last_watch_pointer_constraint: None,
             last_frame_hash: None,
             last_shot_key: None,
             last_shot_bytes: 0,
@@ -1042,6 +1044,26 @@ impl UnboxCompositor {
                     self.send_evdev(kp.evdev, pressed);
                 }
             }
+            WatchInput::Combo { combo } => {
+                if let Ok((mods, kp)) = crate::keys::parse_combo(&combo) {
+                    let mut newly_pressed = Vec::new();
+                    for m in mods {
+                        if !self.pressed_evdev.contains(&m) {
+                            self.send_evdev(m, true);
+                            newly_pressed.push(m);
+                        }
+                    }
+                    if kp.shift && !self.pressed_evdev.contains(&42) {
+                        self.send_evdev(42, true);
+                        newly_pressed.push(42);
+                    }
+                    self.send_evdev(kp.evdev, true);
+                    self.send_evdev(kp.evdev, false);
+                    for m in newly_pressed.into_iter().rev() {
+                        self.send_evdev(m, false);
+                    }
+                }
+            }
             WatchInput::ReleaseAll => {
                 self.release_all_keys();
                 self.release_all_pointer_buttons();
@@ -1049,19 +1071,26 @@ impl UnboxCompositor {
         }
     }
 
-    pub fn flush_watchers(&mut self) {
+    pub fn flush_watchers(&mut self) -> bool {
         if !self.watch.has_subscribers() {
-            return;
+            return false;
         }
         let polled = self.watch.poll_and_drain();
+        let had_input = !polled.inputs.is_empty();
         for input in polled.inputs {
             self.apply_watch_input(input);
         }
         if let Some(action) = polled.human_action {
             self.pending_human_action = Some(action);
         }
+        let cur_constraint = self.pointer_constraint_kind();
+        if cur_constraint != self.last_watch_pointer_constraint {
+            self.last_watch_pointer_constraint = cur_constraint;
+            self.watch
+                .broadcast_pointer_constraint(cur_constraint.map(str::to_string));
+        }
         if !self.watch.any_due_for_frame(self.frame_gen) {
-            return;
+            return had_input;
         }
         if self.render_screen_cached().is_ok() {
             let popups = self.list_popups();
@@ -1077,8 +1106,10 @@ impl UnboxCompositor {
                 win_count,
                 renderer,
                 &popups,
+                cur_constraint,
             );
         }
+        had_input
     }
 
     pub fn bump_frame_gen(&mut self) {
@@ -3309,5 +3340,33 @@ mod tests {
         state.apply_watch_input(unbox_core::WatchInput::ReleaseAll);
         assert!(state.pressed_buttons.is_empty());
         assert!(state.pressed_evdev.is_empty());
+
+        // Interactive WatchInput::Combo sends ctrl+c without leaving modifiers stuck.
+        state.apply_watch_input(unbox_core::WatchInput::Combo {
+            combo: "ctrl+c".into(),
+        });
+        assert!(state.pressed_evdev.is_empty());
+
+        // Interactive drag sequence moves pointer while button is held and releases cleanly.
+        state.apply_watch_input(unbox_core::WatchInput::PointerMove { x: 40, y: 50 });
+        state.apply_watch_input(unbox_core::WatchInput::PointerButton {
+            button: 1,
+            pressed: true,
+        });
+        assert_eq!(state.pressed_buttons.len(), 1);
+        state.apply_watch_input(unbox_core::WatchInput::PointerMove { x: 180, y: 120 });
+        assert_eq!(state.pointer_xy(), [180, 120]);
+        state.apply_watch_input(unbox_core::WatchInput::PointerButton {
+            button: 1,
+            pressed: false,
+        });
+        assert!(state.pressed_buttons.is_empty());
+
+        // Interactive PointerRelative updates pointer cleanly.
+        state.apply_watch_input(unbox_core::WatchInput::PointerRelative {
+            dx: -30.0,
+            dy: 20.0,
+        });
+        assert_eq!(state.pointer_xy(), [150, 140]);
     }
 }

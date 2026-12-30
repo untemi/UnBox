@@ -282,6 +282,10 @@ impl WatchHub {
         self.subscribers.len()
     }
 
+    pub fn subscriber_fds(&self) -> Vec<BorrowedFd<'_>> {
+        self.subscribers.iter().map(|s| s.stream.as_fd()).collect()
+    }
+
     pub fn has_pending_writes(&self) -> bool {
         self.subscribers.iter().any(|s| s.pending_len() > 0)
     }
@@ -308,6 +312,7 @@ impl WatchHub {
         pointer: [i32; 2],
         frame_gen: u64,
         popups: Vec<PopupInfo>,
+        pointer_constraint: Option<String>,
         human_request: Option<HumanRequestInfo>,
     ) -> Result<()> {
         if self.subscribers.len() >= MAX_WATCHERS {
@@ -340,6 +345,7 @@ impl WatchHub {
             frame_gen,
             event_seq: self.next_event_seq,
             popups: popups.clone(),
+            pointer_constraint,
             human_request,
         };
         if let Some(line) = encode_watch_msg(&hello) {
@@ -471,6 +477,23 @@ impl WatchHub {
         }
     }
 
+    pub fn broadcast_pointer_constraint(&mut self, constraint: Option<String>) {
+        if self.subscribers.is_empty() {
+            return;
+        }
+        let msg = WatchMessage::PointerConstraint { constraint };
+        let Some(line) = encode_watch_msg(&msg) else {
+            return;
+        };
+        self.subscribers.retain_mut(|sub| {
+            let _ = sub.enqueue_line(&line, MAX_EVENT_PENDING_BYTES);
+            sub.flush_nonblocking()
+        });
+        if self.subscribers.is_empty() {
+            self.cleanup_idle_buffers();
+        }
+    }
+
     fn cleanup_idle_buffers(&mut self) {
         self.shm_ring = None;
         self.encoded_cache = None;
@@ -500,6 +523,7 @@ impl WatchHub {
         windows: usize,
         renderer: &str,
         popups: &[PopupInfo],
+        pointer_constraint: Option<&str>,
     ) {
         if !self.any_due_for_frame(frame_gen) {
             return;
@@ -572,6 +596,7 @@ impl WatchHub {
                     renderer: renderer.to_string(),
                     popups: popups.to_vec(),
                     changed_box,
+                    pointer_constraint: pointer_constraint.map(str::to_string),
                     shm_path: shm_path.clone(),
                     slot_offset,
                     byte_len,
@@ -623,6 +648,7 @@ impl WatchHub {
                 renderer: renderer.to_string(),
                 popups: popups.to_vec(),
                 changed_box,
+                pointer_constraint: pointer_constraint.map(str::to_string),
                 format: ImageFormat::Jpeg,
                 data_base64,
             };
@@ -1026,12 +1052,13 @@ mod tests {
             1,
             Vec::new(),
             None,
+            None,
         )
         .unwrap();
 
         let rgba = vec![42u8; 16 * 16 * 4];
         assert!(hub.any_due_for_frame(1));
-        hub.push_frames(&rgba, 16, 16, 1, [8, 8], 0, "pixman", &[]);
+        hub.push_frames(&rgba, 16, 16, 1, [8, 8], 0, "pixman", &[], None);
         // Same generation must NOT trigger another encode/send
         assert!(!hub.any_due_for_frame(1));
 
@@ -1088,11 +1115,12 @@ mod tests {
             1,
             Vec::new(),
             None,
+            None,
         )
         .unwrap();
 
         let rgba: Vec<u8> = (0..(8 * 4 * 4)).map(|i| (i % 255) as u8).collect();
-        hub.push_frames(&rgba, 8, 4, 1, [4, 2], 1, "gles", &[]);
+        hub.push_frames(&rgba, 8, 4, 1, [4, 2], 1, "gles", &[], None);
 
         let mut buf = Vec::new();
         let _ = client_stream.read_to_end(&mut buf);
@@ -1156,11 +1184,12 @@ mod tests {
             1,
             Vec::new(),
             None,
+            None,
         )
         .unwrap();
 
         let rgba = vec![128u8; 8 * 4 * 4];
-        hub.push_frames(&rgba, 8, 4, 1, [4, 2], 1, "gles", &[]);
+        hub.push_frames(&rgba, 8, 4, 1, [4, 2], 1, "gles", &[], None);
         let shm_path = hub
             .shm_ring
             .as_ref()
@@ -1199,6 +1228,7 @@ mod tests {
             [10, 10],
             1,
             Vec::new(),
+            None,
             Some(HumanRequestInfo {
                 reason: "Solve login".into(),
                 timeout_ms: 60_000,

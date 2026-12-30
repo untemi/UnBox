@@ -2460,6 +2460,48 @@ fn complete_clipboard_batch_after_regions_find_color_and_human_control_e2e() {
         "watch CONTROL PointerMove did not move daemon pointer"
     );
 
+    // Verify interactive drag + relative motion + Copy/Cut/Paste combo over WatchClient.
+    for input in [
+        WatchInput::PointerMove { x: 120, y: 110 },
+        WatchInput::PointerButton {
+            button: 1,
+            pressed: true,
+        },
+        WatchInput::PointerMove { x: 260, y: 190 },
+        WatchInput::PointerButton {
+            button: 1,
+            pressed: false,
+        },
+        WatchInput::PointerRelative {
+            dx: 15.0,
+            dy: -10.0,
+        },
+        WatchInput::Combo {
+            combo: "ctrl+c".into(),
+        },
+    ] {
+        watcher
+            .send_control(&WatchControl {
+                input: Some(input),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let drag_deadline = Instant::now() + Duration::from_secs(2);
+    let mut dragged = false;
+    while Instant::now() < drag_deadline {
+        let (st, _) = mcp.call("session", json!({"action": "status"}));
+        if st["pointer"] == json!([275, 180]) {
+            dragged = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        dragged,
+        "watch CONTROL drag + relative move did not reach expected [275, 180]"
+    );
+
     // Start `RequestHuman` from a worker thread and resume it via `WatchClient`.
     let base_for_human = base.clone();
     let human_handle = std::thread::spawn(move || {

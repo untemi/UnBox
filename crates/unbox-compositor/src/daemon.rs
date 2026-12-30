@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::BorrowedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -110,7 +109,7 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
                 &mut display,
                 &wl_listener,
                 None,
-                state.xwayland_poll_fd(),
+                &state,
                 rem,
                 &last_frame_tick,
                 false,
@@ -162,7 +161,7 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
                     &mut display,
                     &wl_listener,
                     Some(&ctl_listener),
-                    state.xwayland_poll_fd(),
+                    &state,
                     idle_wait,
                     &last_frame_tick,
                     !state.windows.is_empty(),
@@ -194,7 +193,7 @@ fn wait_wayland_or_timeout(
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     ctl_listener: Option<&UnixListener>,
-    xwayland_fd: Option<BorrowedFd<'_>>,
+    state: &UnboxCompositor,
     max_wait: Duration,
     last_frame_tick: &Instant,
     cap_to_frame_tick: bool,
@@ -208,7 +207,9 @@ fn wait_wayland_or_timeout(
     };
     let ts = poll_timeout(wait);
     let backend_fd = display.backend().poll_fd();
-    let mut fds = Vec::with_capacity(4);
+    let xwayland_fd = state.xwayland_poll_fd();
+    let watch_fds = state.watch.subscriber_fds();
+    let mut fds = Vec::with_capacity(4 + watch_fds.len());
     if let Some(ctl) = ctl_listener {
         fds.push(PollFd::new(ctl, PollFlags::IN));
     }
@@ -216,6 +217,9 @@ fn wait_wayland_or_timeout(
     fds.push(PollFd::new(&backend_fd, PollFlags::IN));
     if let Some(ref xwl) = xwayland_fd {
         fds.push(PollFd::new(xwl, PollFlags::IN));
+    }
+    for wfd in &watch_fds {
+        fds.push(PollFd::new(wfd, PollFlags::IN));
     }
     let _ = poll(&mut fds, Some(&ts));
 }
@@ -232,12 +236,17 @@ fn pump_wayland(
     let _ = display.dispatch_clients(state);
     state.dispatch_xwayland();
     let _ = display.dispatch_clients(state);
+    if state.flush_watchers() {
+        // Immediately deliver newly applied watch [CONTROL] inputs to clients
+        // on the same tick instead of waiting for the next poll cycle.
+        let _ = display.dispatch_clients(state);
+        state.dispatch_xwayland();
+    }
     if last_frame_tick.elapsed() >= Duration::from_millis(16) {
         state.send_frames();
         *last_frame_tick = Instant::now();
     }
     let _ = display.flush_clients();
-    state.flush_watchers();
 }
 
 fn flush_frame_callbacks_now(
@@ -252,10 +261,13 @@ fn flush_frame_callbacks_now(
     let _ = display.dispatch_clients(state);
     state.dispatch_xwayland();
     let _ = display.dispatch_clients(state);
+    if state.flush_watchers() {
+        let _ = display.dispatch_clients(state);
+        state.dispatch_xwayland();
+    }
     state.send_frames();
     *last_frame_tick = Instant::now();
     let _ = display.flush_clients();
-    state.flush_watchers();
 }
 
 /// Wake clients waiting on `wl_surface.frame` and settle any pending post-input
@@ -311,7 +323,7 @@ fn flush_and_settle_frame(
             display,
             wl_listener,
             None,
-            state.xwayland_poll_fd(),
+            state,
             rem,
             last_frame_tick,
             true,
@@ -341,7 +353,7 @@ fn flush_and_settle_frame(
                 display,
                 wl_listener,
                 None,
-                state.xwayland_poll_fd(),
+                state,
                 rem,
                 last_frame_tick,
                 true,
@@ -368,7 +380,7 @@ fn pump_for(
             display,
             wl_listener,
             None,
-            state.xwayland_poll_fd(),
+            state,
             deadline.saturating_duration_since(now),
             last_frame_tick,
             !state.windows.is_empty(),
@@ -494,6 +506,7 @@ fn handle_rpc_connection(
             let popups = state.list_popups();
             let win_count = state.windows.len();
             let pointer = state.pointer_xy();
+            let pointer_constraint = state.pointer_constraint_kind().map(str::to_string);
             let human_request = state.active_human_request.as_ref().map(|r| r.to_info());
             let _ = state.watch.add_subscriber(
                 stream,
@@ -511,9 +524,11 @@ fn handle_rpc_connection(
                 pointer,
                 state.frame_gen,
                 popups,
+                pointer_constraint,
                 human_request,
             );
-            state.flush_watchers();
+            state.last_watch_pointer_constraint = state.pointer_constraint_kind();
+            let _ = state.flush_watchers();
             return false;
         }
 
@@ -2981,7 +2996,7 @@ fn finish_with_change_check(
                 display,
                 wl_listener,
                 None,
-                state.xwayland_poll_fd(),
+                state,
                 deadline
                     .saturating_duration_since(now)
                     .min(Duration::from_millis(16)),
@@ -3020,7 +3035,7 @@ fn finish_with_change_check(
                     display,
                     wl_listener,
                     None,
-                    state.xwayland_poll_fd(),
+                    state,
                     rem,
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -4395,7 +4410,7 @@ fn handle_request_human(
             display,
             wl_listener,
             None,
-            state.xwayland_poll_fd(),
+            state,
             rem,
             last_frame_tick,
             !state.windows.is_empty() || state.watch.has_subscribers(),
@@ -4546,7 +4561,7 @@ fn handle_exec(
                             display,
                             wl_listener,
                             None,
-                            state.xwayland_poll_fd(),
+                            state,
                             rem,
                             last_frame_tick,
                             !state.windows.is_empty(),
@@ -4624,7 +4639,7 @@ fn handle_exec(
                     display,
                     wl_listener,
                     None,
-                    state.xwayland_poll_fd(),
+                    state,
                     rem,
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -4717,7 +4732,7 @@ fn handle_exec(
                     display,
                     wl_listener,
                     None,
-                    state.xwayland_poll_fd(),
+                    state,
                     Duration::from_millis(8),
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -4989,7 +5004,7 @@ fn handle_wait(
                     display,
                     wl_listener,
                     None,
-                    state.xwayland_poll_fd(),
+                    state,
                     rem,
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -5018,7 +5033,7 @@ fn handle_wait(
                     display,
                     wl_listener,
                     None,
-                    state.xwayland_poll_fd(),
+                    state,
                     rem,
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -5062,7 +5077,7 @@ fn handle_wait(
                         display,
                         wl_listener,
                         None,
-                        state.xwayland_poll_fd(),
+                        state,
                         rem,
                         last_frame_tick,
                         true,
@@ -5108,7 +5123,7 @@ fn handle_wait(
                     display,
                     wl_listener,
                     None,
-                    state.xwayland_poll_fd(),
+                    state,
                     rem.min(quiet_rem).min(Duration::from_millis(50)),
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -5247,7 +5262,7 @@ fn handle_wait(
                     display,
                     wl_listener,
                     None,
-                    state.xwayland_poll_fd(),
+                    state,
                     rem,
                     last_frame_tick,
                     !state.windows.is_empty(),
@@ -5655,7 +5670,7 @@ fn run_host_prompt(
                     display,
                     wl_listener,
                     None,
-                    state.xwayland_poll_fd(),
+                    state,
                     Duration::from_millis(25),
                     last_frame_tick,
                     !state.windows.is_empty(),
