@@ -5,7 +5,7 @@
 //! run on a dedicated background I/O thread so the UI thread never blocks or
 //! freezes when agents are mid-RPC or when resizing the window and panels.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -930,12 +930,15 @@ struct GuiWatchApp {
     hud_enabled: bool,
     paused: bool,
     control_enabled: bool,
+    control_skip_pointer_frame: bool,
     cursor_grabbed: bool,
     pointer_constraint: Option<String>,
     control_buttons_down: u8,
     last_control_xy: Option<[i32; 2]>,
     last_locked_hover_pos: Option<Pos2>,
     prev_control_mods: (bool, bool, bool, bool),
+    sent_control_mods: (bool, bool, bool, bool),
+    control_keys_down: HashSet<String>,
     human_request: Option<(String, Option<u64>)>,
     show_picker: bool,
     picker_cursor: usize,
@@ -985,12 +988,15 @@ impl GuiWatchApp {
             hud_enabled: opts.hud,
             paused: false,
             control_enabled: false,
+            control_skip_pointer_frame: false,
             cursor_grabbed: false,
             pointer_constraint: None,
             control_buttons_down: 0,
             last_control_xy: None,
             last_locked_hover_pos: None,
             prev_control_mods: (false, false, false, false),
+            sent_control_mods: (false, false, false, false),
+            control_keys_down: HashSet::new(),
             human_request: None,
             show_picker: opts.picker,
             picker_cursor: 0,
@@ -1075,7 +1081,11 @@ impl GuiWatchApp {
             .send(WorkerCmd::StopSession { session_id, base });
     }
 
-    fn enable_control(&mut self, now: Instant) {
+    fn is_pointer_locked_control(&self) -> bool {
+        self.control_enabled && self.pointer_constraint.as_deref() == Some("locked")
+    }
+
+    fn enable_control(&mut self, ctx: &egui::Context, now: Instant) {
         if !matches!(self.status, ConnectionStatus::Connected(_)) {
             return;
         }
@@ -1088,28 +1098,34 @@ impl GuiWatchApp {
             self.paused = false;
             let _ = self.cmd_tx.send(WorkerCmd::SetPaused(false));
         }
+        self.show_picker = false;
         self.control_enabled = true;
+        self.control_skip_pointer_frame = true;
         self.control_buttons_down = 0;
         self.last_control_xy = None;
         self.last_locked_hover_pos = None;
-        self.prev_control_mods = (false, false, false, false);
+        self.prev_control_mods = ctx.input(|i| modifiers_tuple(i.modifiers));
+        self.sent_control_mods = (false, false, false, false);
+        self.control_keys_down.clear();
         let _ = self.cmd_tx.send(WorkerCmd::SetControlActive(true));
     }
 
     fn disable_control(&mut self) {
         if self.control_enabled {
             self.control_enabled = false;
+            self.control_skip_pointer_frame = false;
             self.control_buttons_down = 0;
             self.last_control_xy = None;
             self.last_locked_hover_pos = None;
             self.prev_control_mods = (false, false, false, false);
+            self.sent_control_mods = (false, false, false, false);
+            self.control_keys_down.clear();
             let _ = self.cmd_tx.send(WorkerCmd::SetControlActive(false));
         }
     }
 
     fn sync_cursor_grab(&mut self, ctx: &egui::Context) {
-        let want_grab =
-            self.control_enabled && self.pointer_constraint.as_deref() == Some("locked");
+        let want_grab = self.is_pointer_locked_control();
         if want_grab != self.cursor_grabbed {
             self.cursor_grabbed = want_grab;
             self.last_locked_hover_pos = None;
@@ -1362,16 +1378,22 @@ impl GuiWatchApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, now: Instant) {
-        let (focused, f9_pressed) = ctx.input(|i| (i.focused, i.key_pressed(Key::F9)));
+        let (focused, toggle_control) = ctx.input(|i| {
+            let toggle = i
+                .events
+                .iter()
+                .any(|ev| is_control_toggle_event(ev, i.modifiers));
+            (i.focused, toggle)
+        });
         if !focused && self.control_enabled {
             self.disable_control();
             return;
         }
-        if f9_pressed && matches!(self.status, ConnectionStatus::Connected(_)) {
+        if toggle_control && matches!(self.status, ConnectionStatus::Connected(_)) {
             if self.control_enabled {
                 self.disable_control();
             } else {
-                self.enable_control(now);
+                self.enable_control(ctx, now);
             }
             return;
         }
@@ -1380,12 +1402,7 @@ impl GuiWatchApp {
             // Forward modifiers, keys, and egui-intercepted Copy/Cut/Paste
             // directly into the sandboxed compositor instead of viewer hotkeys.
             let (mods, key_events, combos) = ctx.input(|i| {
-                let mods = (
-                    i.modifiers.shift,
-                    i.modifiers.ctrl,
-                    i.modifiers.alt,
-                    i.modifiers.mac_cmd || i.modifiers.command && !i.modifiers.ctrl,
-                );
+                let mods = modifiers_tuple(i.modifiers);
                 let mut evs = Vec::new();
                 let mut combos = Vec::new();
                 for ev in &i.events {
@@ -1408,33 +1425,53 @@ impl GuiWatchApp {
                 }
                 (mods, evs, combos)
             });
-            let (ps, pc, pa, psuper) = self.prev_control_mods;
-            if mods.0 != ps {
-                let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Key {
-                    key: "Shift_L".into(),
-                    pressed: mods.0,
-                }));
-            }
-            if mods.1 != pc {
-                let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Key {
-                    key: "Control_L".into(),
-                    pressed: mods.1,
-                }));
-            }
-            if mods.2 != pa {
-                let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Key {
-                    key: "Alt_L".into(),
-                    pressed: mods.2,
-                }));
-            }
-            if mods.3 != psuper {
-                let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Key {
-                    key: "Super_L".into(),
-                    pressed: mods.3,
-                }));
+            for (name, now_down, prev_down, sent_down) in [
+                (
+                    "Shift_L",
+                    mods.0,
+                    self.prev_control_mods.0,
+                    &mut self.sent_control_mods.0,
+                ),
+                (
+                    "Control_L",
+                    mods.1,
+                    self.prev_control_mods.1,
+                    &mut self.sent_control_mods.1,
+                ),
+                (
+                    "Alt_L",
+                    mods.2,
+                    self.prev_control_mods.2,
+                    &mut self.sent_control_mods.2,
+                ),
+                (
+                    "Super_L",
+                    mods.3,
+                    self.prev_control_mods.3,
+                    &mut self.sent_control_mods.3,
+                ),
+            ] {
+                if now_down && !prev_down {
+                    *sent_down = true;
+                    let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Key {
+                        key: name.into(),
+                        pressed: true,
+                    }));
+                } else if !now_down && prev_down && *sent_down {
+                    *sent_down = false;
+                    let _ = self.cmd_tx.send(WorkerCmd::SendInput(WatchInput::Key {
+                        key: name.into(),
+                        pressed: false,
+                    }));
+                }
             }
             self.prev_control_mods = mods;
             for (key, pressed) in key_events {
+                if pressed {
+                    self.control_keys_down.insert(key.clone());
+                } else if !self.control_keys_down.remove(&key) {
+                    continue;
+                }
                 let _ = self
                     .cmd_tx
                     .send(WorkerCmd::SendInput(WatchInput::Key { key, pressed }));
@@ -1536,7 +1573,11 @@ impl GuiWatchApp {
                 let label = self
                     .active_display_name()
                     .unwrap_or_else(|| "session".into());
-                let mode = if self.follow_enabled {
+                let mode = if self.is_pointer_locked_control() {
+                    " | LOCKED [F9 / Ctrl+Alt+G to release]"
+                } else if self.control_enabled {
+                    " | CONTROL [F9 / Ctrl+Alt+G to release]"
+                } else if self.follow_enabled {
                     " | Skydive"
                 } else {
                     ""
@@ -1558,8 +1599,10 @@ impl GuiWatchApp {
     }
 
     fn render_top_bar(&mut self, ui: &mut Ui, now: Instant) {
+        let ctx = ui.ctx().clone();
         let fps = self.measured_fps(now);
         let active_idx = self.active_session_idx();
+        let chrome_interactive = !self.is_pointer_locked_control();
 
         let frame = Frame::NONE
             .fill(BG_TOP_BAR)
@@ -1590,9 +1633,17 @@ impl GuiWatchApp {
                         ),
                         ConnectionStatus::Standby => ("STANDBY", TEXT_DIM, false),
                     };
-                    if status_pill(ui, status_lbl, status_col, pulse_on)
-                        .on_hover_text("Click or press [p] / [Space] to pause/resume")
-                        .clicked()
+                    let status_resp = status_pill(
+                        ui,
+                        status_lbl,
+                        status_col,
+                        pulse_on,
+                        chrome_interactive,
+                    );
+                    if chrome_interactive
+                        && status_resp
+                            .on_hover_text("Click or press [p] / [Space] to pause/resume")
+                            .clicked()
                     {
                         self.toggle_pause();
                     }
@@ -1607,14 +1658,22 @@ impl GuiWatchApp {
                                 short_session_label(reg.state.display_name())
                             );
                             let is_active = active_idx == Some(i);
-                            if toggle_pill(ui, &label, is_active, ACCENT_SKY)
-                                .on_hover_text(format!(
-                                    "{} ({})\n{}",
-                                    reg.state.session_id,
-                                    reg.state.resolution,
-                                    reg.state.paths.base.display()
-                                ))
-                                .clicked()
+                            let tab_resp = toggle_pill(
+                                ui,
+                                &label,
+                                is_active,
+                                ACCENT_SKY,
+                                chrome_interactive,
+                            );
+                            if chrome_interactive
+                                && tab_resp
+                                    .on_hover_text(format!(
+                                        "{} ({})\n{}",
+                                        reg.state.session_id,
+                                        reg.state.resolution,
+                                        reg.state.paths.base.display()
+                                    ))
+                                    .clicked()
                             {
                                 switch_to = Some(i);
                             }
@@ -1665,18 +1724,30 @@ impl GuiWatchApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
-                        if let Some(idx) = active_idx
-                            && toggle_pill(ui, "STOP", true, ACCENT_RED)
-                                .on_hover_text("Stop active UnBox session (closes sandbox & apps)")
-                                .clicked()
-                        {
-                            self.stop_session_by_idx(idx);
+                        if let Some(idx) = active_idx {
+                            let stop_resp =
+                                toggle_pill(ui, "STOP", true, ACCENT_RED, chrome_interactive);
+                            if chrome_interactive
+                                && stop_resp
+                                    .on_hover_text(
+                                        "Stop active UnBox session (closes sandbox & apps)",
+                                    )
+                                    .clicked()
+                            {
+                                self.stop_session_by_idx(idx);
+                            }
                         }
 
                         let sessions_lbl = format!("SESSIONS({})", self.sessions.len());
-                        if toggle_pill(ui, &sessions_lbl, self.show_picker, ACCENT_SKY)
-                            .on_hover_text("Open session picker [l]")
-                            .clicked()
+                        let sess_resp = toggle_pill(
+                            ui,
+                            &sessions_lbl,
+                            self.show_picker,
+                            ACCENT_SKY,
+                            chrome_interactive,
+                        );
+                        if chrome_interactive
+                            && sess_resp.on_hover_text("Open session picker [l]").clicked()
                         {
                             self.show_picker = !self.show_picker;
                             if let Some(idx) = active_idx {
@@ -1684,9 +1755,17 @@ impl GuiWatchApp {
                             }
                         }
 
-                        if toggle_pill(ui, "TRAILS", self.trails_enabled, ACCENT_CYAN)
-                            .on_hover_text("Toggle cursor comet trails & click ripples [c]")
-                            .clicked()
+                        let trails_resp = toggle_pill(
+                            ui,
+                            "TRAILS",
+                            self.trails_enabled,
+                            ACCENT_CYAN,
+                            chrome_interactive,
+                        );
+                        if chrome_interactive
+                            && trails_resp
+                                .on_hover_text("Toggle cursor comet trails & click ripples [c]")
+                                .clicked()
                         {
                             self.trails_enabled = !self.trails_enabled;
                         }
@@ -1696,33 +1775,50 @@ impl GuiWatchApp {
                         } else {
                             "FOLLOW".to_string()
                         };
-                        if toggle_pill(ui, &follow_lbl, self.follow_enabled, ACCENT_VIOLET)
-                            .on_hover_text("Toggle Skydive spring follow-cam [f]")
-                            .clicked()
+                        let follow_resp = toggle_pill(
+                            ui,
+                            &follow_lbl,
+                            self.follow_enabled,
+                            ACCENT_VIOLET,
+                            chrome_interactive,
+                        );
+                        if chrome_interactive
+                            && follow_resp
+                                .on_hover_text("Toggle Skydive spring follow-cam [f]")
+                                .clicked()
                         {
                             self.toggle_follow(now);
                         }
 
                         if matches!(self.status, ConnectionStatus::Connected(_)) {
-                            let ctrl_lbl = if self.control_enabled {
-                                if self.pointer_constraint.as_deref() == Some("locked") {
-                                    "CONTROL:LOCKED"
-                                } else {
-                                    "CONTROL:ON"
-                                }
+                            let is_locked = self.is_pointer_locked_control();
+                            let (ctrl_lbl, ctrl_accent) = if is_locked {
+                                ("LOCKED [F9]", ACCENT_CYAN)
+                            } else if self.control_enabled {
+                                ("EXIT CONTROL [F9]", ACCENT_AMBER)
                             } else {
-                                "CONTROL"
+                                ("CONTROL [F9]", ACCENT_AMBER)
                             };
-                            if toggle_pill(ui, ctrl_lbl, self.control_enabled, ACCENT_AMBER)
-                                .on_hover_text(
-                                    "Take interactive control (pauses agent mutations until released) [F9]",
-                                )
-                                .clicked()
+                            let ctrl_resp = toggle_pill(
+                                ui,
+                                ctrl_lbl,
+                                self.control_enabled,
+                                ctrl_accent,
+                                chrome_interactive,
+                            );
+                            if chrome_interactive
+                                && ctrl_resp
+                                    .on_hover_text(if self.control_enabled {
+                                        "Release interactive control and resume agent [F9 / Ctrl+Alt+G]"
+                                    } else {
+                                        "Take interactive control (pauses agent mutations until released) [F9 / Ctrl+Alt+G]"
+                                    })
+                                    .clicked()
                             {
                                 if self.control_enabled {
                                     self.disable_control();
                                 } else {
-                                    self.enable_control(now);
+                                    self.enable_control(&ctx, now);
                                 }
                             }
                         }
@@ -1738,10 +1834,103 @@ impl GuiWatchApp {
         );
     }
 
+    fn render_control_bar(&mut self, ui: &mut Ui) {
+        if !self.control_enabled {
+            return;
+        }
+        let is_locked = self.is_pointer_locked_control();
+        let accent = if is_locked { ACCENT_CYAN } else { ACCENT_AMBER };
+        let frame = Frame::NONE
+            .fill(BG_MODAL)
+            .inner_margin(Margin::symmetric(12, 4));
+        let mut release_clicked = false;
+        let resp = egui::Panel::top("unbox_control_bar")
+            .exact_size(30.0)
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let badge = if is_locked {
+                        "MOUSE LOCKED (AGENT PAUSED)"
+                    } else {
+                        "CONTROL ACTIVE (AGENT PAUSED)"
+                    };
+                    ui.label(
+                        RichText::new(badge)
+                            .font(FontId::monospace(RETRO_FONT_PX))
+                            .color(accent),
+                    );
+                    let hint = if is_locked {
+                        "Press [F9] or [Ctrl+Alt+G] to release control (or Alt+Tab)"
+                    } else {
+                        "Press [F9] or [Ctrl+Alt+G] to release control"
+                    };
+                    if !is_locked {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if toggle_pill(ui, "RELEASE [F9]", true, ACCENT_AMBER, true)
+                                .on_hover_text("Exit interactive control and hand back to agent")
+                                .clicked()
+                            {
+                                release_clicked = true;
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(hint)
+                                            .font(FontId::monospace(RETRO_FONT_PX))
+                                            .color(TEXT_BODY),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(hint)
+                                    .font(FontId::monospace(RETRO_FONT_PX))
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+            });
+        let r = resp.response.rect;
+        ui.painter().line_segment(
+            [pos2(r.min.x, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)],
+            Stroke::new(1.0, accent),
+        );
+        if release_clicked {
+            self.disable_control();
+        }
+    }
+
+    fn render_locked_pointer_shield(&self, ctx: &egui::Context) {
+        if !self.is_pointer_locked_control() {
+            return;
+        }
+        // While pointer lock is active, the host OS keeps the hidden logical
+        // cursor frozen wherever it was when lock started (often over the top
+        // bar's CONTROL button). Capturing pointer events on a foreground
+        // shield prevents clicks from accidentally toggling viewer buttons.
+        let full_rect = ctx.content_rect();
+        egui::Area::new(Id::unique("unbox_locked_pointer_shield"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(full_rect.min)
+            .movable(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let _ = ui.allocate_exact_size(full_rect.size(), Sense::click_and_drag());
+            });
+    }
+
     fn render_bottom_panels(&mut self, ui: &mut Ui) {
         if !self.hud_enabled {
             return;
         }
+        let chrome_interactive = !self.is_pointer_locked_control();
 
         // Compact retro hotkey footer bar pinned at the very bottom.
         let footer_frame = Frame::NONE
@@ -1753,14 +1942,29 @@ impl GuiWatchApp {
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let f_state = if self.follow_enabled { "ON" } else { "OFF" };
-                    let c_state = if self.trails_enabled { "ON" } else { "OFF" };
-                    let p_state = if self.paused { "resume" } else { "pause" };
-                    let legend = format!(
-                        "[F9] control   [f] follow:{f_state}   [c] trails:{c_state}   [o] hud   [p] {p_state}   [Tab/1-9] session ({})   [l] picker   [q/Esc] quit",
-                        self.sessions.len()
-                    );
-                    if !self.ticker.is_empty() {
+                    let (legend, legend_col) = if self.is_pointer_locked_control() {
+                        (
+                            "MOUSE LOCKED (agent paused)   |   [F9] or [Ctrl+Alt+G] release control   |   All mouse & keyboard input goes to sandbox".to_string(),
+                            ACCENT_CYAN,
+                        )
+                    } else if self.control_enabled {
+                        (
+                            "CONTROL ACTIVE (agent paused)   |   [F9] or [Ctrl+Alt+G] release control   |   Or click [RELEASE] above".to_string(),
+                            ACCENT_AMBER,
+                        )
+                    } else {
+                        let f_state = if self.follow_enabled { "ON" } else { "OFF" };
+                        let c_state = if self.trails_enabled { "ON" } else { "OFF" };
+                        let p_state = if self.paused { "resume" } else { "pause" };
+                        (
+                            format!(
+                                "[F9 / Ctrl+Alt+G] control   [f] follow:{f_state}   [c] trails:{c_state}   [o] hud   [p] {p_state}   [Tab/1-9] session ({})   [l] picker   [q/Esc] quit",
+                                self.sessions.len()
+                            ),
+                            TEXT_MUTED,
+                        )
+                    };
+                    if !self.ticker.is_empty() && chrome_interactive {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let clear_resp = ui.add(
                                 egui::Label::new(
@@ -1781,7 +1985,7 @@ impl GuiWatchApp {
                                     egui::Label::new(
                                         RichText::new(&legend)
                                             .font(FontId::monospace(RETRO_FONT_PX))
-                                            .color(TEXT_MUTED),
+                                            .color(legend_col),
                                     )
                                     .truncate(),
                                 );
@@ -1792,7 +1996,7 @@ impl GuiWatchApp {
                             egui::Label::new(
                                 RichText::new(&legend)
                                     .font(FontId::monospace(RETRO_FONT_PX))
-                                    .color(TEXT_MUTED),
+                                    .color(legend_col),
                             )
                             .truncate(),
                         );
@@ -1813,7 +2017,7 @@ impl GuiWatchApp {
             .fill(BG_TICKER)
             .inner_margin(Margin::symmetric(14, 6));
         egui::Panel::bottom("unbox_action_ticker")
-            .resizable(true)
+            .resizable(chrome_interactive)
             .default_size(76.0)
             .min_size(34.0)
             .max_size(420.0)
@@ -1930,8 +2134,7 @@ impl GuiWatchApp {
                             // Claim full click-and-drag ownership over the video canvas so
                             // dragging works smoothly without egui panels stealing focus.
                             let _ = ui.allocate_rect(fit_rect, Sense::click_and_drag());
-                            let border_col = if self.pointer_constraint.as_deref() == Some("locked")
-                            {
+                            let border_col = if self.is_pointer_locked_control() {
                                 ACCENT_CYAN
                             } else {
                                 ACCENT_AMBER
@@ -1942,7 +2145,9 @@ impl GuiWatchApp {
                                 Stroke::new(2.0, border_col),
                                 StrokeKind::Inside,
                             );
-                            self.forward_pointer_control(ui, fit_rect, viewport);
+                            if !self.control_skip_pointer_frame {
+                                self.forward_pointer_control(ui, fit_rect, viewport);
+                            }
                         }
                     }
                 }
@@ -1953,6 +2158,8 @@ impl GuiWatchApp {
         let Some((reason, _)) = self.human_request.clone() else {
             return;
         };
+        let ctx = ui.ctx().clone();
+        let chrome_interactive = !self.is_pointer_locked_control();
         let frame = Frame::NONE
             .fill(BG_MODAL)
             .inner_margin(Margin::symmetric(12, 6));
@@ -1972,24 +2179,41 @@ impl GuiWatchApp {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if toggle_pill(ui, "CANCEL", true, ACCENT_RED)
-                            .on_hover_text("Cancel human request and notify agent")
-                            .clicked()
+                        let cancel_resp =
+                            toggle_pill(ui, "CANCEL", true, ACCENT_RED, chrome_interactive);
+                        if chrome_interactive
+                            && cancel_resp
+                                .on_hover_text("Cancel human request and notify agent")
+                                .clicked()
                         {
                             action = Some(HumanControlAction::Cancel);
                         }
-                        if toggle_pill(ui, "RESUME AGENT", true, ACCENT_CYAN)
-                            .on_hover_text("Finish human intervention and resume agent")
-                            .clicked()
+                        let resume_resp =
+                            toggle_pill(ui, "RESUME AGENT", true, ACCENT_CYAN, chrome_interactive);
+                        if chrome_interactive
+                            && resume_resp
+                                .on_hover_text("Finish human intervention and resume agent")
+                                .clicked()
                         {
                             action = Some(HumanControlAction::Resume);
                         }
-                        if !self.control_enabled
-                            && toggle_pill(ui, "TAKE CONTROL", true, ACCENT_AMBER)
-                                .on_hover_text("Enable interactive mouse/keyboard input [F9]")
-                                .clicked()
-                        {
-                            take_control = true;
+                        if !self.control_enabled {
+                            let take_resp = toggle_pill(
+                                ui,
+                                "TAKE CONTROL",
+                                true,
+                                ACCENT_AMBER,
+                                chrome_interactive,
+                            );
+                            if chrome_interactive
+                                && take_resp
+                                    .on_hover_text(
+                                        "Enable interactive mouse/keyboard input [F9 / Ctrl+Alt+G]",
+                                    )
+                                    .clicked()
+                            {
+                                take_control = true;
+                            }
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
@@ -2010,7 +2234,7 @@ impl GuiWatchApp {
             Stroke::new(1.0, ACCENT_AMBER),
         );
         if take_control {
-            self.enable_control(now);
+            self.enable_control(&ctx, now);
         } else if let Some(act) = action {
             self.send_human_action(act);
         }
@@ -2073,7 +2297,7 @@ impl GuiWatchApp {
         });
 
         let mut raw_delta = egui::Vec2::ZERO;
-        let mut saw_raw_delta = false;
+        let has_raw_delta = events.iter().any(|ev| matches!(ev, PtrEv::RawDelta(_)));
         let mut scroll_delta = egui::Vec2::ZERO;
 
         for ev in events {
@@ -2081,14 +2305,13 @@ impl GuiWatchApp {
                 PtrEv::RawDelta(d) => {
                     if is_locked {
                         raw_delta += d;
-                        saw_raw_delta = true;
                     }
                 }
                 PtrEv::Moved(pos) => {
                     if is_locked {
                         // Fallback if the host compositor denied CursorGrab::Locked
                         // and only emits logical PointerMoved deltas.
-                        if !saw_raw_delta {
+                        if !has_raw_delta {
                             if let Some(prev) = self.last_locked_hover_pos {
                                 let dx = (pos.x - prev.x) as f64;
                                 let dy = (pos.y - prev.y) as f64;
@@ -2119,6 +2342,12 @@ impl GuiWatchApp {
                     let bit = 1u8 << code.saturating_sub(1).min(7);
                     if !is_locked {
                         if pressed && !fit_rect.contains(pos) {
+                            continue;
+                        }
+                        if !pressed
+                            && (self.control_buttons_down & bit) == 0
+                            && !fit_rect.contains(pos)
+                        {
                             continue;
                         }
                         if fit_rect.contains(pos) || self.control_buttons_down != 0 {
@@ -2200,7 +2429,7 @@ impl GuiWatchApp {
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if toggle_pill(ui, "X", false, ACCENT_SKY).clicked() {
+                        if toggle_pill(ui, "X", false, ACCENT_SKY, true).clicked() {
                             close_requested = true;
                         }
                     });
@@ -2245,7 +2474,7 @@ impl GuiWatchApp {
                                             vec2(row_w, desired.y),
                                             Sense::click(),
                                         );
-                                        if toggle_pill(ui, "STOP", true, ACCENT_RED)
+                                        if toggle_pill(ui, "STOP", true, ACCENT_RED, true)
                                             .on_hover_text(format!(
                                                 "Stop session {}",
                                                 reg.state.display_name()
@@ -2382,13 +2611,17 @@ impl eframe::App for GuiWatchApp {
         self.sync_window_title(&ctx);
 
         self.render_top_bar(ui, now);
+        self.render_control_bar(ui);
         self.render_human_banner(ui, now);
         self.render_bottom_panels(ui);
         self.render_viewport(ui, now);
         self.render_session_picker(&ctx);
+        self.render_locked_pointer_shield(&ctx);
 
-        // Sync cursor grab again in case top bar or banner toggled CONTROL this frame.
+        // Sync cursor grab and title again in case top bar or banner toggled CONTROL this frame.
         self.sync_cursor_grab(&ctx);
+        self.sync_window_title(&ctx);
+        self.control_skip_pointer_frame = false;
 
         // Clean repaint pacing without spinning CPU when idle.
         if animating || self.control_enabled {
@@ -2416,6 +2649,28 @@ impl Drop for GuiWatchApp {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+    }
+}
+
+fn modifiers_tuple(m: egui::Modifiers) -> (bool, bool, bool, bool) {
+    (m.shift, m.ctrl, m.alt, m.mac_cmd || (m.command && !m.ctrl))
+}
+
+fn is_control_toggle_event(ev: &egui::Event, current_mods: egui::Modifiers) -> bool {
+    match ev {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } => {
+            *key == Key::F9
+                || (*key == Key::G
+                    && ((modifiers.ctrl && modifiers.alt)
+                        || (current_mods.ctrl && current_mods.alt)))
+        }
+        _ => false,
     }
 }
 
@@ -2561,17 +2816,29 @@ fn apply_unbox_theme(ctx: &egui::Context) {
     ctx.set_global_style(style);
 }
 
-fn status_pill(ui: &mut Ui, label: &str, accent: Color32, bright_dot: bool) -> egui::Response {
+fn status_pill(
+    ui: &mut Ui,
+    label: &str,
+    accent: Color32,
+    bright_dot: bool,
+    interactive: bool,
+) -> egui::Response {
     let font = FontId::monospace(RETRO_FONT_PX);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, accent);
     let pad_x = 8.0;
     let dot_space = 14.0;
     let desired = vec2(galley.size().x + pad_x * 2.0 + dot_space, 26.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.hovered() {
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::empty()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let hovered = interactive && resp.hovered();
+    if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let bg = if resp.hovered() {
+    let bg = if hovered {
         BG_PILL_HOVER
     } else {
         BG_STATUS_PILL
@@ -2591,25 +2858,37 @@ fn status_pill(ui: &mut Ui, label: &str, accent: Color32, bright_dot: bool) -> e
     resp
 }
 
-fn toggle_pill(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui::Response {
+fn toggle_pill(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    interactive: bool,
+) -> egui::Response {
     let font = FontId::monospace(RETRO_FONT_PX);
     let galley_measure = ui
         .painter()
         .layout_no_wrap(label.to_string(), font.clone(), TEXT_DIM);
     let desired = vec2(galley_measure.size().x + 16.0, 26.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.hovered() {
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::empty()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let hovered = interactive && resp.hovered();
+    if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let bg = if active {
         BG_PILL_ACTIVE
-    } else if resp.hovered() {
+    } else if hovered {
         BG_PILL_HOVER
     } else {
         BG_PILL
     };
     ui.painter().rect_filled(rect, RETRO_RADIUS, bg);
-    if resp.hovered() {
+    if hovered {
         ui.painter().rect_stroke(
             rect,
             RETRO_RADIUS,
@@ -2626,7 +2905,7 @@ fn toggle_pill(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui:
     }
     let text_col = if active {
         accent
-    } else if resp.hovered() {
+    } else if hovered {
         TEXT_BODY
     } else {
         TEXT_DIM
@@ -2886,5 +3165,60 @@ mod tests {
 
         let _ = mailbox.drain(t1 + Duration::from_millis(30), false);
         assert!(!mailbox.is_ui_stalled(t1 + Duration::from_millis(35)));
+    }
+
+    #[test]
+    fn control_toggle_accepts_f9_and_ctrl_alt_g_only() {
+        let none = egui::Modifiers::NONE;
+        let ctrl_alt = egui::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl_only = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let key_ev = |key, pressed, repeat, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers,
+        };
+
+        assert!(is_control_toggle_event(
+            &key_ev(Key::F9, true, false, none),
+            none
+        ));
+        assert!(!is_control_toggle_event(
+            &key_ev(Key::F9, false, false, none),
+            none
+        ));
+        assert!(!is_control_toggle_event(
+            &key_ev(Key::F9, true, true, none),
+            none
+        ));
+
+        assert!(is_control_toggle_event(
+            &key_ev(Key::G, true, false, ctrl_alt),
+            none
+        ));
+        assert!(is_control_toggle_event(
+            &key_ev(Key::G, true, false, none),
+            ctrl_alt
+        ));
+        assert!(!is_control_toggle_event(
+            &key_ev(Key::G, true, false, ctrl_only),
+            ctrl_only
+        ));
+        assert!(!is_control_toggle_event(
+            &key_ev(Key::G, true, false, none),
+            none
+        ));
+        assert!(!is_control_toggle_event(
+            &key_ev(Key::Escape, true, false, ctrl_alt),
+            ctrl_alt
+        ));
     }
 }
