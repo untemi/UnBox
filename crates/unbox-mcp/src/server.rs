@@ -23,8 +23,8 @@ UnBox: isolated headless Wayland desktop and Linux kernel sandbox (host / read-o
 2. Launch apps:
    - exec {session, command, background: true, after: \"thumbnail\", grid: 100} spawns the app, waits up to 10s for its first painted frame, maximizes the window, and returns a gridded thumbnail.
 3. Observe cheaply:
-   - Fuse after: \"thumbnail\" (0.5x) or \"region_crop\" (1:1 panel) + grid: 100 onto actions instead of separate full screenshots; use screenshot {region, format: \"png\"} to read small text.
-   - Full-res captures always save to path/shot_path. Coordinates are screen-absolute unless window is set.
+   - Fuse after: \"thumbnail\" (0.5x), \"full\" (1:1 on disk, auto-compressed inline when --max-inline-bytes is set), or \"region_crop\" (1:1 panel) + grid: 100 onto actions instead of separate full screenshots; use screenshot {region, format: \"png\"} to read small text.
+   - Captures save to path/shot_path at their requested scale (0.5x for thumbnail; 1:1 for full, region_crop, and screenshot). Coordinates are screen-absolute unless window is set.
 4. Act, wait, and batch:
    - Pack multi-step GUI sequences into batch (supports vars, repeat, assert, and trailing screenshot/after).
    - Fill form fields in one call via type {x, y, focus_click: true, clear: true, text, submit: true} (use text_file for secrets).
@@ -444,6 +444,18 @@ mod tests {
             assert!(
                 typ["inputSchema"]["properties"][key].is_object(),
                 "type schema missing '{key}'"
+            );
+        }
+        let wait = tools.iter().find(|t| t["name"] == "wait").unwrap();
+        for key in [
+            "min_change_pct",
+            "max_change_pct",
+            "since_last_shot",
+            "wait_ms",
+        ] {
+            assert!(
+                wait["inputSchema"]["properties"][key].is_object(),
+                "wait schema missing '{key}'"
             );
         }
     }

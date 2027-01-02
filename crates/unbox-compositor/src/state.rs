@@ -490,6 +490,7 @@ pub struct UnboxCompositor {
     pub active_human_request: Option<ActiveHumanRequest>,
     pub pending_human_action: Option<unbox_core::HumanControlAction>,
     pub last_watch_pointer_constraint: Option<&'static str>,
+    pub pointer_lock_hint_sent: bool,
     pub last_frame_hash: Option<String>,
     pub last_shot_key: Option<ShotCacheKey>,
     pub last_shot_bytes: usize,
@@ -647,6 +648,7 @@ impl UnboxCompositor {
             active_human_request: None,
             pending_human_action: None,
             last_watch_pointer_constraint: None,
+            pointer_lock_hint_sent: false,
             last_frame_hash: None,
             last_shot_key: None,
             last_shot_bytes: 0,
@@ -879,6 +881,23 @@ impl UnboxCompositor {
                 PointerConstraint::Confined(_) => Some("confined"),
             }
         })
+    }
+
+    /// Return the pointer-lock hint once per transition into `"locked"`.
+    /// Resets automatically whenever the pointer is no longer locked.
+    pub fn take_pointer_lock_hint(&mut self, constraint: Option<&str>) -> Option<&'static str> {
+        const POINTER_LOCK_HINT: &str = "Pointer is locked (cursor overlay hidden). click {dx, dy} moves and clicks in one call (large moves auto-step); use action: \"move\" to aim first, omit coords on click to click in place, and pass grid: 100 to gauge deltas.";
+        if constraint == Some("locked") {
+            if self.pointer_lock_hint_sent {
+                None
+            } else {
+                self.pointer_lock_hint_sent = true;
+                Some(POINTER_LOCK_HINT)
+            }
+        } else {
+            self.pointer_lock_hint_sent = false;
+            None
+        }
     }
 
     fn maybe_activate_pointer_constraint(

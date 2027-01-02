@@ -173,7 +173,7 @@ pub fn list_tools() -> Vec<Value> {
         }),
         json!({
             "name": "click",
-            "description": "Send pointer input (click, move, drag, drag_path, scroll, down, up). Use x/y (plus to_x/to_y for drag), points for drag_path, or dx/dy for relative/pointer-locked input (omit coords on click to click in place).",
+            "description": "Send pointer input (click, move, drag, drag_path, scroll, down, up). Use x/y (plus to_x/to_y for drag), points for drag_path, or dx/dy for relative/pointer-locked input (click {dx, dy} moves and clicks in one call; use action='move' to aim first; omit coords on click to click in place).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -300,7 +300,9 @@ pub fn list_tools() -> Vec<Value> {
                     "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 300000, "default": 5000 },
                     "quiet_ms": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 300 },
                     "min_change_pct": { "type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "For kind='change': minimum % pixels differing (>4/255, relative to region)." },
+                    "max_change_pct": { "type": "number", "minimum": 0, "maximum": 100, "default": 0, "description": "For kind='stable': tolerate up to this % changed pixels (>4/255, relative to region) across quiet_ms (useful for blinking cursors, animations, or video streams)." },
                     "since_last_shot": { "type": "boolean", "description": "For kind='change': diff against the last screenshot/after capture instead of now (auto-enabled when no input occurred since the last capture; pass false to force diffing against now)." },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 0, "description": "Extra settle wait (ms) after the wait condition succeeds before capturing after (useful for fade/loading transitions)." },
                     "after": { "type": "string", "enum": ["none", "changed_crop", "region_crop", "full", "thumbnail"], "default": "none", "description": "Attach settled post-wait JPEG (also saved/attached on timed_out:)." },
                     "crop_pad": { "type": "integer", "minimum": 0, "maximum": 200, "default": 24 },
                     "grid": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 0 }

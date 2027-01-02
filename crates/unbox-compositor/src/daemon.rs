@@ -29,12 +29,6 @@ use crate::capture;
 use crate::keys;
 use crate::state::{ShotCacheKey, UnboxCompositor, new_client_data};
 
-const POINTER_LOCK_HINT: &str = "Pointer is locked (cursor overlay hidden). Use click with relative dx/dy (large moves auto-step), omit coords on click to click in place, and pass grid: 100 to gauge deltas.";
-
-fn pointer_lock_hint_for(constraint: Option<&str>) -> Option<&'static str> {
-    (constraint == Some("locked")).then_some(POINTER_LOCK_HINT)
-}
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DaemonConfig {
     pub session_id: String,
@@ -241,6 +235,9 @@ fn pump_wayland(
         // on the same tick instead of waiting for the next poll cycle.
         let _ = display.dispatch_clients(state);
         state.dispatch_xwayland();
+    }
+    if state.pointer_lock_hint_sent && state.pointer_constraint_kind() != Some("locked") {
+        state.pointer_lock_hint_sent = false;
     }
     if last_frame_tick.elapsed() >= Duration::from_millis(16) {
         state.send_frames();
@@ -1052,7 +1049,8 @@ fn dispatch_rpc_inner(
                     unchanged: false,
                     pointer: reported_pointer,
                     pointer_constraint: pointer_constraint.map(str::to_string),
-                    pointer_lock_hint: pointer_lock_hint_for(pointer_constraint)
+                    pointer_lock_hint: state
+                        .take_pointer_lock_hint(pointer_constraint)
                         .map(str::to_string),
                     frame_age_ms: Some(state.frame_age_ms()),
                     path: saved,
@@ -1122,7 +1120,8 @@ fn dispatch_rpc_inner(
                     unchanged,
                     pointer: reported_pointer,
                     pointer_constraint: pointer_constraint.map(str::to_string),
-                    pointer_lock_hint: pointer_lock_hint_for(pointer_constraint)
+                    pointer_lock_hint: state
+                        .take_pointer_lock_hint(pointer_constraint)
                         .map(str::to_string),
                     frame_age_ms: Some(state.frame_age_ms()),
                     path: None,
@@ -1271,7 +1270,9 @@ fn dispatch_rpc_inner(
                 unchanged,
                 pointer: reported_pointer,
                 pointer_constraint: pointer_constraint.map(str::to_string),
-                pointer_lock_hint: pointer_lock_hint_for(pointer_constraint).map(str::to_string),
+                pointer_lock_hint: state
+                    .take_pointer_lock_hint(pointer_constraint)
+                    .map(str::to_string),
                 frame_age_ms: Some(state.frame_age_ms()),
                 path: saved,
                 samples,
@@ -1534,7 +1535,9 @@ fn dispatch_rpc_inner(
             quiet_ms,
             ms,
             min_change_pct,
+            max_change_pct,
             since_last_shot,
+            wait_ms,
             after,
             crop_pad,
             grid,
@@ -1547,7 +1550,9 @@ fn dispatch_rpc_inner(
             quiet_ms,
             ms,
             min_change_pct,
+            max_change_pct,
             since_last_shot,
+            wait_ms,
             after,
             crop_pad,
             grid,
@@ -1617,6 +1622,28 @@ fn dispatch_rpc_inner(
     }
 }
 
+fn release_batch_held_inputs(
+    held_keys: bool,
+    held_buttons: bool,
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+) {
+    let mut released = false;
+    if held_keys && !state.pressed_evdev.is_empty() {
+        state.release_all_keys();
+        released = true;
+    }
+    if held_buttons && !state.pressed_buttons.is_empty() {
+        state.release_all_pointer_buttons();
+        released = true;
+    }
+    if released {
+        pump_wayland(display, wl_listener, state, last_frame_tick);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_batch(
     steps: Vec<BatchStep>,
@@ -1680,10 +1707,20 @@ fn handle_batch(
     let mut failed_steps = 0usize;
     let mut last_screenshot_meta: Option<serde_json::Value> = None;
     let mut last_image: Option<(String, String)> = None;
+    let mut batch_held_keys = false;
+    let mut batch_held_buttons = false;
 
     for (idx, step) in steps.into_iter().enumerate() {
         pump_wayland(display, wl_listener, state, last_frame_tick);
         if state.watch.has_active_controller() {
+            release_batch_held_inputs(
+                batch_held_keys,
+                batch_held_buttons,
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
             let released = wait_until_human_releases_control(
                 display,
                 wl_listener,
@@ -1756,9 +1793,38 @@ fn handle_batch(
                 | DaemonRequest::RequestAccess { .. }
                 | DaemonRequest::RequestHuman { .. }
         ) {
+            release_batch_held_inputs(
+                batch_held_keys,
+                batch_held_buttons,
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
             return err_resp(Error::InvalidArgument(format!(
                 "step {idx} unsupported request in batch"
             )));
+        }
+        match &request {
+            DaemonRequest::Keyboard {
+                action: KeyOp::Down,
+                ..
+            } => {
+                batch_held_keys = true;
+            }
+            DaemonRequest::Keyboard {
+                action: KeyOp::ReleaseAll,
+                ..
+            } => {
+                batch_held_keys = false;
+            }
+            DaemonRequest::Pointer {
+                action: PointerOp::Down,
+                ..
+            } => {
+                batch_held_buttons = true;
+            }
+            _ => {}
         }
         state.emit_event(AgentEventKind::BatchStep {
             step: idx + 1,
@@ -1883,6 +1949,14 @@ fn handle_batch(
                     }
                     results.push(entry);
                 } else {
+                    release_batch_held_inputs(
+                        batch_held_keys,
+                        batch_held_buttons,
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
                     let mut report = json!({
                         "ok": false,
                         "failed_step": idx,
@@ -2136,7 +2210,7 @@ fn resolve_relative_move_plan(
 ) -> (u32, u64) {
     const AUTO_STEP_MIN_DIST: f64 = 24.0;
     const AUTO_STEP_PX: f64 = 16.0;
-    const AUTO_STEP_MAX: f64 = 40.0;
+    const AUTO_STEP_MAX: f64 = 100.0;
 
     let step_count = match (steps, duration_ms) {
         (Some(s), _) => s.clamp(1, 200),
@@ -2153,10 +2227,10 @@ fn resolve_relative_move_plan(
     let move_dur_ms = match duration_ms {
         Some(dur) => dur.clamp(10, 5000),
         None if step_count > 1 => match pace {
-            InputPace::Fast if pointer_locked => (step_count as u64 * 4).min(150),
+            InputPace::Fast if pointer_locked => (step_count as u64 * 4).min(400),
             InputPace::Fast => 0,
-            InputPace::Compat => (step_count as u64 * 8).min(300),
-            InputPace::Slow => (step_count as u64 * 16).min(600),
+            InputPace::Compat => (step_count as u64 * 8).min(800),
+            InputPace::Slow => (step_count as u64 * 16).min(1600),
         },
         None => 0,
     };
@@ -3428,9 +3502,10 @@ fn attach_after_capture(
         if pointer_constraint != Some("locked") {
             obj.insert("pointer".into(), json!(pointer_xy));
         }
+        let lock_hint = state.take_pointer_lock_hint(pointer_constraint);
         if let Some(c) = pointer_constraint {
             obj.insert("pointer_constraint".into(), json!(c));
-            if let Some(hint) = pointer_lock_hint_for(pointer_constraint) {
+            if let Some(hint) = lock_hint {
                 obj.insert("pointer_lock_hint".into(), json!(hint));
             }
         }
@@ -5071,7 +5146,9 @@ fn handle_wait(
     quiet_ms: u64,
     ms: u64,
     min_change_pct: Option<f64>,
+    max_change_pct: Option<f64>,
     since_last_shot: Option<bool>,
+    wait_ms: u64,
     after: AfterAction,
     crop_pad: u32,
     grid: u32,
@@ -5106,6 +5183,18 @@ fn handle_wait(
             ));
         }
     }
+    if let Some(pct) = max_change_pct {
+        if kind != WaitKind::Stable {
+            return err_resp(Error::InvalidArgument(
+                "max_change_pct is only supported with kind='stable'".into(),
+            ));
+        }
+        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+            return err_resp(Error::InvalidArgument(
+                "max_change_pct must be between 0 and 100".into(),
+            ));
+        }
+    }
     if since_last_shot.is_some() && kind != WaitKind::Change {
         return err_resp(Error::InvalidArgument(
             "since_last_shot is only supported with kind='change'".into(),
@@ -5130,7 +5219,14 @@ fn handle_wait(
                 .or_else(|| window_id.map(|id| format!("#{id}")))
                 .unwrap_or_else(|| "any".into()),
         ),
-        WaitKind::Stable => ("stable", format!("quiet {quiet_ms}ms")),
+        WaitKind::Stable => (
+            "stable",
+            if let Some(pct) = max_change_pct.filter(|&p| p > 0.0) {
+                format!("quiet {quiet_ms}ms, max {pct:.1}%")
+            } else {
+                format!("quiet {quiet_ms}ms")
+            },
+        ),
         WaitKind::Change => (
             "change",
             if let Some(pct) = min_change_pct.filter(|&p| p > 0.0) {
@@ -5253,36 +5349,82 @@ fn handle_wait(
                 }
             }
 
+            const STABLE_NOISE_TOL: u8 = 4;
+            let max_pct = max_change_pct.unwrap_or(0.0);
             let mut prev_rgba: Vec<u8> = Vec::new();
+            let mut prev_dims: (u32, u32) = (0, 0);
             let mut have_prev = false;
             let mut commits_seen = 0u64;
             let mut last_checked_gen = 0u64;
+            let mut last_diff_at: Option<Instant> = None;
+            let mut last_observed_pct = 0.0f64;
             let mut stable_since = Instant::now();
             while Instant::now() < deadline {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
-                if !have_prev || state.has_screen_changed_since(last_checked_gen) {
+                let due_for_diff = !have_prev
+                    || max_pct <= 0.0
+                    || last_diff_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+                    || stable_since.elapsed() >= quiet;
+                if (!have_prev || state.has_screen_changed_since(last_checked_gen)) && due_for_diff
+                {
                     let cur_gen = state.frame_gen;
                     if have_prev {
                         commits_seen += 1;
                     }
-                    let (cur_rgba, _, _) = capture_scoped_rgba(state, target_id, region)?;
-                    if have_prev && prev_rgba == cur_rgba {
-                        last_checked_gen = cur_gen;
-                    } else {
+                    let (cur_rgba, cw, ch) = capture_scoped_rgba(state, target_id, region)?;
+                    last_diff_at = Some(Instant::now());
+                    if !have_prev {
                         prev_rgba = cur_rgba;
+                        prev_dims = (cw, ch);
                         have_prev = true;
                         last_checked_gen = cur_gen;
                         stable_since = Instant::now();
+                    } else if max_pct <= 0.0 {
+                        if prev_rgba == cur_rgba {
+                            last_checked_gen = cur_gen;
+                        } else {
+                            prev_rgba = cur_rgba;
+                            prev_dims = (cw, ch);
+                            last_checked_gen = cur_gen;
+                            stable_since = Instant::now();
+                        }
+                    } else if (cw, ch) != prev_dims {
+                        last_observed_pct = 100.0;
+                        prev_rgba = cur_rgba;
+                        prev_dims = (cw, ch);
+                        last_checked_gen = cur_gen;
+                        stable_since = Instant::now();
+                    } else {
+                        let stats = capture::diff_rgba_stats(
+                            &prev_rgba,
+                            &cur_rgba,
+                            cw,
+                            ch,
+                            STABLE_NOISE_TOL,
+                        );
+                        let pct = stats.map(|s| s.changed_pct).unwrap_or(0.0);
+                        last_observed_pct = pct;
+                        last_checked_gen = cur_gen;
+                        if pct > max_pct {
+                            prev_rgba = cur_rgba;
+                            stable_since = Instant::now();
+                        }
                     }
                 }
                 if have_prev && stable_since.elapsed() >= quiet {
-                    return Ok(json!({
+                    let mut resp = json!({
                         "ok": true,
                         "stable": true,
                         "commits_seen": commits_seen,
                         "frame_age_ms": state.frame_age_ms(),
                         "elapsed_ms": start.elapsed().as_millis() as u64,
-                    }));
+                    });
+                    if max_pct > 0.0
+                        && let Some(obj) = resp.as_object_mut()
+                    {
+                        obj.insert("last_change_pct".into(), json!(last_observed_pct));
+                    }
+                    return Ok(resp);
                 }
                 let now = Instant::now();
                 let rem = deadline.saturating_duration_since(now);
@@ -5297,9 +5439,15 @@ fn handle_wait(
                     !state.windows.is_empty(),
                 );
             }
-            Err(Error::Timeout(
-                "timed out waiting for screen to stabilize".into(),
-            ))
+            if max_pct > 0.0 {
+                Err(Error::Timeout(format!(
+                    "timed out waiting for screen to stabilize <= {max_pct:.2}% (last observed: {last_observed_pct:.2}%)"
+                )))
+            } else {
+                Err(Error::Timeout(
+                    "timed out waiting for screen to stabilize".into(),
+                ))
+            }
         }
         WaitKind::Change => {
             const CHANGE_NOISE_TOL: u8 = 4;
@@ -5454,7 +5602,7 @@ fn handle_wait(
         }
     })();
 
-    let data = match wait_res {
+    let mut data = match wait_res {
         Ok(d) => d,
         Err(err @ Error::Timeout(_)) if after != AfterAction::None => {
             flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
@@ -5463,6 +5611,21 @@ fn handle_wait(
         }
         Err(err) => return err_resp(err),
     };
+    if wait_ms > 0 {
+        pump_for(
+            Duration::from_millis(wait_ms.min(15_000)),
+            display,
+            wl_listener,
+            state,
+            last_frame_tick,
+        );
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(
+                "elapsed_ms".into(),
+                json!(start.elapsed().as_millis() as u64),
+            );
+        }
+    }
     if after == AfterAction::None {
         return DaemonResponse::Ok { data };
     }
@@ -6262,6 +6425,8 @@ mod tests {
             500,
             Some(15.0),
             None,
+            None,
+            0,
             AfterAction::Thumbnail,
             24,
             0,
@@ -6300,7 +6465,9 @@ mod tests {
             300,
             500,
             Some(5.0),
+            None,
             Some(true),
+            0,
             AfterAction::None,
             24,
             0,
@@ -6329,6 +6496,8 @@ mod tests {
             500,
             Some(15.0),
             None,
+            None,
+            0,
             AfterAction::None,
             24,
             0,
@@ -6376,10 +6545,309 @@ mod tests {
             resolve_relative_move_plan(280, 180, Some(1), None, InputPace::Compat, true),
             (1, 0)
         );
-        // Very large deltas cap step count and duration.
+        // Full-screen moves keep uniform ~16px/step velocity instead of hitting a low 40-step cliff.
+        assert_eq!(
+            resolve_relative_move_plan(900, 0, None, None, InputPace::Compat, true),
+            (57, 456)
+        );
+        // Very large deltas cap step count and duration cleanly.
         assert_eq!(
             resolve_relative_move_plan(2000, 0, None, None, InputPace::Compat, true),
-            (40, 300)
+            (100, 800)
         );
+        assert_eq!(
+            resolve_relative_move_plan(2000, 0, None, None, InputPace::Slow, true),
+            (100, 1600)
+        );
+        assert_eq!(
+            resolve_relative_move_plan(2000, 0, None, None, InputPace::Fast, true),
+            (100, 400)
+        );
+    }
+
+    #[test]
+    fn pointer_lock_hint_emits_once_per_lock_transition() {
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let dh = display.handle();
+        let mut state =
+            UnboxCompositor::new(dh, Resolution::new(320, 240).unwrap(), false).unwrap();
+
+        assert!(state.take_pointer_lock_hint(None).is_none());
+        let first = state.take_pointer_lock_hint(Some("locked"));
+        assert!(first.is_some());
+        assert!(first.unwrap().contains("moves and clicks in one call"));
+        // Subsequent locked captures suppress repeated boilerplate.
+        assert!(state.take_pointer_lock_hint(Some("locked")).is_none());
+        assert!(state.take_pointer_lock_hint(Some("locked")).is_none());
+        // Unlocking resets so a later re-lock emits the hint once again.
+        assert!(state.take_pointer_lock_hint(None).is_none());
+        assert!(state.take_pointer_lock_hint(Some("locked")).is_some());
+        assert!(state.take_pointer_lock_hint(Some("locked")).is_none());
+        let _ = &mut display;
+    }
+
+    #[test]
+    fn wait_change_wait_ms_and_stable_max_change_pct() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "unbox-wait-settle-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let paths = SessionPaths::for_session(&base, "wait-settle-test");
+        fs::create_dir_all(&paths.work).unwrap();
+        fs::create_dir_all(&paths.shots).unwrap();
+
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let dh = display.handle();
+        let res = Resolution::new(320, 240).unwrap();
+        let mut state = UnboxCompositor::new(dh, res, false).unwrap();
+        let wl_listener = ListeningSocket::bind_absolute(paths.wayland_sock.clone()).unwrap();
+        let config = DaemonConfig {
+            session_id: "wait-settle-test".into(),
+            host_home: base.clone(),
+            resolution: res,
+            policy: SandboxPolicy::default(),
+            paths,
+        };
+        let mut last_frame_tick = Instant::now();
+
+        // Trigger immediate change via last_observed_frame + post-change wait_ms.
+        let prev_white = vec![255u8; (res.width * res.height * 4) as usize];
+        state.record_observed_frame(None, res.width, res.height, &prev_white);
+        let resp = handle_wait(
+            WaitKind::Change,
+            None,
+            None,
+            None,
+            500,
+            300,
+            500,
+            Some(10.0),
+            None,
+            None,
+            80,
+            AfterAction::Thumbnail,
+            24,
+            0,
+            &config,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut last_frame_tick,
+        );
+        match resp {
+            DaemonResponse::Batch {
+                data, image_base64, ..
+            } => {
+                assert_eq!(data["ok"], true);
+                assert_eq!(data["changed"], true);
+                assert!(
+                    data["elapsed_ms"].as_u64().unwrap_or(0) >= 75,
+                    "expected wait_ms settle delay in elapsed_ms, got: {data}"
+                );
+                assert!(image_base64.is_some());
+            }
+            other => panic!("expected Batch response, got {other:?}"),
+        }
+
+        // wait {kind: "stable", max_change_pct: 2.0} resolves cleanly on static/bounded screen.
+        let stable_resp = handle_wait(
+            WaitKind::Stable,
+            None,
+            None,
+            None,
+            500,
+            80,
+            500,
+            None,
+            Some(2.0),
+            None,
+            0,
+            AfterAction::None,
+            24,
+            0,
+            &config,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut last_frame_tick,
+        );
+        match stable_resp {
+            DaemonResponse::Ok { data } => {
+                assert_eq!(data["ok"], true);
+                assert_eq!(data["stable"], true);
+                assert_eq!(data["last_change_pct"], 0.0);
+            }
+            other => panic!("expected Ok stable response, got {other:?}"),
+        }
+
+        // max_change_pct on non-stable kind is rejected.
+        let bad_resp = handle_wait(
+            WaitKind::Change,
+            None,
+            None,
+            None,
+            500,
+            80,
+            500,
+            None,
+            Some(2.0),
+            None,
+            0,
+            AfterAction::None,
+            24,
+            0,
+            &config,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut last_frame_tick,
+        );
+        assert!(
+            matches!(bad_resp, DaemonResponse::Err { ref code, .. } if code == "invalid_args"),
+            "expected invalid_args, got {bad_resp:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_abort_auto_releases_held_keys_and_buttons() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "unbox-batch-release-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let paths = SessionPaths::for_session(&base, "batch-release-test");
+        fs::create_dir_all(&paths.work).unwrap();
+        fs::create_dir_all(&paths.shots).unwrap();
+
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let dh = display.handle();
+        let res = Resolution::new(320, 240).unwrap();
+        let mut state = UnboxCompositor::new(dh, res, false).unwrap();
+        let wl_listener = ListeningSocket::bind_absolute(paths.wayland_sock.clone()).unwrap();
+        let mut config = DaemonConfig {
+            session_id: "batch-release-test".into(),
+            host_home: base.clone(),
+            resolution: res,
+            policy: SandboxPolicy::default(),
+            paths,
+        };
+        let mut last_frame_tick = Instant::now();
+
+        let steps = vec![
+            BatchStep {
+                label: Some("hold-w".into()),
+                tool: "type".into(),
+                request: DaemonRequest::Keyboard {
+                    action: KeyOp::Down,
+                    text: None,
+                    text_file: None,
+                    key: Some("w".into()),
+                    combo: None,
+                    x: None,
+                    y: None,
+                    window_id: None,
+                    window_query: None,
+                    delay_ms: 1,
+                    hold_ms: None,
+                    method: None,
+                    focus_click: 0,
+                    clear: false,
+                    submit: false,
+                    pace: InputPace::Fast,
+                    region: None,
+                    check_change: false,
+                    expect_change: false,
+                    min_change_pct: None,
+                    settle_ms: 100,
+                    wait_ms: 0,
+                    after: AfterAction::None,
+                    crop_pad: 24,
+                    grid: 0,
+                },
+            },
+            BatchStep {
+                label: Some("hold-btn".into()),
+                tool: "click".into(),
+                request: DaemonRequest::Pointer {
+                    action: PointerOp::Down,
+                    x: Some(100),
+                    y: Some(100),
+                    dx: None,
+                    dy: None,
+                    steps: None,
+                    to_x: None,
+                    to_y: None,
+                    points: Vec::new(),
+                    window_id: None,
+                    window_query: None,
+                    button: 1,
+                    count: 1,
+                    hover_ms: Some(0),
+                    hold_ms: Some(8),
+                    duration_ms: None,
+                    scroll_dx: 0,
+                    scroll_dy: 0,
+                    modifiers: Vec::new(),
+                    pace: InputPace::Fast,
+                    region: None,
+                    check_change: false,
+                    expect_change: false,
+                    min_change_pct: None,
+                    settle_ms: 100,
+                    wait_ms: 0,
+                    after: AfterAction::None,
+                    crop_pad: 24,
+                    grid: 0,
+                },
+            },
+            BatchStep {
+                label: Some("failing-assert".into()),
+                tool: "assert".into(),
+                request: DaemonRequest::Assert(AssertSpec::WindowExists {
+                    window_id: None,
+                    query: Some("nonexistent-window".into()),
+                    negate: false,
+                }),
+            },
+        ];
+
+        let resp = handle_batch(
+            steps,
+            0,
+            true,
+            false,
+            AfterAction::None,
+            0,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut config,
+            &mut last_frame_tick,
+        );
+        assert!(
+            matches!(resp, DaemonResponse::Err { ref code, .. } if code == "assertion_failed"),
+            "expected assertion_failed, got {resp:?}"
+        );
+        assert!(
+            state.pressed_evdev.is_empty(),
+            "held keys must be released on batch abort, found: {:?}",
+            state.pressed_evdev
+        );
+        assert!(
+            state.pressed_buttons.is_empty(),
+            "held pointer buttons must be released on batch abort, found: {:?}",
+            state.pressed_buttons
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

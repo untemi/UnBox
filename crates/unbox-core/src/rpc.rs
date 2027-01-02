@@ -465,7 +465,11 @@ pub enum DaemonRequest {
         #[serde(default)]
         min_change_pct: Option<f64>,
         #[serde(default)]
+        max_change_pct: Option<f64>,
+        #[serde(default)]
         since_last_shot: Option<bool>,
+        #[serde(default)]
+        wait_ms: u64,
         #[serde(default)]
         after: AfterAction,
         #[serde(default = "default_crop_pad")]

@@ -1013,7 +1013,9 @@ fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
             "timeout_ms",
             "quiet_ms",
             "min_change_pct",
+            "max_change_pct",
             "since_last_shot",
+            "wait_ms",
             "after",
             "crop_pad",
             "grid",
@@ -1039,10 +1041,15 @@ fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
     if min_change_pct.is_some() && kind != WaitKind::Change {
         return Err("invalid_args: min_change_pct is only supported with kind='change'".into());
     }
+    let max_change_pct = opt_f64_range(args, "max_change_pct", 0.0, 100.0)?;
+    if max_change_pct.is_some() && kind != WaitKind::Stable {
+        return Err("invalid_args: max_change_pct is only supported with kind='stable'".into());
+    }
     let since_last_shot = opt_bool(args, "since_last_shot")?;
     if since_last_shot.is_some() && kind != WaitKind::Change {
         return Err("invalid_args: since_last_shot is only supported with kind='change'".into());
     }
+    let wait_ms = opt_u64_range(args, "wait_ms", 0, 15_000)?.unwrap_or(0);
     let crop_pad = opt_u64_range(args, "crop_pad", 0, 200)?.unwrap_or(24) as u32;
     let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
     Ok(DaemonRequest::Wait {
@@ -1054,7 +1061,9 @@ fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
         quiet_ms: opt_u64_range(args, "quiet_ms", 50, 10_000)?.unwrap_or(300),
         ms: opt_u64_range(args, "ms", 0, 180_000)?.unwrap_or(500),
         min_change_pct,
+        max_change_pct,
         since_last_shot,
+        wait_ms,
         after,
         crop_pad,
         grid,
@@ -2852,11 +2861,12 @@ mod tests {
             .is_err()
         );
 
-        // Wait min_change_pct, since_last_shot, and extended limits.
+        // Wait min_change_pct, max_change_pct, since_last_shot, wait_ms, and extended limits.
         match build_wait_request(&json!({
             "kind": "change",
             "min_change_pct": 12.5,
             "since_last_shot": true,
+            "wait_ms": 400,
             "timeout_ms": 300_000,
             "region": [0, 0, 200, 100],
             "after": "region_crop"
@@ -2866,23 +2876,52 @@ mod tests {
             DaemonRequest::Wait {
                 kind,
                 min_change_pct,
+                max_change_pct,
                 since_last_shot,
+                wait_ms,
                 timeout_ms,
                 after,
                 ..
             } => {
                 assert_eq!(kind, WaitKind::Change);
                 assert_eq!(min_change_pct, Some(12.5));
+                assert_eq!(max_change_pct, None);
                 assert_eq!(since_last_shot, Some(true));
+                assert_eq!(wait_ms, 400);
                 assert_eq!(timeout_ms, 300_000);
                 assert_eq!(after, AfterAction::RegionCrop);
+            }
+            other => panic!("expected Wait request, got {other:?}"),
+        }
+        match build_wait_request(&json!({
+            "kind": "stable",
+            "max_change_pct": 1.5,
+            "quiet_ms": 400,
+            "wait_ms": 200
+        }))
+        .unwrap()
+        {
+            DaemonRequest::Wait {
+                kind,
+                max_change_pct,
+                wait_ms,
+                ..
+            } => {
+                assert_eq!(kind, WaitKind::Stable);
+                assert_eq!(max_change_pct, Some(1.5));
+                assert_eq!(wait_ms, 200);
             }
             other => panic!("expected Wait request, got {other:?}"),
         }
         assert!(build_wait_request(&json!({"kind": "time", "ms": 180_000})).is_ok());
         assert!(build_wait_request(&json!({"kind": "time", "ms": 180_001})).is_err());
         assert!(build_wait_request(&json!({"kind": "change", "timeout_ms": 300_001})).is_err());
+        assert!(build_wait_request(&json!({"kind": "change", "wait_ms": 15_001})).is_err());
         assert!(build_wait_request(&json!({"kind": "time", "min_change_pct": 10.0})).is_err());
+        assert!(build_wait_request(&json!({"kind": "time", "max_change_pct": 2.0})).is_err());
+        assert!(build_wait_request(&json!({"kind": "change", "max_change_pct": 2.0})).is_err());
+        assert!(build_wait_request(&json!({"kind": "stable", "max_change_pct": -1.0})).is_err());
+        assert!(build_wait_request(&json!({"kind": "stable", "max_change_pct": 101.0})).is_err());
         assert!(build_wait_request(&json!({"kind": "time", "since_last_shot": true})).is_err());
         assert!(build_wait_request(&json!({"kind": "stable", "since_last_shot": true})).is_err());
         assert!(build_wait_request(&json!({"kind": "change", "since_last_shot": "yes"})).is_err());

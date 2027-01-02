@@ -13,7 +13,7 @@ concurrent isolated sessions over one shared MCP process).
 - One JSON object per line on stdin/stdout (max 16 MiB), protocol `2025-06-18`.
 - Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
 - Success returns one JSON text block plus an optional base64 `image` block (on screenshots and `after` captures).
-- Optional host CLI flags control inline image size while still saving full-res captures to `path` / `shot_path`:
+- Optional host CLI flags control inline image size while still saving captures to `path` / `shot_path` at their requested scale (`0.5x` for `after: "thumbnail"`; `1:1` for `after: "full"`, `after: "region_crop"`, and `screenshot`):
   - `--max-inline-bytes <BYTES>`: re-encodes oversized inline previews to compact lossy WebP (with progressive JPEG fallback), setting `inline_preview: true`, `inline_bytes`, and `inline_format`.
   - `--no-inline-images`: omits inline `image` blocks and sets `inline_omitted: true`.
 - Errors return `isError: true` with a prefixed code (`invalid_args:`, `no_session:`, `window_not_found:`, `timed_out:`, `no_change:`, `assertion_failed:`, `human_in_control:`, `sandbox_error:`, `protocol_error:`, `not_found:`, `io_error:`). On `timed_out:`, `no_change:`, and `human_in_control:` errors with `after` set (or automatically on `human_in_control:`), the settled capture is saved (`(shot: <path>)`) and attached.
@@ -42,7 +42,7 @@ concurrent isolated sessions over one shared MCP process).
 | `screenshot` | Capture framebuffer (full/window/region or stitched `regions`) with optional grid, mark, cursor, `sample`, or `find_color`. |
 | `click` | Send pointer input (`click`, `move`, `drag`, `drag_path`, `scroll`, `down`, `up`) with change checks and `after` capture. |
 | `type` | Send keyboard input (`type`, `key`, `hotkey`, `down`, `up`, `release`), single-call form fills, and redacted `text_file` typing. |
-| `wait` | Wait for time, window open/close, pixel stability, or pixel change (`min_change_pct`, `since_last_shot`) with optional `after`. |
+| `wait` | Wait for time, window open/close, pixel stability (`max_change_pct`), or pixel change (`min_change_pct`, `since_last_shot`) with optional `wait_ms` settle and `after`. |
 | `clipboard` | Complete MIME-aware isolated compositor clipboard (text, HTML, images, binary via base64/files, `mimes`, `clear`). |
 | `files` | Transfer UTF-8 or base64 files (max 10 MiB) through `/sandbox/in` and `/sandbox/out`. |
 | `batch` | Run up to 500 expanded steps in one round trip with `vars`, `repeat`, `assert`, and fused final capture. |
@@ -72,7 +72,7 @@ concurrent isolated sessions over one shared MCP process).
 - **Behavior:**
   - Flushes pending Wayland frame callbacks and settles recent commits (`frame_age_ms`).
   - Auto-saves to `<base>/shots/shot-NNNN.<ext>` (rolling cap 64) or `<base>/shots/<save_name>` unless `no_image: true` without `save_name` (which skips encoding).
-  - Draws live pointer + cyan alignment hairlines (14px tip clearance) and edge badges after sampling/diffing; automatically suppresses the frozen cursor overlay and stale `pointer` metadata when `pointer_constraint` is `"locked"` (and attaches `pointer_lock_hint`).
+  - Draws live pointer + cyan alignment hairlines (14px tip clearance) and edge badges after sampling/diffing; automatically suppresses the frozen cursor overlay and stale `pointer` metadata when `pointer_constraint` is `"locked"` (and attaches `pointer_lock_hint` once per transition into `"locked"`).
   - `regions` stitches 1 to 8 screen crops into one labeled contact-sheet image (capped at 3840x2160 total pixels) and returns per-tile `regions` metadata (`index`, `rect`, `tile_origin`, `width`, `height`, `sha256`).
   - `find_color` scans pre-overlay pixels in O(1) memory for `#RRGGBB` within `tolerance` and returns `color_match` (`found`, `count`, `pct`, screen-absolute `bbox`, and `centroid`).
   - `grid` renders screen-aligned labels at any `scale`, uses 2x labels only when `min(w, h) >= 500` and scaled step `>= 64px` (staying 1x on narrow crops/tight grids and skipping colliding labels), and omits dashed half-step sub-grids below 64px spacing.
@@ -82,7 +82,7 @@ concurrent isolated sessions over one shared MCP process).
 
 - **Args:** `action`: `click` (default), `move`, `drag`, `drag_path`, `down`, `up`, `scroll`; `x`, `y`, `to_x`, `to_y`; `dx`, `dy` (-10000 to 10000), `steps` (1 to 200); `points` (`[[x, y], ...]`, 1 to 200); `window`; `button` (1, 1 to 5); `count` (1, 1 to 5); `pace`: `compat` (default), `fast`, `slow`; `hover_ms` (40/0/80); `hold_ms` (50/8/110); `duration_ms` (10 to 5000, default 150 for drag); `direction` (`up`/`down`/`left`/`right`), `amount` (3, 1 to 50), `scroll_dx`/`scroll_dy`; `modifiers`; `region`; `check_change` (false), `expect_change` (false), `min_change_pct` (0, 0 to 100), `settle_ms` (350, 20 to 3000), `wait_ms` (0, 0 to 15000); `after`: `none` (default), `changed_crop`, `region_crop`, `full`, `thumbnail`; `crop_pad` (24, 0 to 200); `grid` (0).
 - **Behavior:**
-  - Supports Wayland relative pointer motion and pointer constraints. Under `pointer_constraint: "locked"`, absolute `x`/`y`/`to_x`/`to_y`/`drag_path` fail fast with `invalid_args:`, `dx`/`dy` drives relative motion, and omitting coords on `click` clicks in place. Large relative moves (>24px) auto-step into smooth increments when `steps` and `duration_ms` are omitted (pass `steps: 1` for a single raw delta).
+  - Supports Wayland relative pointer motion and pointer constraints. Under `pointer_constraint: "locked"`, absolute `x`/`y`/`to_x`/`to_y`/`drag_path` fail fast with `invalid_args:`, `click {dx, dy}` moves relatively and clicks in one call (use `action: "move"` to aim first), and omitting coords on `click` clicks in place. Large relative moves (>24px) auto-step at a uniform ~16px/step cadence (up to 100 steps) when `steps` and `duration_ms` are omitted (pass `steps: 1` for a single raw delta).
   - `drag_path` (or `drag` with `points`) holds the button across 2 to 200 interpolated waypoints (1 point clicks/dabs). `drag` and multi-point `drag_path` add a final-endpoint dwell (`16ms` compat, `24ms` slow, `0ms` fast) before mouse-up so smoothed strokes do not truncate.
   - `modifiers` are deduplicated and flushed on release.
   - Change checks capture baseline after hover settles, ignore `<= 4/255` noise, enforce `min_change_pct` (relative to `region`), report `changed`, `changed_box`, `changed_pct`, `popups`, and `popup_delta`, and settle briefly before `after` capture (`full`, `thumbnail`, and `region_crop` also attach on `no_change:` errors).
@@ -107,11 +107,12 @@ concurrent isolated sessions over one shared MCP process).
 
 ### `wait`
 
-- **Args:** `kind`: `time` (default), `window`, `window_gone`, `stable`, `change`; `window`; `region` `[x, y, w, h]`; `ms` (500, 0 to 180000); `timeout_ms` (5000, 50 to 300000); `quiet_ms` (300, 50 to 10000); `min_change_pct` (0, 0 to 100, `change` only); `since_last_shot` (false, `change` only); `after` (`none`, `changed_crop`, `region_crop`, `full`, `thumbnail`); `crop_pad` (24); `grid` (0).
+- **Args:** `kind`: `time` (default), `window`, `window_gone`, `stable`, `change`; `window`; `region` `[x, y, w, h]`; `ms` (500, 0 to 180000); `timeout_ms` (5000, 50 to 300000); `quiet_ms` (300, 50 to 10000); `min_change_pct` (0, 0 to 100, `change` only); `max_change_pct` (0, 0 to 100, `stable` only); `since_last_shot` (auto, `change` only); `wait_ms` (0, 0 to 15000); `after` (`none`, `changed_crop`, `region_crop`, `full`, `thumbnail`); `crop_pad` (24); `grid` (0).
 - **Behavior:**
-  - `stable` waits for commits to stop for `quiet_ms` (waiting briefly for an initial post-input commit when called right after input) and reports `commits_seen` and `frame_age_ms`.
+  - `stable` waits for commits to stop (or stay within `max_change_pct` changed pixels at `4/255` noise tolerance against the stability anchor frame, throttled to 100ms diffs) for `quiet_ms`, waiting briefly for an initial post-input commit when called right after input, and reports `commits_seen` and `frame_age_ms` (plus `last_change_pct` when `max_change_pct > 0`).
   - `change` supports `min_change_pct` (`4/255` noise tolerance, 100ms diff throttle on video streams) and reports last/peak observed `%` on timeout.
   - `since_last_shot` (optional bool, `change` only): when omitted, automatically diffs against the last `screenshot`/`after` capture if no input occurred since (otherwise diffs against `now`). Pass `true`/`false` to override explicitly; reports `baseline: "last_shot"|"now"` and `already_changed: true` when an earlier transition already finished.
+  - `wait_ms` adds an extra post-condition settle dwell (0 to 15000ms) after the wait succeeds and before capturing `after` (useful for fade/loading transitions).
   - Optional `after` and `grid` attach a settled capture on both success and `timed_out:`.
 
 ### `clipboard`
@@ -138,7 +139,7 @@ concurrent isolated sessions over one shared MCP process).
   - Individual `click`/`type` steps support per-step `pace` and `wait_ms`. Top-level `after` + `grid` attach a settled JPEG capture on completion AND automatically attach a failure capture (`shot_path` + image) on mid-batch failure when the failing step did not already attach one. Appending a trailing `screenshot` step also fuses final capture while skipping image encoding for intermediate unsaved screenshots.
   - Exact `"${var}"` preserves native JSON types; stringified JSON object `args` are auto-parsed.
   - With `compact: true`, `steps` omits routine `click`/`type`/`wait`/`screenshot` payloads while keeping `trace` (with labels), `last_screenshot`, data-bearing `exec`/`clipboard`/`windows`/sampled steps, non-shot `changed` diffs, and errors under `continue_on_error`.
-  - Pre-execution validation fails fast with `validation_error_step`, `completed_steps: 0`, exact expanded step counts when > 500, and a repeat-block hint on nested `tool: "batch"`.
+  - Pre-execution validation fails fast with `validation_error_step`, `completed_steps: 0`, exact expanded step counts when > 500, and a repeat-block hint on nested `tool: "batch"`. If a batch aborts early on step error or human takeover after pressing `down` keys/buttons, UnBox automatically releases those held inputs.
 
 ```json
 {
