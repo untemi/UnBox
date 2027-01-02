@@ -14,13 +14,16 @@
 //!    cBPF seccomp filter, clears env, and `exec`s `/bin/sh -c <command>`.
 
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use nix::sched::{CloneFlags, unshare};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{StatVfsMountFlags, statvfs};
 use rustix::mount::{
     MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_bind, mount_bind_recursive,
@@ -50,7 +53,11 @@ const SKIPPED_ROOT_ENTRIES: &[&str] = &[
 /// Execute the sandbox launcher inside `unbox internal-sandbox`.
 /// Never returns on success for the child; returns the child exit code in parent.
 pub fn run_internal(spec: LaunchSpec) -> Result<i32> {
+    let ppid_before = unbox_sys::getppid();
     let _ = unbox_sys::set_pdeathsig(Signal::KILL.as_raw());
+    if unbox_sys::getppid() != ppid_before {
+        return Ok(128 + Signal::KILL.as_raw());
+    }
 
     if !spec.policy.enabled {
         return exec_unsandboxed(&spec);
@@ -71,9 +78,9 @@ pub fn run_internal(spec: LaunchSpec) -> Result<i32> {
     fs::set_permissions(&newroot, fs::Permissions::from_mode(0o755)).ok();
 
     let mut cow_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (idx, m) in spec.policy.mounts.iter().enumerate() {
+    for m in &spec.policy.mounts {
         if m.mode == MountMode::Cow {
-            let base = spec.paths.cow.join(format!("m{idx}"));
+            let base = spec.paths.cow.join(cow_dir_key(&m.source, &m.target));
             let upper = base.join("upper");
             let work = base.join("work");
             fs::create_dir_all(&upper).map_err(|source| Error::Io {
@@ -110,25 +117,48 @@ pub fn run_internal(spec: LaunchSpec) -> Result<i32> {
         let _ = fs::remove_dir(&newroot);
     })?;
 
+    // Pipe used to detect parent death across the fork -> PR_SET_PDEATHSIG
+    // window inside the new PID namespace (where getppid() is always 0).
+    let (death_r, death_w) = unbox_sys::pipe_cloexec().map_err(|err| {
+        let _ = fs::remove_dir(&newroot);
+        Error::Sandbox(format!("create pdeathsig pipe failed: {err}"))
+    })?;
+
     match unbox_sys::fork_single_threaded().map_err(|err| {
         let _ = fs::remove_dir(&newroot);
         let _ = fs::remove_dir_all(&launch_cow_base);
         Error::Sandbox(format!("fork into PID namespace failed: {err}"))
     })? {
         ForkResult::Parent(child_pid) => {
+            drop(death_r);
             let status = unbox_sys::waitpid(child_pid)
                 .map_err(|err| Error::Sandbox(format!("waitpid failed: {err}")))?;
+            drop(death_w);
             let _ = fs::remove_dir(&newroot);
             let _ = fs::remove_dir_all(&launch_cow_base);
             Ok(unbox_sys::decode_wait_status(status))
         }
         ForkResult::Child => {
+            drop(death_w);
             let _ = unbox_sys::set_pdeathsig(Signal::KILL.as_raw());
+            let mut pfds = [PollFd::new(&death_r, PollFlags::IN)];
+            let zero = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if poll(&mut pfds, Some(&zero)).is_ok()
+                && pfds[0]
+                    .revents()
+                    .intersects(PollFlags::HUP | PollFlags::ERR)
+            {
+                unbox_sys::exit_immediately(128 + Signal::KILL.as_raw());
+            }
+            drop(death_r);
             match run_pid1_child(&spec, &newroot, &cow_dirs, &launch_cow_base, uid, gid) {
                 Ok(never) => match never {},
                 Err(err) => {
                     eprintln!("unbox sandbox setup error: {err}");
-                    std::process::exit(126);
+                    unbox_sys::exit_immediately(126);
                 }
             }
         }
@@ -236,13 +266,21 @@ fn run_pid1_child(
                     source,
                 })?;
                 if mount_bind_recursive(&host_path, &dst).is_ok() {
-                    // Remount read-only (best-effort on /sys which has nested kernel mounts).
-                    if name_str != "sys" {
-                        let _ = remount_ro(&dst);
+                    if name_str == "sys" {
+                        mask_sys_cgroups(&dst);
+                        let _ = remount_ro_recursive(&dst);
+                    } else if let Err(err) = remount_ro_recursive(&dst) {
+                        let _ = unmount(&dst, UnmountFlags::DETACH);
+                        return Err(err);
                     }
                 }
             }
         }
+
+        // Mask canonical $HOME (and its canonical parent, e.g. /var/home on
+        // OSTree/Silverblue hosts where /home -> var/home) if mirroring top-level
+        // directories exposed it inside newroot.
+        mask_canonical_home(newroot, &spec.host_home, home_top.as_deref())?;
 
         // Hide sensitive /var subpaths if /var was mirrored.
         for hidden_var in ["var/log", "var/tmp", "var/backups"] {
@@ -303,18 +341,35 @@ fn run_pid1_child(
     if let (Some(display_num), Some(host_x11_sock)) = (spec.x11_display, spec.x11_socket.as_deref())
         && host_x11_sock.exists()
     {
-        let x11_dir = sandbox_tmp.join(".X11-unix");
-        fs::create_dir_all(&x11_dir).map_err(|source| Error::Io {
-            path: x11_dir.clone(),
-            source,
-        })?;
-        fs::set_permissions(&x11_dir, fs::Permissions::from_mode(0o1777)).ok();
-        let x11_target = x11_dir.join(format!("X{display_num}"));
-        File::create(&x11_target).map_err(|source| Error::Io {
-            path: x11_target.clone(),
-            source,
-        })?;
-        mount_bind(host_x11_sock, &x11_target)
+        // Mount a fresh private tmpfs on /tmp/.X11-unix without following any
+        // symlink a prior or concurrent exec may plant inside persistent spec.paths.tmp.
+        let x11_rel_dir = Path::new("tmp/.X11-unix");
+        let x11_dir_fd =
+            unbox_sys::ensure_dir_no_follow(newroot, x11_rel_dir, true).map_err(|source| {
+                Error::Io {
+                    path: newroot.join(x11_rel_dir),
+                    source,
+                }
+            })?;
+        let x11_dir_proc = PathBuf::from(format!("/proc/self/fd/{}", x11_dir_fd.as_raw_fd()));
+        mount(
+            "tmpfs",
+            &x11_dir_proc,
+            "tmpfs",
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            Some(c"mode=1777,size=1m"),
+        )
+        .map_err(|err| Error::Sandbox(format!("mount /tmp/.X11-unix tmpfs failed: {err}")))?;
+        drop(x11_dir_fd);
+
+        let sock_rel = PathBuf::from(format!("tmp/.X11-unix/X{display_num}"));
+        let x11_file_fd =
+            unbox_sys::ensure_file_no_follow(newroot, &sock_rel).map_err(|source| Error::Io {
+                path: newroot.join(&sock_rel),
+                source,
+            })?;
+        let x11_file_proc = PathBuf::from(format!("/proc/self/fd/{}", x11_file_fd.as_raw_fd()));
+        mount_bind(host_x11_sock, &x11_file_proc)
             .map_err(|err| Error::Sandbox(format!("bind xwayland socket failed: {err}")))?;
     }
 
@@ -341,12 +396,14 @@ fn run_pid1_child(
     fs::set_permissions(&xdg_run, fs::Permissions::from_mode(0o700)).ok();
 
     if spec.paths.wayland_sock.exists() {
-        let wl_target = xdg_run.join("wayland-0");
-        File::create(&wl_target).map_err(|source| Error::Io {
-            path: wl_target.clone(),
-            source,
-        })?;
-        mount_bind(&spec.paths.wayland_sock, &wl_target)
+        let wl_fd = unbox_sys::ensure_file_no_follow(&xdg_run, Path::new("wayland-0")).map_err(
+            |source| Error::Io {
+                path: xdg_run.join("wayland-0"),
+                source,
+            },
+        )?;
+        let wl_proc = PathBuf::from(format!("/proc/self/fd/{}", wl_fd.as_raw_fd()));
+        mount_bind(&spec.paths.wayland_sock, &wl_proc)
             .map_err(|err| Error::Sandbox(format!("bind wayland socket failed: {err}")))?;
     }
     if flatpak_launch.is_some() {
@@ -366,7 +423,7 @@ fn run_pid1_child(
     })?;
     mount_bind(&spec.paths.input, &sandbox_in)
         .map_err(|err| Error::Sandbox(format!("bind /sandbox/in failed: {err}")))?;
-    let _ = remount_ro(&sandbox_in);
+    remount_ro(&sandbox_in)?;
     mount_bind(&spec.paths.out, &sandbox_out)
         .map_err(|err| Error::Sandbox(format!("bind /sandbox/out failed: {err}")))?;
 
@@ -389,10 +446,24 @@ fn run_pid1_child(
     .map_err(|err| Error::Sandbox(format!("mount /proc failed: {err}")))?;
 
     // 10. Apply user-declared mounts (--ro, --cow, --rw + write guards) shallowest-first.
+    let mut rw_roots: Vec<PathBuf> = Vec::new();
+    for p in [&spec.paths.home, &spec.paths.tmp, &spec.paths.out] {
+        if let Ok(canon) = fs::canonicalize(p) {
+            rw_roots.push(canon);
+        }
+    }
+    for m in &spec.policy.mounts {
+        if m.mode == MountMode::Rw
+            && let Ok(canon) = fs::canonicalize(&m.source)
+        {
+            rw_roots.push(canon);
+        }
+    }
+
     let mut indexed: Vec<(usize, &MountSpec)> = spec.policy.mounts.iter().enumerate().collect();
     indexed.sort_by_key(|(_, m)| m.target.components().count());
     for (idx, m) in indexed {
-        apply_user_mount(newroot, m, idx, &cow_dirs[idx], launch_cow_base)?;
+        apply_user_mount(newroot, m, &cow_dirs[idx], launch_cow_base, &rw_roots)?;
     }
 
     // 11. Pivot into the new root and detach the old host root completely!
@@ -413,21 +484,27 @@ fn run_pid1_child(
     let _ = sethostname(b"unbox");
 
     // 13. Apply resource limits (anti-fork-bomb, no core dumps).
-    let _ = setrlimit(
+    setrlimit(
         Resource::Core,
         Rlimit {
             current: Some(0),
             maximum: Some(0),
         },
-    );
-    if spec.policy.max_procs > 0 {
-        let _ = setrlimit(
+    )
+    .map_err(|err| Error::Sandbox(format!("setrlimit RLIMIT_CORE failed: {err}")))?;
+    if spec.policy.max_procs > 0
+        && let Err(err) = setrlimit(
             Resource::Nproc,
             Rlimit {
                 current: Some(spec.policy.max_procs),
                 maximum: Some(spec.policy.max_procs),
             },
-        );
+        )
+        && err != rustix::io::Errno::PERM
+    {
+        return Err(Error::Sandbox(format!(
+            "setrlimit RLIMIT_NPROC failed: {err}"
+        )));
     }
 
     // 14. Apply Landlock LSM filesystem allowlist.
@@ -487,13 +564,16 @@ fn setup_dev(newroot: &Path, gpu: bool) -> Result<()> {
 
     for node in ["null", "zero", "full", "random", "urandom", "tty"] {
         let src = Path::new("/dev").join(node);
-        let dst = dev.join(node);
         if src.exists() {
-            File::create(&dst).map_err(|source| Error::Io {
-                path: dst.clone(),
-                source,
-            })?;
-            mount_bind(&src, &dst)
+            let dst_fd =
+                unbox_sys::ensure_file_no_follow(&dev, Path::new(node)).map_err(|source| {
+                    Error::Io {
+                        path: dev.join(node),
+                        source,
+                    }
+                })?;
+            let dst_proc = PathBuf::from(format!("/proc/self/fd/{}", dst_fd.as_raw_fd()));
+            mount_bind(&src, &dst_proc)
                 .map_err(|err| Error::Sandbox(format!("bind /dev/{node} failed: {err}")))?;
         }
     }
@@ -548,48 +628,193 @@ fn setup_dev(newroot: &Path, gpu: bool) -> Result<()> {
     Ok(())
 }
 
+/// Deterministic hash key for a `--cow` mount's `upper`/`work` directories,
+/// keyed by `(source, target)` so replacing a mount at the same target with a
+/// different source never reuses stale overlayfs files or whiteouts.
+fn cow_dir_key(source: &Path, target: &Path) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in source
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .chain(std::iter::once(&0u8))
+        .chain(target.as_os_str().as_bytes().iter())
+    {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= u64::from(b);
+    }
+    format!("m-{h1:016x}{h2:016x}")
+}
+
+/// Mask `/sys/fs/cgroup` with an empty read-only tmpfs so user-delegated
+/// systemd cgroup slices are never writable from inside the sandbox.
+pub(crate) fn mask_sys_cgroups(sys_dir: &Path) {
+    let cgroup = sys_dir.join("fs/cgroup");
+    if cgroup.is_dir() {
+        let _ = mount(
+            "tmpfs",
+            &cgroup,
+            "tmpfs",
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::RDONLY,
+            Some(c"mode=0555,size=1m"),
+        );
+    }
+}
+
+/// Mask canonical `$HOME` (and its canonical parent, e.g. `/var/home` on
+/// OSTree/Silverblue systems where `/home -> var/home`) if it became visible
+/// inside `newroot` via a mirrored top-level host directory.
+fn mask_canonical_home(newroot: &Path, host_home: &Path, home_top: Option<&str>) -> Result<()> {
+    if let Some(parent) = host_home.parent()
+        && parent != Path::new("/")
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+        && canon_parent != Path::new("/")
+        && first_component(&canon_parent).as_deref() != home_top
+        && let Ok(rel_parent) = canon_parent.strip_prefix("/")
+    {
+        let p = newroot.join(rel_parent);
+        if p.exists() {
+            mount(
+                "tmpfs",
+                &p,
+                "tmpfs",
+                MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::RDONLY,
+                Some(c"mode=0755,size=1m"),
+            )
+            .map_err(|err| {
+                Error::Sandbox(format!(
+                    "mask canonical home parent {} failed: {err}",
+                    canon_parent.display()
+                ))
+            })?;
+            return Ok(());
+        }
+    }
+
+    if let Ok(canon_home) = fs::canonicalize(host_home)
+        && canon_home != host_home
+        && let Ok(rel_home) = canon_home.strip_prefix("/")
+    {
+        let p = newroot.join(rel_home);
+        if p.exists() {
+            mount(
+                "tmpfs",
+                &p,
+                "tmpfs",
+                MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::RDONLY,
+                Some(c"mode=0700,size=1m"),
+            )
+            .map_err(|err| {
+                Error::Sandbox(format!(
+                    "mask canonical home {} failed: {err}",
+                    canon_home.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Reject any mount whose `spec.source` is itself a symlink or traverses a
+/// symlink beneath an existing writable `--rw` mount or session scratch dir.
+fn validate_source_no_symlink_escape(raw_source: &Path, rw_roots: &[PathBuf]) -> Result<()> {
+    let lmeta = fs::symlink_metadata(raw_source).map_err(|source| Error::Io {
+        path: raw_source.to_path_buf(),
+        source,
+    })?;
+    if lmeta.file_type().is_symlink() {
+        return Err(Error::Sandbox(format!(
+            "refusing to mount symlink source '{}'",
+            raw_source.display()
+        )));
+    }
+
+    // Walk ancestors of `raw_source`; if an ancestor matches (or canonicalizes to)
+    // a writable root, verify every deeper component in `raw_source` is not a symlink.
+    let mut prefix = PathBuf::new();
+    let mut inside_rw = false;
+    for comp in raw_source.components() {
+        prefix.push(comp);
+        if inside_rw {
+            if let Ok(meta) = fs::symlink_metadata(&prefix)
+                && meta.file_type().is_symlink()
+            {
+                return Err(Error::Sandbox(format!(
+                    "refusing to follow symlink '{}' inside writable mount",
+                    prefix.display()
+                )));
+            }
+        } else if let Ok(canon_prefix) = fs::canonicalize(&prefix)
+            && rw_roots.iter().any(|rw| rw == &canon_prefix)
+        {
+            inside_rw = true;
+        }
+    }
+    Ok(())
+}
+
 fn apply_user_mount(
     newroot: &Path,
     spec: &MountSpec,
-    mount_idx: usize,
     cow_pair: &(PathBuf, PathBuf),
     launch_cow_base: &Path,
+    rw_roots: &[PathBuf],
 ) -> Result<()> {
-    let source = fs::canonicalize(&spec.source).map_err(|source| Error::Io {
-        path: spec.source.clone(),
-        source,
+    validate_source_no_symlink_escape(&spec.source, rw_roots)?;
+
+    // Open `spec.source` directly without following any symlinks (`session.rs`
+    // and `access.rs` already canonicalize `spec.source`), eliminating any
+    // TOCTOU window between symlink validation and bind-mounting.
+    let source = &spec.source;
+    let source_fd = unbox_sys::open_path_no_follow(source).map_err(|err| {
+        Error::Sandbox(format!(
+            "open mount source {} without symlinks failed: {err}",
+            source.display()
+        ))
     })?;
+    let source_proc = PathBuf::from(format!("/proc/self/fd/{}", source_fd.as_raw_fd()));
+
     let rel = spec
         .target
         .strip_prefix("/")
         .map_err(|_| Error::InvalidArgument("mount target must be absolute".into()))?;
     let dst = newroot.join(rel);
 
-    let is_dir = source.is_dir();
-    if is_dir {
-        fs::create_dir_all(&dst).map_err(|source| Error::Io {
-            path: dst.clone(),
-            source,
-        })?;
+    let is_dir = fs::metadata(&source_proc)
+        .map_err(|err| Error::Io {
+            path: source.clone(),
+            source: err,
+        })?
+        .is_dir();
+    let dst_fd = if is_dir {
+        unbox_sys::ensure_dir_no_follow(newroot, rel, false)
     } else {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|source| Error::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        File::create(&dst).map_err(|source| Error::Io {
-            path: dst.clone(),
-            source,
-        })?;
+        unbox_sys::ensure_file_no_follow(newroot, rel)
     }
+    .map_err(|err| {
+        Error::Sandbox(format!(
+            "prepare mount target {} inside newroot failed (symlink?): {err}",
+            spec.target.display()
+        ))
+    })?;
+    let dst_proc = PathBuf::from(format!("/proc/self/fd/{}", dst_fd.as_raw_fd()));
 
     match spec.mode {
         MountMode::Ro => {
-            mount_bind(&source, &dst).map_err(|err| {
+            mount_bind(&source_proc, &dst_proc).map_err(|err| {
                 Error::Sandbox(format!("ro bind {} failed: {err}", source.display()))
             })?;
-            remount_ro(&dst)?;
+            drop(dst_fd);
+            let mounted_fd = unbox_sys::open_under_no_follow(newroot, rel).map_err(|err| {
+                Error::Sandbox(format!(
+                    "reopen ro mount {} failed: {err}",
+                    spec.target.display()
+                ))
+            })?;
+            remount_ro_fd(mounted_fd.as_raw_fd(), &spec.target, false)?;
         }
         MountMode::Cow => {
             if !is_dir {
@@ -599,29 +824,48 @@ fn apply_user_mount(
                 )));
             }
             mount_cow_overlay(
-                &source,
-                &dst,
+                source,
+                &dst_proc,
                 cow_pair,
-                &launch_cow_base.join(format!("m{mount_idx}")),
+                &launch_cow_base.join(cow_dir_key(&spec.source, &spec.target)),
             )?;
         }
         MountMode::Rw => {
-            mount_bind(&source, &dst).map_err(|err| {
+            mount_bind(&source_proc, &dst_proc).map_err(|err| {
                 Error::Sandbox(format!("rw bind {} failed: {err}", source.display()))
             })?;
+            drop(dst_fd);
             if spec.guards && is_dir {
                 for guard_rel in WRITE_GUARDS {
-                    let g_src = source.join(guard_rel);
-                    let Ok(g_canon) = fs::canonicalize(&g_src) else {
+                    // Open guard source strictly beneath `source` without following symlinks.
+                    let Ok(g_src_fd) =
+                        unbox_sys::open_under_no_follow(source, Path::new(guard_rel))
+                    else {
                         continue;
                     };
-                    if !g_canon.starts_with(&source) {
+                    let g_src_proc =
+                        PathBuf::from(format!("/proc/self/fd/{}", g_src_fd.as_raw_fd()));
+                    let g_rel = rel.join(guard_rel);
+                    let Ok(g_dst_fd) = unbox_sys::open_under_no_follow(newroot, &g_rel) else {
                         continue;
-                    }
-                    let g_dst = dst.join(guard_rel);
-                    if g_dst.exists() && mount_bind(&g_canon, &g_dst).is_ok() {
-                        let _ = remount_ro(&g_dst);
-                    }
+                    };
+                    let g_dst_proc =
+                        PathBuf::from(format!("/proc/self/fd/{}", g_dst_fd.as_raw_fd()));
+                    mount_bind(&g_src_proc, &g_dst_proc).map_err(|err| {
+                        Error::Sandbox(format!(
+                            "bind write guard {} failed: {err}",
+                            dst.join(guard_rel).display()
+                        ))
+                    })?;
+                    drop(g_dst_fd);
+                    let g_mounted_fd =
+                        unbox_sys::open_under_no_follow(newroot, &g_rel).map_err(|err| {
+                            Error::Sandbox(format!(
+                                "reopen write guard {} failed: {err}",
+                                dst.join(guard_rel).display()
+                            ))
+                        })?;
+                    remount_ro_fd(g_mounted_fd.as_raw_fd(), &spec.target.join(guard_rel), true)?;
                 }
             }
         }
@@ -645,13 +889,20 @@ fn mount_cow_overlay(
     fallback_base: &Path,
 ) -> Result<()> {
     let (shared_upper, shared_work) = shared_pair;
-    let src_opt = escape_overlay_opt(source);
-    let shared_upper_opt = escape_overlay_opt(shared_upper);
-    let shared_work_opt = escape_overlay_opt(shared_work);
+    let src_lower = escape_overlay_lowerdir(source);
+    let shared_upper_dir = escape_overlay_dir(shared_upper);
+    let shared_upper_lower = escape_overlay_lowerdir(shared_upper);
+    let shared_work_dir = escape_overlay_dir(shared_work);
 
-    let primary_opts = format!(
-        "lowerdir={src_opt},upperdir={shared_upper_opt},workdir={shared_work_opt},userxattr"
-    );
+    let mut primary_opts = Vec::new();
+    primary_opts.extend_from_slice(b"lowerdir=");
+    primary_opts.extend_from_slice(&src_lower);
+    primary_opts.extend_from_slice(b",upperdir=");
+    primary_opts.extend_from_slice(&shared_upper_dir);
+    primary_opts.extend_from_slice(b",workdir=");
+    primary_opts.extend_from_slice(&shared_work_dir);
+    primary_opts.extend_from_slice(b",userxattr");
+
     match try_mount_overlay(dst, &primary_opts)? {
         Ok(()) => return Ok(()),
         Err(rustix::io::Errno::BUSY) => {}
@@ -676,15 +927,23 @@ fn mount_cow_overlay(
         path: launch_work.clone(),
         source: source_err,
     })?;
-    let launch_upper_opt = escape_overlay_opt(&launch_upper);
-    let launch_work_opt = escape_overlay_opt(&launch_work);
+    let launch_upper_dir = escape_overlay_dir(&launch_upper);
+    let launch_work_dir = escape_overlay_dir(&launch_work);
 
     // First try stacking the session's shared upperdir read-only over the host
     // lowerdir so prior CoW edits in the session remain visible to concurrent
     // launches.
-    let stacked_opts = format!(
-        "lowerdir={shared_upper_opt}:{src_opt},upperdir={launch_upper_opt},workdir={launch_work_opt},userxattr"
-    );
+    let mut stacked_opts = Vec::new();
+    stacked_opts.extend_from_slice(b"lowerdir=");
+    stacked_opts.extend_from_slice(&shared_upper_lower);
+    stacked_opts.push(b':');
+    stacked_opts.extend_from_slice(&src_lower);
+    stacked_opts.extend_from_slice(b",upperdir=");
+    stacked_opts.extend_from_slice(&launch_upper_dir);
+    stacked_opts.extend_from_slice(b",workdir=");
+    stacked_opts.extend_from_slice(&launch_work_dir);
+    stacked_opts.extend_from_slice(b",userxattr");
+
     if try_mount_overlay(dst, &stacked_opts)?.is_ok() {
         return Ok(());
     }
@@ -697,9 +956,15 @@ fn mount_cow_overlay(
         path: launch_work.clone(),
         source: source_err,
     })?;
-    let direct_opts = format!(
-        "lowerdir={src_opt},upperdir={launch_upper_opt},workdir={launch_work_opt},userxattr"
-    );
+    let mut direct_opts = Vec::new();
+    direct_opts.extend_from_slice(b"lowerdir=");
+    direct_opts.extend_from_slice(&src_lower);
+    direct_opts.extend_from_slice(b",upperdir=");
+    direct_opts.extend_from_slice(&launch_upper_dir);
+    direct_opts.extend_from_slice(b",workdir=");
+    direct_opts.extend_from_slice(&launch_work_dir);
+    direct_opts.extend_from_slice(b",userxattr");
+
     try_mount_overlay(dst, &direct_opts)?.map_err(|err| {
         Error::Sandbox(format!(
             "cow overlay mount {} failed: {err}",
@@ -708,9 +973,12 @@ fn mount_cow_overlay(
     })
 }
 
-fn try_mount_overlay(dst: &Path, opts: &str) -> Result<std::result::Result<(), rustix::io::Errno>> {
-    let opts_c = CString::new(opts.as_bytes())
-        .map_err(|_| Error::InvalidArgument("mount path contains NUL".into()))?;
+fn try_mount_overlay(
+    dst: &Path,
+    opts: &[u8],
+) -> Result<std::result::Result<(), rustix::io::Errno>> {
+    let opts_c =
+        CString::new(opts).map_err(|_| Error::InvalidArgument("mount path contains NUL".into()))?;
     Ok(mount(
         "overlay",
         dst,
@@ -720,21 +988,108 @@ fn try_mount_overlay(dst: &Path, opts: &str) -> Result<std::result::Result<(), r
     ))
 }
 
-fn escape_overlay_opt(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if matches!(ch, '\\' | ',' | ':') {
-            out.push('\\');
+/// Escape `lowerdir` path bytes for Linux overlayfs (`\`, `,`, and `:` are
+/// special in `lowerdir`).
+fn escape_overlay_lowerdir(path: &Path) -> Vec<u8> {
+    let raw = path.as_os_str().as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    for &b in raw {
+        if matches!(b, b'\\' | b',' | b':') {
+            out.push(b'\\');
         }
-        out.push(ch);
+        out.push(b);
     }
     out
 }
 
-/// Remount a bind mount read-only while preserving locked kernel mount flags
-/// (required inside unprivileged user namespaces).
+/// Escape `upperdir`/`workdir` path bytes for Linux overlayfs (only `\` and `,`
+/// are unescaped by `ovl_parse_opt`; escaping `:` causes `ENOENT`).
+fn escape_overlay_dir(path: &Path) -> Vec<u8> {
+    let raw = path.as_os_str().as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    for &b in raw {
+        if matches!(b, b'\\' | b',') {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// Remount a bind mount read-only, preferring `mount_setattr(2)` (which adds
+/// `MOUNT_ATTR_RDONLY | NOSUID | NODEV` without clearing locked flags) and
+/// falling back to `mount(MS_REMOUNT | MS_BIND | MS_RDONLY)`.
 pub(crate) fn remount_ro(path: &Path) -> Result<()> {
+    if let Ok(c_path) = CString::new(path.as_os_str().as_bytes())
+        && unbox_sys::mount_setattr_ro(&c_path, false).is_ok()
+    {
+        return Ok(());
+    }
+    remount_ro_legacy(path)
+}
+
+/// Remount an already-opened mount fd read-only (optionally recursively).
+pub(crate) fn remount_ro_fd(fd: RawFd, label: &Path, recursive: bool) -> Result<()> {
+    if unbox_sys::mount_setattr_ro_fd(fd, recursive).is_ok() {
+        return Ok(());
+    }
+    let proc_fd = PathBuf::from(format!("/proc/self/fd/{fd}"));
+    remount_ro_legacy(&proc_fd)
+        .map_err(|err| Error::Sandbox(format!("remount_ro {} failed: {err}", label.display())))
+}
+
+/// Remount a bind mount and all nested submounts read-only, preferring atomic
+/// `mount_setattr(AT_RECURSIVE)` with a `/proc/self/mountinfo` fallback.
+pub(crate) fn remount_ro_recursive(path: &Path) -> Result<()> {
+    if let Ok(c_path) = CString::new(path.as_os_str().as_bytes())
+        && unbox_sys::mount_setattr_ro(&c_path, true).is_ok()
+    {
+        return Ok(());
+    }
+    // Fallback for kernels older than 5.12: remount `path` and every submount
+    // listed beneath `path` in `/proc/self/mountinfo`.
+    remount_ro_legacy(path)?;
+    if let Ok(info) = fs::read_to_string("/proc/self/mountinfo") {
+        let mut submounts: Vec<PathBuf> = info
+            .lines()
+            .filter_map(parse_mountinfo_target)
+            .filter(|mp| mp != path && mp.starts_with(path))
+            .collect();
+        submounts.sort();
+        submounts.dedup();
+        for sub in submounts {
+            remount_ro_legacy(&sub)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_mountinfo_target(line: &str) -> Option<PathBuf> {
+    let raw = line.split_whitespace().nth(4)?;
+    // Unescape octal sequences (\040, \011, \012, \134) from procfs mountinfo.
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&out)))
+}
+
+fn remount_ro_legacy(path: &Path) -> Result<()> {
     let mut flags = MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV;
     if let Ok(vfs) = statvfs(path) {
         let f = vfs.f_flag;
@@ -890,12 +1245,68 @@ mod tests {
     #[test]
     fn escape_overlay_opt_escapes_delimiters() {
         assert_eq!(
-            escape_overlay_opt(Path::new("/tmp/a,b:c\\d")),
-            "/tmp/a\\,b\\:c\\\\d"
+            escape_overlay_lowerdir(Path::new("/tmp/a,b:c\\d")),
+            b"/tmp/a\\,b\\:c\\\\d"
         );
         assert_eq!(
-            escape_overlay_opt(Path::new("/tmp/simple/path")),
-            "/tmp/simple/path"
+            escape_overlay_dir(Path::new("/tmp/a,b:c\\d")),
+            b"/tmp/a\\,b:c\\\\d"
+        );
+        assert_eq!(
+            escape_overlay_lowerdir(Path::new("/tmp/simple/path")),
+            b"/tmp/simple/path"
+        );
+    }
+
+    #[test]
+    fn cow_dir_key_distinguishes_sources_at_same_target() {
+        let k1 = cow_dir_key(Path::new("/tmp/dir-a"), Path::new("/work"));
+        let k2 = cow_dir_key(Path::new("/tmp/dir-b"), Path::new("/work"));
+        let k1_again = cow_dir_key(Path::new("/tmp/dir-a"), Path::new("/work"));
+        assert_eq!(k1, k1_again);
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn validate_source_rejects_symlinks_and_rw_subtree_symlinks() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("unbox-ns-src-test-{}-{nanos}", std::process::id()));
+        let rw = root.join("rw");
+        let real_sub = rw.join("real");
+        let secret = root.join("secret");
+        fs::create_dir_all(&real_sub).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+        let link = rw.join("link");
+        symlink(&secret, &link).unwrap();
+        let nested_in_secret = secret.join("file.txt");
+        fs::write(&nested_in_secret, b"top-secret").unwrap();
+
+        let rw_canon = fs::canonicalize(&rw).unwrap();
+        assert!(
+            validate_source_no_symlink_escape(&real_sub, std::slice::from_ref(&rw_canon)).is_ok()
+        );
+        assert!(validate_source_no_symlink_escape(&link, std::slice::from_ref(&rw_canon)).is_err());
+        assert!(
+            validate_source_no_symlink_escape(
+                &link.join("file.txt"),
+                std::slice::from_ref(&rw_canon)
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_mountinfo_target_unescapes_spaces() {
+        let line = "42 29 0:30 / /tmp/newroot/my\\040dir rw,relatime - tmpfs tmpfs rw";
+        assert_eq!(
+            parse_mountinfo_target(line),
+            Some(PathBuf::from("/tmp/newroot/my dir"))
         );
     }
 }

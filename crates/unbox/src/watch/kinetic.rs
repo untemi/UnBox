@@ -17,6 +17,7 @@ const RIPPLE_DURATION: Duration = Duration::from_millis(720);
 const SCROLL_DURATION: Duration = Duration::from_millis(550);
 const REGION_DURATION: Duration = Duration::from_millis(850);
 const KEY_PULSE_DURATION: Duration = Duration::from_millis(420);
+const MAX_ACTIVE_DRAG_DURATION: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Copy)]
 struct TrailNode {
@@ -304,6 +305,11 @@ impl KineticOverlay {
             .retain(|r| now.saturating_duration_since(r.born_at) < r.duration);
         self.key_pulses
             .retain(|k| now.saturating_duration_since(k.born_at) < KEY_PULSE_DURATION);
+        if let Some(drag) = self.active_drag
+            && now.saturating_duration_since(drag.started_at) >= MAX_ACTIVE_DRAG_DURATION
+        {
+            self.active_drag = None;
+        }
     }
 
     pub fn is_animating(&self) -> bool {
@@ -629,5 +635,24 @@ mod tests {
         }
         assert!(overlay.ripples.len() <= MAX_RIPPLES);
         assert!(overlay.scrolls.len() <= MAX_SCROLLS);
+    }
+
+    #[test]
+    fn kinetic_overlay_expires_stale_active_drag() {
+        let t0 = Instant::now();
+        let mut overlay = KineticOverlay::new();
+        overlay.reset([20, 20]);
+        overlay.on_drag_start(20, 20, 200, 120, 1, t0);
+        assert!(overlay.is_animating());
+
+        overlay.step(0.05, t0 + Duration::from_secs(2));
+        assert!(overlay.active_drag.is_some());
+
+        overlay.step(
+            0.05,
+            t0 + MAX_ACTIVE_DRAG_DURATION + Duration::from_millis(10),
+        );
+        assert!(overlay.active_drag.is_none());
+        assert!(!overlay.is_animating());
     }
 }

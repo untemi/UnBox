@@ -373,7 +373,8 @@ pub fn list_tools() -> Vec<Value> {
                                 "repeat": {
                                     "oneOf": [
                                         { "type": "integer", "minimum": 0, "maximum": 500 },
-                                        { "type": "array" }
+                                        { "type": "array" },
+                                        { "type": "string", "description": "Variable placeholder (e.g. '${count}' or '${items}')." }
                                     ],
                                     "description": "Repeat nested steps N times (${index}) or per item (object keys or ${item} + ${index}); omit tool/args on repeat blocks."
                                 },

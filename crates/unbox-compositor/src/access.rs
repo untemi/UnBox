@@ -126,6 +126,8 @@ const BLOCKED_SYSTEM_PATHS: &[&str] = &[
     "/dev",
     "/boot",
     "/root",
+    "/run",
+    "/tmp/.X11-unix",
 ];
 
 /// Reserved sandbox target prefixes that runtime mounts cannot overwrite.
@@ -205,7 +207,11 @@ fn check_not_sensitive(
     host_home: &Path,
     session_paths: &SessionPaths,
 ) -> Result<()> {
-    if canonical_source == Path::new("/") || host_home.starts_with(canonical_source) {
+    let canon_home = fs::canonicalize(host_home).unwrap_or_else(|_| host_home.to_path_buf());
+    if canonical_source == Path::new("/")
+        || host_home.starts_with(canonical_source)
+        || canon_home.starts_with(canonical_source)
+    {
         return Err(Error::InvalidArgument(format!(
             "refusing to expose '{}' (must request a specific subdirectory, never '/' or entire $HOME)",
             canonical_source.display()
@@ -219,11 +225,23 @@ fn check_not_sensitive(
                 canonical_source.display()
             )));
         }
+        if let Ok(canon_blocked) = fs::canonicalize(blocked)
+            && paths_overlap(canonical_source, &canon_blocked)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "refusing access to sensitive system path '{}'",
+                canonical_source.display()
+            )));
+        }
     }
     for rel in BLOCKED_HOME_REL {
         let blocked = host_home.join(rel);
-        // Check both literal path and canonical path (if it exists on host).
-        if paths_overlap(canonical_source, &blocked) {
+        let canon_home_blocked = canon_home.join(rel);
+        // Check literal home path, canonical home path (handles e.g. /home -> /var/home
+        // even when the sensitive subdir does not exist yet), and canonicalized target.
+        if paths_overlap(canonical_source, &blocked)
+            || paths_overlap(canonical_source, &canon_home_blocked)
+        {
             return Err(Error::InvalidArgument(format!(
                 "refusing access to sensitive credential path '~/{rel}'"
             )));
@@ -247,15 +265,28 @@ fn check_not_sensitive(
     Ok(())
 }
 
+fn expand_tilde_with_home(raw: &str, host_home: &Path) -> Result<PathBuf> {
+    if raw.is_empty() {
+        return Err(Error::InvalidArgument("path cannot be empty".into()));
+    }
+    if raw == "~" {
+        return Ok(host_home.to_path_buf());
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return Ok(host_home.join(rest));
+    }
+    Ok(PathBuf::from(raw))
+}
+
 /// Validate a host file requested for `type {text_file: ...}`:
-/// expands `~`, rejects traversal/non-regular/oversized files, and blocks
-/// sensitive credential/system paths (while allowing `<base>/in`).
+/// expands `~` against `host_home`, rejects traversal/non-regular/oversized
+/// files, and blocks sensitive credential/system paths (while allowing `<base>/in`).
 pub fn validate_type_file_path(
     raw: &str,
     host_home: &Path,
     session_paths: &SessionPaths,
 ) -> Result<PathBuf> {
-    let expanded = unbox_core::config::expand_tilde(raw.trim())?;
+    let expanded = expand_tilde_with_home(raw.trim(), host_home)?;
     validate_mount_path(&expanded)?;
     let canon = fs::canonicalize(&expanded).map_err(|err| {
         Error::InvalidArgument(format!(
@@ -345,21 +376,27 @@ pub fn validate_requested_mounts(
             canonical_source.clone()
         } else {
             validate_mount_path(&raw.target)?;
-            if raw.target == host_home || host_home.starts_with(&raw.target) {
-                return Err(Error::InvalidArgument(
-                    "mount target cannot overwrite '/' or entire $HOME".into(),
-                ));
-            }
-            for prefix in RESERVED_TARGET_PREFIXES {
-                if raw.target.starts_with(Path::new(prefix)) {
-                    return Err(Error::InvalidArgument(format!(
-                        "mount target '{}' cannot overlap reserved sandbox path '{prefix}'",
-                        raw.target.display()
-                    )));
-                }
-            }
             raw.target.clone()
         };
+
+        let canon_home = fs::canonicalize(host_home).unwrap_or_else(|_| host_home.to_path_buf());
+        if target == host_home
+            || host_home.starts_with(&target)
+            || target == canon_home
+            || canon_home.starts_with(&target)
+        {
+            return Err(Error::InvalidArgument(
+                "mount target cannot overwrite '/' or entire $HOME".into(),
+            ));
+        }
+        for prefix in RESERVED_TARGET_PREFIXES {
+            if target.starts_with(Path::new(prefix)) {
+                return Err(Error::InvalidArgument(format!(
+                    "mount target '{}' cannot overlap reserved sandbox path '{prefix}'",
+                    target.display()
+                )));
+            }
+        }
 
         let spec = MountSpec {
             source: canonical_source,
@@ -381,8 +418,41 @@ pub fn validate_requested_mounts(
     Ok(out)
 }
 
+/// Validate runtime mount requests against both host security boundaries and
+/// the current session policy, rejecting any mount whose source sits inside an
+/// already-granted `--rw` mount (which a sandboxed process could swap for a
+/// symlink to a sensitive path before the next `exec`).
+pub fn validate_requested_mounts_for_policy(
+    host_home: &Path,
+    session_paths: &SessionPaths,
+    current_policy: &SandboxPolicy,
+    requested: &[MountSpec],
+) -> Result<Vec<MountSpec>> {
+    let validated = validate_requested_mounts(host_home, session_paths, requested)?;
+    for spec in &validated {
+        for cur in &current_policy.mounts {
+            if cur.mode != MountMode::Rw {
+                continue;
+            }
+            let cur_canon = fs::canonicalize(&cur.source).unwrap_or_else(|_| cur.source.clone());
+            if spec.source != cur_canon && spec.source.starts_with(&cur_canon) {
+                return Err(Error::InvalidArgument(format!(
+                    "refusing runtime mount '{}' inside existing read-write mount '{}'",
+                    spec.source.display(),
+                    cur_canon.display()
+                )));
+            }
+        }
+    }
+    Ok(validated)
+}
+
 /// Filter a validated request down to only capabilities not already granted by
 /// `current_policy`.
+///
+/// Also filters out any runtime mount whose `source` lies strictly inside an
+/// existing `--rw` mount so a sandboxed process cannot get a writable subpath
+/// approved and later swap it for a symlink to a blocked host path.
 pub fn filter_new_capabilities(
     current_policy: &SandboxPolicy,
     requested_net: bool,
@@ -393,9 +463,15 @@ pub fn filter_new_capabilities(
         .into_iter()
         .filter(|req| {
             !current_policy.mounts.iter().any(|cur| {
-                cur.source == req.source
+                let cur_canon =
+                    fs::canonicalize(&cur.source).unwrap_or_else(|_| cur.source.clone());
+                let exact_covered = cur_canon == req.source
                     && cur.target == req.target
-                    && mode_rank(cur.mode) >= mode_rank(req.mode)
+                    && mode_rank(cur.mode) >= mode_rank(req.mode);
+                let inside_existing_rw = cur.mode == MountMode::Rw
+                    && req.source != cur_canon
+                    && req.source.starts_with(&cur_canon);
+                exact_covered || inside_existing_rw
             })
         })
         .collect();
@@ -682,6 +758,96 @@ mod tests {
             &[fake_home.join("secrets")]
         ));
 
+        // `~/` in validate_type_file_path must expand against the passed `host_home`.
+        let via_tilde = validate_type_file_path("~/secrets/pass.txt", &fake_home, &paths).unwrap();
+        assert_eq!(via_tilde, canon_allowed);
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocks_run_x11_reserved_default_targets_symlinked_home_and_rw_subpaths() {
+        let root = temp_test_dir("unbox-access-hardening");
+        let var_home = root.join("var_home/alice");
+        let symlink_home = root.join("home_link");
+        let config_dir = var_home.join(".config");
+        let rw_work = var_home.join("work");
+        let rw_sub = rw_work.join("sub");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&rw_sub).unwrap();
+        std::os::unix::fs::symlink(&var_home, &symlink_home).unwrap();
+
+        let base = root.join("session");
+        let paths = SessionPaths::for_session(&base, "s-hard");
+        fs::create_dir_all(&paths.work).unwrap();
+
+        // /run and /etc/hosts (even when target == source) must be rejected.
+        if Path::new("/run").exists() {
+            assert!(
+                validate_requested_mounts(
+                    &symlink_home,
+                    &paths,
+                    &[MountSpec::new("/run", MountMode::Ro).unwrap()]
+                )
+                .is_err()
+            );
+        }
+        if Path::new("/etc/hosts").exists() {
+            assert!(
+                validate_requested_mounts(
+                    &symlink_home,
+                    &paths,
+                    &[MountSpec::new("/etc/hosts", MountMode::Ro).unwrap()]
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            check_not_sensitive(Path::new("/tmp/.X11-unix/X0"), &symlink_home, &paths).is_err()
+        );
+
+        // Symlinked $HOME: requesting the canonical entire $HOME or ~/.config (which
+        // overlaps non-existent ~/.config/gcloud) must be blocked.
+        assert!(
+            validate_requested_mounts(
+                &symlink_home,
+                &paths,
+                &[MountSpec::new(&var_home, MountMode::Ro).unwrap()]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_requested_mounts(
+                &symlink_home,
+                &paths,
+                &[MountSpec::new(&config_dir, MountMode::Ro).unwrap()]
+            )
+            .is_err()
+        );
+
+        // Requesting a subpath inside an existing --rw mount must be rejected by
+        // validate_requested_mounts_for_policy and filtered by filter_new_capabilities.
+        let mut policy = SandboxPolicy::default();
+        policy
+            .mounts
+            .push(MountSpec::new(&rw_work, MountMode::Rw).unwrap());
+        let sub_req = MountSpec::new(&rw_sub, MountMode::Ro)
+            .unwrap()
+            .with_target(var_home.join("other"))
+            .unwrap();
+        assert!(
+            validate_requested_mounts_for_policy(
+                &symlink_home,
+                &paths,
+                &policy,
+                std::slice::from_ref(&sub_req)
+            )
+            .is_err()
+        );
+        let validated_sub = validate_requested_mounts(&symlink_home, &paths, &[sub_req]).unwrap();
+        let (_, filtered) = filter_new_capabilities(&policy, false, validated_sub);
+        assert!(filtered.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -80,22 +80,20 @@ impl SkydiveCamera {
         if (self.src_w - w).abs() < 0.5 && (self.src_h - h).abs() < 0.5 {
             return;
         }
-        let rx = if self.src_w > 0.0 {
-            self.cx / self.src_w
-        } else {
-            0.5
-        };
-        let ry = if self.src_h > 0.0 {
-            self.cy / self.src_h
-        } else {
-            0.5
-        };
+        let old_w = self.src_w.max(1.0);
+        let old_h = self.src_h.max(1.0);
+        let rx = self.cx / old_w;
+        let ry = self.cy / old_h;
+        let trx = self.target_cx / old_w;
+        let try_ = self.target_cy / old_h;
         self.src_w = w;
         self.src_h = h;
-        self.cx = (rx * w).clamp(0.0, w);
-        self.cy = (ry * h).clamp(0.0, h);
-        self.target_cx = self.target_cx.clamp(0.0, w);
-        self.target_cy = self.target_cy.clamp(0.0, h);
+        let (tx, ty) = self.clamp_center(trx * w, try_ * h, self.target_zoom);
+        self.target_cx = tx;
+        self.target_cy = ty;
+        let (cx, cy) = self.clamp_center(rx * w, ry * h, self.zoom);
+        self.cx = cx;
+        self.cy = cy;
     }
 
     pub fn set_enabled(&mut self, enabled: bool, now: Instant) {
@@ -177,7 +175,8 @@ impl SkydiveCamera {
     pub fn step(&mut self, dt_secs: f32, now: Instant) {
         let dt = dt_secs.clamp(0.001, 0.05);
 
-        if !self.enabled || now.duration_since(self.last_activity) >= self.idle_pullback {
+        if !self.enabled || now.saturating_duration_since(self.last_activity) >= self.idle_pullback
+        {
             self.return_to_overview();
         } else if let Some(until) = self.swoop_until
             && now >= until
@@ -222,7 +221,7 @@ impl SkydiveCamera {
         }
         if self.enabled
             && self.zoom > 1.01
-            && now.duration_since(self.last_activity) < self.idle_pullback
+            && now.saturating_duration_since(self.last_activity) < self.idle_pullback
         {
             return true;
         }
@@ -311,5 +310,37 @@ mod tests {
             cam.current_zoom() > 2.0,
             "camera should dive back into target"
         );
+    }
+
+    #[test]
+    fn skydive_camera_set_desktop_size_clamps_target_and_settles() {
+        let t0 = Instant::now();
+        let mut cam = SkydiveCamera::new(1920, 1080, true);
+        cam.focus_point(1800.0, 950.0, 2.0, t0);
+        for i in 1..=60 {
+            cam.step(1.0 / 60.0, t0 + Duration::from_millis(i * 16));
+        }
+        cam.set_desktop_size(800, 600);
+        let half_w = 800.0 / (2.0 * cam.target_zoom);
+        let half_h = 600.0 / (2.0 * cam.target_zoom);
+        assert!(
+            cam.target_cx <= 800.0 - half_w + 0.01 && cam.target_cx >= half_w - 0.01,
+            "target_cx {} outside valid clamp bounds",
+            cam.target_cx
+        );
+        assert!(
+            cam.target_cy <= 600.0 - half_h + 0.01 && cam.target_cy >= half_h - 0.01,
+            "target_cy {} outside valid clamp bounds",
+            cam.target_cy
+        );
+        // Disable follow and confirm camera converges cleanly without pinning at edge.
+        cam.set_enabled(false, t0 + Duration::from_secs(1));
+        for i in 1..=90 {
+            cam.step(
+                1.0 / 60.0,
+                t0 + Duration::from_secs(1) + Duration::from_millis(i * 16),
+            );
+        }
+        assert!(!cam.is_animating(t0 + Duration::from_secs(3)));
     }
 }

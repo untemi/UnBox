@@ -89,15 +89,20 @@ pub fn list_sessions(extra_base: Option<&Path>, as_json: bool) -> Result<()> {
 }
 
 /// Match a user-supplied `--session` selector against discovered sessions
-/// (1-based index, session_id prefix, display name, or base path substring).
+/// (1-based index, exact session_id, display name, session_id prefix, or base
+/// path substring). Returns `None` for empty selectors.
 pub fn select_session_index(sessions: &[RegisteredSession], selector: &str) -> Option<usize> {
-    if let Ok(idx_1) = selector.trim().parse::<usize>()
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(idx_1) = trimmed.parse::<usize>()
         && idx_1 >= 1
         && idx_1 <= sessions.len()
     {
         return Some(idx_1 - 1);
     }
-    let needle = selector.trim().to_ascii_lowercase();
+    let needle = trimmed.to_ascii_lowercase();
     sessions
         .iter()
         .position(|s| s.state.session_id.to_ascii_lowercase() == needle)
@@ -121,6 +126,75 @@ pub fn select_session_index(sessions: &[RegisteredSession], selector: &str) -> O
                     .contains(&needle)
             })
         })
+}
+
+/// Match a user-supplied selector uniquely (used by destructive commands such
+/// as `unbox stop <selector>`). Returns `Ok(None)` for empty or unmatched
+/// selectors and `Err` when multiple sessions match.
+pub fn select_session_unique(
+    sessions: &[RegisteredSession],
+    selector: &str,
+) -> Result<Option<usize>> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(idx_1) = trimmed.parse::<usize>()
+        && idx_1 >= 1
+        && idx_1 <= sessions.len()
+    {
+        return Ok(Some(idx_1 - 1));
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let pick_unique = |matches: Vec<usize>, kind: &str| -> Result<Option<usize>> {
+        match matches.as_slice() {
+            [] => Ok(None),
+            [only] => Ok(Some(*only)),
+            _ => bail!(
+                "ambiguous session selector '{trimmed}' matched {} sessions by {kind}; pass an exact session_id",
+                matches.len()
+            ),
+        }
+    };
+
+    if let Some(i) = sessions
+        .iter()
+        .position(|s| s.state.session_id.to_ascii_lowercase() == needle)
+    {
+        return Ok(Some(i));
+    }
+    let by_name: Vec<usize> = sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.state.display_name().to_ascii_lowercase() == needle)
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(i) = pick_unique(by_name, "name")? {
+        return Ok(Some(i));
+    }
+    let by_prefix: Vec<usize> = sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.state.session_id.to_ascii_lowercase().starts_with(&needle))
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(i) = pick_unique(by_prefix, "id prefix")? {
+        return Ok(Some(i));
+    }
+    let by_base: Vec<usize> = sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.state
+                .paths
+                .base
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains(&needle)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    pick_unique(by_base, "base path")
 }
 
 pub fn run_watch(opts: WatchOptions) -> Result<()> {
@@ -177,5 +251,13 @@ mod tests {
         assert_eq!(select_session_index(&list, "s-2222"), Some(1));
         assert_eq!(select_session_index(&list, "agent-two"), Some(1));
         assert_eq!(select_session_index(&list, "missing"), None);
+        assert_eq!(select_session_index(&list, ""), None);
+        assert_eq!(select_session_index(&list, "   "), None);
+
+        assert_eq!(select_session_unique(&list, "").unwrap(), None);
+        assert_eq!(select_session_unique(&list, "   ").unwrap(), None);
+        assert_eq!(select_session_unique(&list, "s-2222").unwrap(), Some(1));
+        assert!(select_session_unique(&list, "s-").is_err());
+        assert!(select_session_unique(&list, "agent-").is_err());
     }
 }

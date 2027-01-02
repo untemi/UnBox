@@ -150,13 +150,43 @@ impl MountSpec {
         self
     }
 
-    /// Parse `PATH[:MODE]` (defaults to `cow` if mode omitted, or caller passes mode).
+    /// Parse `PATH[:MODE]` (defaults to `default_mode` if mode omitted).
     pub fn parse_cli(raw: &str, default_mode: MountMode) -> Result<Self> {
         let (path_str, mode) = match raw.rsplit_once(':') {
-            Some((p, m)) if matches!(m, "ro" | "read" | "cow" | "tmpfs" | "rw" | "write") => {
+            Some((p, m))
+                if matches!(
+                    m.to_ascii_lowercase().as_str(),
+                    "ro" | "read" | "cow" | "tmpfs" | "overlay" | "rw" | "write"
+                ) =>
+            {
                 (p, m.parse::<MountMode>()?)
             }
             _ => (raw, default_mode),
+        };
+        let expanded = expand_tilde(path_str)?;
+        Self::new(expanded, mode)
+    }
+
+    /// Parse `PATH[:MODE]` while rejecting an explicit `:MODE` suffix that
+    /// conflicts with `expected_mode`.
+    pub fn parse_cli_strict(raw: &str, expected_mode: MountMode) -> Result<Self> {
+        let (path_str, mode) = match raw.rsplit_once(':') {
+            Some((p, m))
+                if matches!(
+                    m.to_ascii_lowercase().as_str(),
+                    "ro" | "read" | "cow" | "tmpfs" | "overlay" | "rw" | "write"
+                ) =>
+            {
+                let parsed = m.parse::<MountMode>()?;
+                if parsed != expected_mode {
+                    return Err(Error::InvalidArgument(format!(
+                        "mount mode ':{m}' conflicts with --{} flag for '{raw}'",
+                        expected_mode.as_str()
+                    )));
+                }
+                (p, parsed)
+            }
+            _ => (raw, expected_mode),
         };
         let expanded = expand_tilde(path_str)?;
         Self::new(expanded, mode)
@@ -278,5 +308,22 @@ mod tests {
         let ok = MountSpec::new("/tmp/project", MountMode::Cow).unwrap();
         assert_eq!(ok.mode, MountMode::Cow);
         assert!(ok.guards);
+    }
+
+    #[test]
+    fn parse_cli_handles_overlay_and_case_and_strict_rejects_conflicts() {
+        let ov = MountSpec::parse_cli("/tmp/project:overlay", MountMode::Ro).unwrap();
+        assert_eq!(ov.mode, MountMode::Cow);
+        assert_eq!(ov.source, Path::new("/tmp/project"));
+
+        let upper = MountSpec::parse_cli("/tmp/project:RO", MountMode::Cow).unwrap();
+        assert_eq!(upper.mode, MountMode::Ro);
+
+        let strict_ok = MountSpec::parse_cli_strict("/tmp/project:RO", MountMode::Ro).unwrap();
+        assert_eq!(strict_ok.mode, MountMode::Ro);
+        assert!(MountSpec::parse_cli_strict("/tmp/project:rw", MountMode::Ro).is_err());
+        assert!(MountSpec::parse_cli_strict("/tmp/project:overlay", MountMode::Ro).is_err());
+        let strict_def = MountSpec::parse_cli_strict("/tmp/project", MountMode::Cow).unwrap();
+        assert_eq!(strict_def.mode, MountMode::Cow);
     }
 }

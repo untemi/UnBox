@@ -1,7 +1,9 @@
 //! Tool dispatch handlers bridging MCP JSON arguments to `unbox-compositor`.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -228,11 +230,11 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
             }
         },
         "start" => {
-            let fresh = args.get("fresh").and_then(Value::as_bool).unwrap_or(false);
-            let xwayland_override = args.get("xwayland").and_then(Value::as_bool);
+            let fresh = opt_bool(args, "fresh")?.unwrap_or(false);
+            let xwayland_override = opt_bool(args, "xwayland")?;
             let (width, height) = parse_session_dimensions(args, Some(ctx.default_resolution))?;
             let res = Resolution::new(width, height).map_err(|e| e.to_string())?;
-            let raw_name = args.get("name").and_then(Value::as_str);
+            let raw_name = opt_str(args, "name")?;
 
             match ctx.sessions.plan_start(selector, raw_name, fresh)? {
                 StartPlan::Attach {
@@ -421,15 +423,13 @@ fn build_exec_request(args: &Value) -> Result<DaemonRequest, String> {
             "grid",
         ],
     )?;
-    let command = args
-        .get("command")
-        .and_then(Value::as_str)
+    let command = opt_str(args, "command")?
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "invalid_args: command is required".to_string())?
         .to_string();
     let background = opt_bool(args, "background")?.unwrap_or(false);
     let timeout_ms = opt_u64_range(args, "timeout_ms", 100, 300_000)?.unwrap_or(30_000);
-    let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_string);
+    let cwd = opt_str(args, "cwd")?.map(str::to_string);
     let wait_window_ms = opt_u64_range(args, "wait_window_ms", 0, 15_000)?
         .unwrap_or(if background { 10_000 } else { 0 });
     let maximize = opt_bool(args, "maximize")?.unwrap_or(background);
@@ -485,15 +485,15 @@ fn build_windows_request(args: &Value) -> Result<DaemonRequest, String> {
         "maximize" => WindowOp::Maximize,
         other => return Err(format!("invalid_args: unknown windows action '{other}'")),
     };
-    let (window_id, query) = parse_window_selector(args.get("window"));
+    let (window_id, query) = parse_window_selector(args.get("window"))?;
     Ok(DaemonRequest::WindowAction {
         action,
         window_id,
         query,
         x: opt_i32(args, "x")?,
         y: opt_i32(args, "y")?,
-        width: opt_u32(args, "width")?,
-        height: opt_u32(args, "height")?,
+        width: opt_u32_range(args, "width", 1, u32::MAX)?,
+        height: opt_u32_range(args, "height", 1, u32::MAX)?,
     })
 }
 
@@ -579,18 +579,18 @@ fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
             "cursor",
         ],
     )?;
-    let (window_id, window_query) = parse_window_selector(args.get("window"));
+    let (window_id, window_query) = parse_window_selector(args.get("window"))?;
     let region = parse_region(args.get("region"))?;
     let regions = parse_regions(args.get("regions"))?;
     if !regions.is_empty() && (region.is_some() || window_id.is_some() || window_query.is_some()) {
         return Err("invalid_args: regions is mutually exclusive with region and window".into());
     }
     let find_color = parse_find_color(args.get("find_color"))?;
-    let save_path = match args.get("save_name").and_then(Value::as_str) {
+    let save_path = match opt_str(args, "save_name")? {
         Some(raw) => Some(safe_filename(Some(raw))?.to_string()),
         None => None,
     };
-    let format = match args.get("format").and_then(Value::as_str) {
+    let format = match opt_str(args, "format")? {
         Some("png") => ImageFormat::Png,
         Some("jpeg" | "jpg") => ImageFormat::Jpeg,
         Some(other) => return Err(format!("invalid_args: unknown format '{other}'")),
@@ -610,15 +610,9 @@ fn build_screenshot_request(args: &Value) -> Result<DaemonRequest, String> {
     let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
     let mark = parse_mark(args.get("mark"))?;
     let sample = parse_sample_points(args.get("sample"))?;
-    let no_image = args
-        .get("no_image")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let if_changed = args
-        .get("if_changed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let cursor = args.get("cursor").and_then(Value::as_bool).unwrap_or(true);
+    let no_image = opt_bool(args, "no_image")?.unwrap_or(false);
+    let if_changed = opt_bool(args, "if_changed")?.unwrap_or(false);
+    let cursor = opt_bool(args, "cursor")?.unwrap_or(true);
 
     Ok(DaemonRequest::Screenshot {
         window_id,
@@ -696,19 +690,21 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         "up" => PointerOp::Up,
         other => return Err(format!("invalid_args: unknown click action '{other}'")),
     };
-    let (window_id, window_query) = parse_window_selector(args.get("window"));
-    let modifiers = args
-        .get("modifiers")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let (window_id, window_query) = parse_window_selector(args.get("window"))?;
+    let modifiers = match args.get("modifiers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    "invalid_args: modifiers must be an array of strings".to_string()
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("invalid_args: modifiers must be an array of strings".into()),
+    };
 
-    let (scroll_dx, scroll_dy) = if let Some(dir) = args.get("direction").and_then(Value::as_str) {
+    let (scroll_dx, scroll_dy) = if let Some(dir) = opt_str(args, "direction")? {
         let amt = opt_u64_range(args, "amount", 1, 50)?.unwrap_or(3) as i32;
         match dir {
             "up" => (0, -amt),
@@ -738,14 +734,8 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
     }
     let crop_pad = opt_u64_range(args, "crop_pad", 0, 200)?.unwrap_or(24) as u32;
     let grid = opt_u64_range(args, "grid", 0, 1000)?.unwrap_or(0) as u32;
-    let check_change = args
-        .get("check_change")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let expect_change = args
-        .get("expect_change")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let check_change = opt_bool(args, "check_change")?.unwrap_or(false);
+    let expect_change = opt_bool(args, "expect_change")?.unwrap_or(false);
     let min_change_pct = opt_f64_range(args, "min_change_pct", 0.0, 100.0)?;
     let settle_ms = opt_u64_range(args, "settle_ms", 20, 3000)?.unwrap_or(350);
     let wait_ms = opt_u64_range(args, "wait_ms", 0, 15_000)?.unwrap_or(0);
@@ -801,6 +791,15 @@ fn build_click_request(args: &Value) -> Result<DaemonRequest, String> {
         }
     } else if steps.is_some() {
         return Err("invalid_args: steps requires relative dx or dy".into());
+    }
+    if x.is_some() != y.is_some() {
+        return Err("invalid_args: x and y must both be provided when targeting a point".into());
+    }
+    if to_x.is_some() != to_y.is_some() {
+        return Err(
+            "invalid_args: to_x and to_y must both be provided when specifying a drag endpoint"
+                .into(),
+        );
     }
 
     Ok(DaemonRequest::Pointer {
@@ -873,7 +872,7 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
             "grid",
         ],
     )?;
-    let explicit_action = args.get("action").and_then(Value::as_str);
+    let explicit_action = opt_str(args, "action")?;
     let action = match explicit_action {
         Some("type") => KeyOp::Type,
         Some("key") => KeyOp::Tap,
@@ -883,16 +882,16 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
         Some("release") => KeyOp::ReleaseAll,
         Some(other) => return Err(format!("invalid_args: unknown type action '{other}'")),
         None => {
-            if args.get("combo").is_some() {
+            if has_non_null(args, "combo") {
                 KeyOp::Hotkey
-            } else if args.get("key").is_some() {
+            } else if has_non_null(args, "key") {
                 KeyOp::Tap
             } else {
                 KeyOp::Type
             }
         }
     };
-    let method = match args.get("method").and_then(Value::as_str) {
+    let method = match opt_str(args, "method")? {
         None => None,
         Some(m @ ("auto" | "keys" | "paste")) => Some(m.to_string()),
         Some(other) => {
@@ -927,11 +926,8 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
         }
         InputPace::Slow => 100,
     };
-    let text = args.get("text").and_then(Value::as_str).map(str::to_string);
-    let text_file = args
-        .get("text_file")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let text = opt_str(args, "text")?.map(str::to_string);
+    let text_file = opt_str(args, "text_file")?.map(str::to_string);
     if text.is_some() && text_file.is_some() {
         return Err("invalid_args: specify either text or text_file, not both".into());
     }
@@ -941,7 +937,7 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
     if hold_ms.is_some() && action != KeyOp::Tap {
         return Err("invalid_args: hold_ms is only supported with action='key'".into());
     }
-    let (window_id, window_query) = parse_window_selector(args.get("window"));
+    let (window_id, window_query) = parse_window_selector(args.get("window"))?;
     let focus_click = parse_focus_click(args.get("focus_click"))?;
     if focus_click > 0 && x.is_none() {
         return Err("invalid_args: focus_click requires x and y".into());
@@ -951,14 +947,8 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
     if (clear || submit) && action != KeyOp::Type {
         return Err("invalid_args: clear and submit are only supported with action='type'".into());
     }
-    let check_change = args
-        .get("check_change")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let expect_change = args
-        .get("expect_change")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let check_change = opt_bool(args, "check_change")?.unwrap_or(false);
+    let expect_change = opt_bool(args, "expect_change")?.unwrap_or(false);
     let min_change_pct = opt_f64_range(args, "min_change_pct", 0.0, 100.0)?;
     let settle_ms = opt_u64_range(args, "settle_ms", 20, 3000)?.unwrap_or(350);
     let wait_ms = opt_u64_range(args, "wait_ms", 0, 15_000)?.unwrap_or(0);
@@ -967,11 +957,8 @@ fn build_type_request(args: &Value) -> Result<DaemonRequest, String> {
         action,
         text,
         text_file,
-        key: args.get("key").and_then(Value::as_str).map(str::to_string),
-        combo: args
-            .get("combo")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        key: opt_str(args, "key")?.map(str::to_string),
+        combo: opt_str(args, "combo")?.map(str::to_string),
         x,
         y,
         window_id,
@@ -1029,7 +1016,7 @@ fn build_wait_request(args: &Value) -> Result<DaemonRequest, String> {
         "change" => WaitKind::Change,
         other => return Err(format!("invalid_args: unknown wait kind '{other}'")),
     };
-    let (window_id, window_query) = parse_window_selector(args.get("window"));
+    let (window_id, window_query) = parse_window_selector(args.get("window"))?;
     let region = parse_region(args.get("region"))?;
     let after = parse_after(args.get("after"))?;
     if after == AfterAction::RegionCrop && region.is_none() {
@@ -1092,18 +1079,17 @@ fn build_assert_request(args: &Value) -> Result<DaemonRequest, String> {
         "invalid_args: assert requires kind (pixel_equals, window_exists, or file_exists)"
             .to_string()
     })?;
-    let negate = args.get("negate").and_then(Value::as_bool).unwrap_or(false);
+    let negate = opt_bool(args, "negate")?.unwrap_or(false);
     let spec = match kind {
         "pixel_equals" => {
             let x = opt_i32(args, "x")?
                 .ok_or_else(|| "invalid_args: pixel_equals requires x".to_string())?;
             let y = opt_i32(args, "y")?
                 .ok_or_else(|| "invalid_args: pixel_equals requires y".to_string())?;
-            let hex = args
-                .get("hex")
-                .and_then(Value::as_str)
+            let hex = opt_str(args, "hex")?
                 .ok_or_else(|| "invalid_args: pixel_equals requires hex (#RRGGBB)".to_string())?
                 .to_string();
+            unbox_compositor::capture::parse_hex_rgb(&hex).map_err(|e| e.to_string())?;
             let tolerance = opt_u64_range(args, "tolerance", 0, 255)?.unwrap_or(0) as u8;
             AssertSpec::PixelEquals {
                 x,
@@ -1114,7 +1100,7 @@ fn build_assert_request(args: &Value) -> Result<DaemonRequest, String> {
             }
         }
         "window_exists" => {
-            let (window_id, query) = parse_window_selector(args.get("window"));
+            let (window_id, query) = parse_window_selector(args.get("window"))?;
             AssertSpec::WindowExists {
                 window_id,
                 query,
@@ -1122,11 +1108,11 @@ fn build_assert_request(args: &Value) -> Result<DaemonRequest, String> {
             }
         }
         "file_exists" => {
-            let name = safe_filename(args.get("name").and_then(Value::as_str))?.to_string();
-            let raw_dir = args
-                .get("dir")
-                .or_else(|| args.get("area"))
-                .and_then(Value::as_str);
+            let name = safe_filename(opt_str(args, "name")?)?.to_string();
+            let raw_dir = match opt_str(args, "dir")? {
+                Some(d) => Some(d),
+                None => opt_str(args, "area")?,
+            };
             let dir = match raw_dir {
                 None => None,
                 Some(d @ ("out" | "in" | "shots")) => Some(d.to_string()),
@@ -1206,23 +1192,19 @@ fn build_clipboard_request(
             "encoding",
         ],
     )?;
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "invalid_args: action is required".to_string())?;
+    let action =
+        opt_str(args, "action")?.ok_or_else(|| "invalid_args: action is required".to_string())?;
     match action {
         "read" => {
-            let mime = args
-                .get("mime")
-                .and_then(Value::as_str)
+            let mime = opt_str(args, "mime")?
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let save_name = match args.get("save_name").and_then(Value::as_str) {
+            let save_name = match opt_str(args, "save_name")? {
                 Some(raw) => Some(safe_filename(Some(raw))?.to_string()),
                 None => None,
             };
-            let encoding = match args.get("encoding").and_then(Value::as_str) {
+            let encoding = match opt_str(args, "encoding")? {
                 None => None,
                 Some(e @ ("auto" | "utf8" | "base64")) => Some(e.to_string()),
                 Some(other) => {
@@ -1241,15 +1223,14 @@ fn build_clipboard_request(
         "clear" => Ok(DaemonRequest::ClipboardClear),
         "write" => {
             let mut entries: Vec<ClipboardEntry> = Vec::new();
-            let custom_mime = args
-                .get("mime")
-                .and_then(Value::as_str)
+            let mut total_bytes: usize = 0;
+            let custom_mime = opt_str(args, "mime")?
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let text_val = args.get("text").and_then(Value::as_str);
-            let html_val = args.get("html").and_then(Value::as_str);
-            let b64_val = args.get("base64").and_then(Value::as_str);
-            let file_val = args.get("file").and_then(Value::as_str);
+            let text_val = opt_str(args, "text")?;
+            let html_val = opt_str(args, "html")?;
+            let b64_val = opt_str(args, "base64")?;
+            let file_val = opt_str(args, "file")?;
 
             if text_val.is_none() && html_val.is_none() && b64_val.is_none() && file_val.is_none() {
                 return Err(
@@ -1263,9 +1244,10 @@ fn build_clipboard_request(
             }
 
             if let Some(html) = html_val {
-                if html.len() > MAX_FILE_BYTES {
+                total_bytes = total_bytes.saturating_add(html.len());
+                if total_bytes > MAX_FILE_BYTES {
                     return Err(format!(
-                        "invalid_args: clipboard html exceeds {MAX_FILE_BYTES} bytes"
+                        "invalid_args: clipboard payload exceeds {MAX_FILE_BYTES} bytes"
                     ));
                 }
                 entries.push(ClipboardEntry {
@@ -1277,7 +1259,8 @@ fn build_clipboard_request(
                 let raw = base64::engine::general_purpose::STANDARD
                     .decode(b64.trim())
                     .map_err(|err| format!("invalid_args: invalid base64: {err}"))?;
-                if raw.len() > MAX_FILE_BYTES {
+                total_bytes = total_bytes.saturating_add(raw.len());
+                if total_bytes > MAX_FILE_BYTES {
                     return Err(format!(
                         "invalid_args: clipboard payload exceeds {MAX_FILE_BYTES} bytes"
                     ));
@@ -1295,7 +1278,7 @@ fn build_clipboard_request(
                 let base = session_base.ok_or_else(|| {
                     "invalid_args: clipboard write file requires an active session".to_string()
                 })?;
-                let area = match args.get("dir").and_then(Value::as_str) {
+                let area = match opt_str(args, "dir")? {
                     None | Some("in") => "in",
                     Some("out") => "out",
                     Some("shots") => "shots",
@@ -1306,21 +1289,17 @@ fn build_clipboard_request(
                     }
                 };
                 let path = base.join(area).join(name);
-                let meta = fs::symlink_metadata(&path).map_err(|err| {
-                    format!("not_found: clipboard file '{name}' in {area}: {err}")
-                })?;
-                if meta.file_type().is_symlink() || !meta.is_file() {
+                let raw = read_file_nofollow(
+                    &path,
+                    MAX_FILE_BYTES,
+                    &format!("clipboard file '{name}' in {area}"),
+                )?;
+                total_bytes = total_bytes.saturating_add(raw.len());
+                if total_bytes > MAX_FILE_BYTES {
                     return Err(format!(
-                        "invalid_args: clipboard file '{name}' must be a regular file"
+                        "invalid_args: clipboard payload exceeds {MAX_FILE_BYTES} bytes"
                     ));
                 }
-                if meta.len() as usize > MAX_FILE_BYTES {
-                    return Err(format!(
-                        "invalid_args: clipboard file exceeds {MAX_FILE_BYTES} byte limit"
-                    ));
-                }
-                let raw = fs::read(&path)
-                    .map_err(|err| format!("io_error: read clipboard file '{name}': {err}"))?;
                 let mime = custom_mime
                     .unwrap_or_else(|| infer_mime_from_filename(name))
                     .to_string();
@@ -1331,9 +1310,10 @@ fn build_clipboard_request(
             }
 
             let text_only = if let Some(t) = text_val {
-                if t.len() > MAX_FILE_BYTES {
+                total_bytes = total_bytes.saturating_add(t.len());
+                if total_bytes > MAX_FILE_BYTES {
                     return Err(format!(
-                        "invalid_args: clipboard text exceeds {MAX_FILE_BYTES} bytes"
+                        "invalid_args: clipboard payload exceeds {MAX_FILE_BYTES} bytes"
                     ));
                 }
                 if let Some(m) = custom_mime
@@ -1374,6 +1354,123 @@ fn handle_clipboard(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolE
 const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_BATCH_STEPS: usize = 500;
 const MAX_REPEAT_DEPTH: usize = 4;
+const MAX_BATCH_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: i32 = 0o2000000;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(target_os = "linux")]
+const ELOOP: i32 = 40;
+
+fn read_file_nofollow(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    let file = opts.open(path).map_err(|err| {
+        #[cfg(target_os = "linux")]
+        if err.raw_os_error() == Some(ELOOP) {
+            return format!("invalid_args: {label} must not be a symlink");
+        }
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("not_found: {label} does not exist")
+        } else {
+            format!("io_error: open {label}: {err}")
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("io_error: stat {label}: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("invalid_args: {label} must be a regular file"));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "invalid_args: {label} exceeds {max_bytes} byte limit"
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("io_error: read {label}: {err}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "invalid_args: {label} exceeds {max_bytes} byte limit"
+        ));
+    }
+    Ok(buf)
+}
+
+fn write_file_nofollow(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if overwrite {
+        opts.create(true).truncate(false);
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    } else {
+        opts.create_new(true);
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(O_NOFOLLOW | O_CLOEXEC);
+    }
+    let mut file = opts.open(path).map_err(|err| {
+        #[cfg(target_os = "linux")]
+        if err.raw_os_error() == Some(ELOOP) {
+            return "invalid_args: target must not be a symlink".to_string();
+        }
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            "invalid_args: file already exists (pass overwrite: true)".to_string()
+        } else {
+            format!("io_error: {err}")
+        }
+    })?;
+    let meta = file.metadata().map_err(|e| format!("io_error: {e}"))?;
+    if !meta.is_file() {
+        return Err("invalid_args: target must be a regular file".into());
+    }
+    if overwrite {
+        file.set_len(0).map_err(|e| format!("io_error: {e}"))?;
+    }
+    file.write_all(bytes).map_err(|e| format!("io_error: {e}"))
+}
+
+fn estimate_json_bytes(val: &Value) -> usize {
+    match val {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(arr) => arr.iter().fold(2usize, |acc, v| {
+            acc.saturating_add(estimate_json_bytes(v) + 1)
+        }),
+        Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
+            acc.saturating_add(
+                k.len()
+                    .saturating_add(4)
+                    .saturating_add(estimate_json_bytes(v)),
+            )
+        }),
+    }
+}
+
+fn charge_batch_bytes(remaining: &mut usize, bytes: usize) -> Result<(), String> {
+    if bytes > *remaining {
+        return Err(format!(
+            "invalid_args: expanded batch payload exceeds max {MAX_BATCH_EXPANDED_BYTES} bytes"
+        ));
+    }
+    *remaining -= bytes;
+    Ok(())
+}
 
 fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     validate_allowed_keys(
@@ -1392,10 +1489,8 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
     let target = ctx.sessions.resolve(parse_session_selector(args))?;
     let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
     let state = session::load_live(&target.base).map_err(|e| e.to_string())?;
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "invalid_args: action is required".to_string())?;
+    let action =
+        opt_str(args, "action")?.ok_or_else(|| "invalid_args: action is required".to_string())?;
 
     match action {
         "list" => {
@@ -1406,8 +1501,8 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
                 let mut items: Vec<Value> = entries
                     .flatten()
                     .filter_map(|e| {
-                        let meta = e.metadata().ok()?;
-                        if !meta.is_file() {
+                        let meta = fs::symlink_metadata(e.path()).ok()?;
+                        if meta.file_type().is_symlink() || !meta.is_file() {
                             return None;
                         }
                         Some(json!({
@@ -1430,9 +1525,9 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
             })))
         }
         "put" => {
-            let name = safe_filename(args.get("name").and_then(Value::as_str))?;
-            let text = args.get("text").and_then(Value::as_str);
-            let b64 = args.get("base64").and_then(Value::as_str);
+            let name = safe_filename(opt_str(args, "name")?)?;
+            let text = opt_str(args, "text")?;
+            let b64 = opt_str(args, "base64")?;
             let bytes: Vec<u8> = match (text, b64) {
                 (Some(_), Some(_)) => {
                     return Err(
@@ -1458,15 +1553,9 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
                     decoded
                 }
             };
-            let overwrite = args
-                .get("overwrite")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let overwrite = opt_bool(args, "overwrite")?.unwrap_or(false);
             let dst = state.paths.input.join(name);
-            if dst.exists() && !overwrite {
-                return Err("invalid_args: file already exists (pass overwrite: true)".into());
-            }
-            fs::write(&dst, &bytes).map_err(|e| format!("io_error: {e}"))?;
+            write_file_nofollow(&dst, &bytes, overwrite)?;
             Ok(ToolOutput::ok(json!({
                 "ok": true,
                 "name": name,
@@ -1475,11 +1564,8 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
             })))
         }
         "get" => {
-            let name = safe_filename(args.get("name").and_then(Value::as_str))?;
-            let encoding = args
-                .get("encoding")
-                .and_then(Value::as_str)
-                .unwrap_or("auto");
+            let name = safe_filename(opt_str(args, "name")?)?;
+            let encoding = opt_str(args, "encoding")?.unwrap_or("auto");
             if !matches!(encoding, "auto" | "utf8" | "base64") {
                 return Err(format!(
                     "invalid_args: unknown encoding '{encoding}' (expected auto, utf8, or base64)"
@@ -1487,15 +1573,7 @@ fn handle_files(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
                 .into());
             }
             let src = state.paths.out.join(name);
-            let meta = fs::symlink_metadata(&src)
-                .map_err(|_| format!("not_found: /sandbox/out/{name} does not exist"))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err("invalid_args: target must be a regular file".into());
-            }
-            if meta.len() > MAX_FILE_BYTES as u64 {
-                return Err("invalid_args: file exceeds 10 MiB read limit".into());
-            }
-            let bytes = fs::read(&src).map_err(|e| format!("io_error: {e}"))?;
+            let bytes = read_file_nofollow(&src, MAX_FILE_BYTES, &format!("/sandbox/out/{name}"))?;
             let len = bytes.len();
             match encoding {
                 "base64" => {
@@ -1567,11 +1645,8 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
         .and_then(Value::as_array)
         .ok_or_else(|| "invalid_args: steps array is required".to_string())?;
     let step_delay_ms = opt_u64_range(args, "step_delay_ms", 0, 2000)?.unwrap_or(0);
-    let compact = args.get("compact").and_then(Value::as_bool).unwrap_or(true);
-    let continue_on_error = args
-        .get("continue_on_error")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let compact = opt_bool(args, "compact")?.unwrap_or(true);
+    let continue_on_error = opt_bool(args, "continue_on_error")?.unwrap_or(false);
     let after = parse_after(args.get("after"))?;
     if after == AfterAction::RegionCrop {
         return Err(
@@ -1606,7 +1681,8 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
     }
 
     let mut expanded = Vec::with_capacity(total_expanded);
-    expand_batch_steps(steps, &root_vars, 0, &mut expanded)?;
+    let mut byte_budget = MAX_BATCH_EXPANDED_BYTES;
+    expand_batch_steps(steps, &root_vars, 0, &mut expanded, &mut byte_budget)?;
     if expanded.is_empty() {
         return Err(
             format!("invalid_args: batch requires 1 to {MAX_BATCH_STEPS} expanded steps").into(),
@@ -1620,6 +1696,8 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
         .into());
     }
 
+    let resolved_target = ctx.sessions.resolve(parse_session_selector(args)).ok();
+    let session_base = resolved_target.as_ref().map(|t| t.base.as_path());
     let mut batch_steps = Vec::with_capacity(expanded.len());
 
     for (idx, step) in expanded.iter().enumerate() {
@@ -1653,7 +1731,7 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
             "windows" => build_windows_request(&step_args),
             "screenshot" => build_screenshot_request(&step_args),
             "exec" => build_exec_request(&step_args),
-            "clipboard" => build_clipboard_request(&step_args, None),
+            "clipboard" => build_clipboard_request(&step_args, session_base),
             "assert" => build_assert_request(&step_args),
             "batch" => Err(
                 "invalid_args: nested tool 'batch' is not supported; for loops, use a repeat block with repeat + steps and no tool/args"
@@ -1691,7 +1769,12 @@ fn handle_batch(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError
         after,
         grid,
     };
-    send_for_session(ctx, args, &req)
+    let target = match resolved_target {
+        Some(t) => t,
+        None => ctx.sessions.resolve(parse_session_selector(args))?,
+    };
+    let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+    send_daemon(&target.base, &req)
 }
 
 fn validate_batch_step_obj(idx: usize, obj: &serde_json::Map<String, Value>) -> Result<(), String> {
@@ -1769,7 +1852,8 @@ fn count_expanded_batch_steps(
             let sub_steps = obj.get("steps").and_then(Value::as_array).ok_or_else(|| {
                 format!("invalid_args: repeat block at step {idx} requires a steps array")
             })?;
-            let resolved_repeat = substitute_value(repeat_spec, vars);
+            let mut repeat_budget = MAX_BATCH_EXPANDED_BYTES;
+            let resolved_repeat = substitute_value(repeat_spec, vars, &mut repeat_budget)?;
             match resolved_repeat {
                 Value::Number(n) => {
                     let count = n.as_u64().ok_or_else(|| {
@@ -1849,6 +1933,7 @@ fn expand_batch_steps(
     vars: &BTreeMap<String, Value>,
     depth: usize,
     out: &mut Vec<Value>,
+    byte_budget: &mut usize,
 ) -> Result<(), String> {
     if depth > MAX_REPEAT_DEPTH {
         return Err(format!(
@@ -1864,13 +1949,14 @@ fn expand_batch_steps(
             let sub_steps = obj.get("steps").and_then(Value::as_array).ok_or_else(|| {
                 format!("invalid_args: repeat block at step {idx} requires a steps array")
             })?;
-            let resolved_repeat = substitute_value(repeat_spec, vars);
+            let mut repeat_budget = *byte_budget;
+            let resolved_repeat = substitute_value(repeat_spec, vars, &mut repeat_budget)?;
             match resolved_repeat {
                 Value::Number(n) => {
                     let count = n.as_u64().ok_or_else(|| {
                         format!("invalid_args: repeat count at step {idx} must be a non-negative integer")
                     })?;
-                    if count as usize > MAX_BATCH_STEPS {
+                    if count > MAX_BATCH_STEPS as u64 {
                         return Err(format!(
                             "invalid_args: repeat count {count} exceeds max {MAX_BATCH_STEPS} steps"
                         ));
@@ -1881,7 +1967,7 @@ fn expand_batch_steps(
                     for i in 0..count {
                         let mut scope = vars.clone();
                         scope.insert("index".to_string(), json!(i));
-                        expand_batch_steps(sub_steps, &scope, depth + 1, out)?;
+                        expand_batch_steps(sub_steps, &scope, depth + 1, out, byte_budget)?;
                         if out.len() > MAX_BATCH_STEPS {
                             return Err(format!(
                                 "invalid_args: batch exceeds max {MAX_BATCH_STEPS} expanded steps"
@@ -1912,7 +1998,7 @@ fn expand_batch_steps(
                                 scope.insert("item".to_string(), other);
                             }
                         }
-                        expand_batch_steps(sub_steps, &scope, depth + 1, out)?;
+                        expand_batch_steps(sub_steps, &scope, depth + 1, out, byte_budget)?;
                         if out.len() > MAX_BATCH_STEPS {
                             return Err(format!(
                                 "invalid_args: batch exceeds max {MAX_BATCH_STEPS} expanded steps"
@@ -1933,32 +2019,56 @@ fn expand_batch_steps(
                 ));
             }
             if vars.is_empty() {
+                charge_batch_bytes(byte_budget, estimate_json_bytes(raw_step))?;
                 out.push(raw_step.clone());
             } else {
-                out.push(substitute_value(raw_step, vars));
+                out.push(substitute_value(raw_step, vars, byte_budget)?);
             }
         }
     }
     Ok(())
 }
 
-fn substitute_value(val: &Value, vars: &BTreeMap<String, Value>) -> Value {
+fn substitute_value(
+    val: &Value,
+    vars: &BTreeMap<String, Value>,
+    remaining_bytes: &mut usize,
+) -> Result<Value, String> {
     if vars.is_empty() {
-        return val.clone();
+        charge_batch_bytes(remaining_bytes, estimate_json_bytes(val))?;
+        return Ok(val.clone());
     }
     match val {
-        Value::String(s) => substitute_string(s, vars),
-        Value::Array(arr) => Value::Array(arr.iter().map(|v| substitute_value(v, vars)).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| (k.clone(), substitute_value(v, vars)))
-                .collect(),
-        ),
-        other => other.clone(),
+        Value::String(s) => substitute_string(s, vars, remaining_bytes),
+        Value::Array(arr) => {
+            charge_batch_bytes(remaining_bytes, 2)?;
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                out.push(substitute_value(v, vars, remaining_bytes)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(map) => {
+            charge_batch_bytes(remaining_bytes, 2)?;
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                charge_batch_bytes(remaining_bytes, k.len().saturating_add(4))?;
+                out.insert(k.clone(), substitute_value(v, vars, remaining_bytes)?);
+            }
+            Ok(Value::Object(out))
+        }
+        other => {
+            charge_batch_bytes(remaining_bytes, estimate_json_bytes(other))?;
+            Ok(other.clone())
+        }
     }
 }
 
-fn substitute_string(s: &str, vars: &BTreeMap<String, Value>) -> Value {
+fn substitute_string(
+    s: &str,
+    vars: &BTreeMap<String, Value>,
+    remaining_bytes: &mut usize,
+) -> Result<Value, String> {
     // Exact "${var}" preserves native JSON types (integers, floats, booleans, arrays).
     if let Some(inner) = s.strip_prefix("${").and_then(|t| t.strip_suffix('}'))
         && !inner.is_empty()
@@ -1966,38 +2076,55 @@ fn substitute_string(s: &str, vars: &BTreeMap<String, Value>) -> Value {
         && !inner.contains('}')
         && let Some(found) = vars.get(inner)
     {
-        return found.clone();
+        charge_batch_bytes(remaining_bytes, estimate_json_bytes(found))?;
+        return Ok(found.clone());
     }
     if !s.contains("${") {
-        return Value::String(s.to_string());
+        charge_batch_bytes(remaining_bytes, s.len().saturating_add(2))?;
+        return Ok(Value::String(s.to_string()));
     }
-    let mut out = String::with_capacity(s.len());
+    charge_batch_bytes(remaining_bytes, 2)?;
+    let mut out = String::with_capacity(s.len().min(*remaining_bytes));
     let mut rest = s;
     while let Some(pos) = rest.find("${") {
-        out.push_str(&rest[..pos]);
+        let prefix = &rest[..pos];
+        charge_batch_bytes(remaining_bytes, prefix.len())?;
+        out.push_str(prefix);
         let after_open = &rest[pos + 2..];
         if let Some(end) = after_open.find('}') {
             let key = &after_open[..end];
             if let Some(found) = vars.get(key) {
                 match found {
-                    Value::String(vs) => out.push_str(vs),
+                    Value::String(vs) => {
+                        charge_batch_bytes(remaining_bytes, vs.len())?;
+                        out.push_str(vs);
+                    }
                     Value::Null => {}
-                    other => out.push_str(&other.to_string()),
+                    other => {
+                        let rendered = other.to_string();
+                        charge_batch_bytes(remaining_bytes, rendered.len())?;
+                        out.push_str(&rendered);
+                    }
                 }
             } else {
+                let raw_len = key.len().saturating_add(3);
+                charge_batch_bytes(remaining_bytes, raw_len)?;
                 out.push_str("${");
                 out.push_str(key);
                 out.push('}');
             }
             rest = &after_open[end + 1..];
         } else {
-            out.push_str(&rest[pos..]);
+            let tail = &rest[pos..];
+            charge_batch_bytes(remaining_bytes, tail.len())?;
+            out.push_str(tail);
             rest = "";
             break;
         }
     }
+    charge_batch_bytes(remaining_bytes, rest.len())?;
     out.push_str(rest);
-    Value::String(out)
+    Ok(Value::String(out))
 }
 
 fn build_request_access(args: &Value) -> Result<DaemonRequest, String> {
@@ -2010,9 +2137,11 @@ fn build_request_access(args: &Value) -> Result<DaemonRequest, String> {
             "invalid_args: reason is required to explain why access is needed".to_string()
         })?
         .to_string();
-    let net = args.get("net").and_then(Value::as_bool).unwrap_or(false);
+    let net = opt_bool(args, "net")?.unwrap_or(false);
     let mut mounts = Vec::new();
-    if let Some(raw_mounts) = args.get("mounts") {
+    if let Some(raw_mounts) = args.get("mounts")
+        && !raw_mounts.is_null()
+    {
         let arr = raw_mounts.as_array().ok_or_else(|| {
             "invalid_args: mounts must be an array of {source, mode, target?}".to_string()
         })?;
@@ -2023,12 +2152,19 @@ fn build_request_access(args: &Value) -> Result<DaemonRequest, String> {
             let obj = item.as_object().ok_or_else(|| {
                 format!("invalid_args: mounts[{idx}] must be an object with source and mode")
             })?;
-            let raw_src = obj
-                .get("source")
-                .or_else(|| obj.get("path"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("invalid_args: mounts[{idx}].source is required"))?;
-            let mode_str = obj.get("mode").and_then(Value::as_str).unwrap_or("cow");
+            for k in obj.keys() {
+                if !matches!(k.as_str(), "source" | "path" | "mode" | "target") {
+                    return Err(format!(
+                        "invalid_args: unknown key '{k}' in mounts[{idx}] (expected source, mode, target)"
+                    ));
+                }
+            }
+            let raw_src = match opt_str(item, "source")? {
+                Some(s) => Some(s),
+                None => opt_str(item, "path")?,
+            }
+            .ok_or_else(|| format!("invalid_args: mounts[{idx}].source is required"))?;
+            let mode_str = opt_str(item, "mode")?.unwrap_or("cow");
             let mode: MountMode = mode_str
                 .parse()
                 .map_err(|e: unbox_core::Error| format!("invalid_args: mounts[{idx}]: {e}"))?;
@@ -2037,7 +2173,7 @@ fn build_request_access(args: &Value) -> Result<DaemonRequest, String> {
             let mut spec = MountSpec::new(src_path, mode)
                 .map_err(|e| format!("invalid_args: mounts[{idx}]: {e}"))?
                 .with_guards(true);
-            if let Some(raw_target) = obj.get("target").and_then(Value::as_str) {
+            if let Some(raw_target) = opt_str(item, "target")? {
                 let target_path = expand_tilde(raw_target)
                     .map_err(|e| format!("invalid_args: mounts[{idx}].target: {e}"))?;
                 spec = spec
@@ -2144,24 +2280,34 @@ fn parse_after(val: Option<&Value>) -> Result<AfterAction, String> {
     }
 }
 
-fn parse_window_selector(val: Option<&Value>) -> (Option<u64>, Option<String>) {
+fn parse_window_selector(val: Option<&Value>) -> Result<(Option<u64>, Option<String>), String> {
     match val {
-        Some(Value::Number(n)) => (n.as_u64(), None),
+        None | Some(Value::Null) => Ok((None, None)),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|id| (Some(id), None))
+            .ok_or_else(|| "invalid_args: window id must be a non-negative integer".to_string()),
         Some(Value::String(s)) => {
-            if let Ok(id) = s.trim().parse::<u64>() {
-                (Some(id), None)
-            } else if !s.trim().is_empty() {
-                (None, Some(s.trim().to_string()))
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok((None, None))
+            } else if let Ok(id) = trimmed.parse::<u64>() {
+                Ok((Some(id), None))
             } else {
-                (None, None)
+                Ok((None, Some(trimmed.to_string())))
             }
         }
-        _ => (None, None),
+        Some(_) => Err(
+            "invalid_args: window must be a non-negative integer id or title/app_id string".into(),
+        ),
     }
 }
 
 fn parse_region(val: Option<&Value>) -> Result<Option<Rect>, String> {
     let Some(v) = val else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
+    }
     let arr = v
         .as_array()
         .filter(|a| a.len() == 4)
@@ -2182,6 +2328,9 @@ fn parse_region(val: Option<&Value>) -> Result<Option<Rect>, String> {
 
 fn parse_mark(val: Option<&Value>) -> Result<Option<MarkSpec>, String> {
     let Some(v) = val else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
+    }
     if let Some(s) = v.as_str() {
         if s.eq_ignore_ascii_case("last") {
             return Ok(Some(MarkSpec::Last("last".to_string())));
@@ -2229,6 +2378,9 @@ fn parse_sample_points(val: Option<&Value>) -> Result<Vec<[i32; 2]>, String> {
     let Some(v) = val else {
         return Ok(Vec::new());
     };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
     let arr = v
         .as_array()
         .ok_or_else(|| "invalid_args: sample must be an array of [x, y] points".to_string())?;
@@ -2306,11 +2458,23 @@ fn parse_focus_click(val: Option<&Value>) -> Result<u32, String> {
         Some(Value::Bool(false)) => Ok(0),
         Some(Value::Bool(true)) => Ok(1),
         Some(v) => match v.as_u64() {
-            Some(n) if n <= 3 => Ok(n as u32),
+            Some(n) if (1..=3).contains(&n) => Ok(n as u32),
             _ => Err(
                 "invalid_args: focus_click must be a boolean or an integer between 1 and 3".into(),
             ),
         },
+    }
+}
+
+fn has_non_null(args: &Value, key: &str) -> bool {
+    args.get(key).is_some_and(|v| !v.is_null())
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("invalid_args: {key} must be a string")),
     }
 }
 
@@ -2330,6 +2494,18 @@ fn opt_u32(args: &Value, key: &str) -> Result<Option<u32>, String> {
             .and_then(|n| u32::try_from(n).ok())
             .map(Some)
             .ok_or_else(|| format!("invalid_args: {key} must be a non-negative integer")),
+    }
+}
+
+fn opt_u32_range(args: &Value, key: &str, min: u32, max: u32) -> Result<Option<u32>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+            _ => Err(format!(
+                "invalid_args: {key} must be an integer between {min} and {max}"
+            )),
+        },
     }
 }
 
@@ -2426,7 +2602,8 @@ mod tests {
         let mut vars = BTreeMap::new();
         vars.insert("pace".to_string(), json!("fast"));
         let mut expanded = Vec::new();
-        expand_batch_steps(&raw, &vars, 0, &mut expanded).unwrap();
+        let mut budget = MAX_BATCH_EXPANDED_BYTES;
+        expand_batch_steps(&raw, &vars, 0, &mut expanded, &mut budget).unwrap();
         assert_eq!(expanded.len(), 2);
         assert_eq!(expanded[0]["label"], json!("click-alpha-0"));
         assert_eq!(expanded[0]["args"]["x"], json!(100));
@@ -2962,11 +3139,13 @@ mod tests {
 
         // Misplaced tool parameters directly on a regular step.
         let mut out = Vec::new();
+        let mut budget = MAX_BATCH_EXPANDED_BYTES;
         let err = expand_batch_steps(
             &[json!({"tool": "click", "action": "click", "x": 100, "y": 200})],
             &vars,
             0,
             &mut out,
+            &mut budget,
         )
         .unwrap_err();
         assert!(err.starts_with("invalid_args:"), "got: {err}");
@@ -2983,14 +3162,20 @@ mod tests {
             &vars,
             0,
             &mut out,
+            &mut budget,
         )
         .unwrap_err();
         assert!(err_idx1.contains("step 1") && err_idx1.contains("command"));
 
         // Misplaced `steps` without `repeat` on a regular step.
-        let err_steps =
-            expand_batch_steps(&[json!({"tool": "wait", "steps": []})], &vars, 0, &mut out)
-                .unwrap_err();
+        let err_steps = expand_batch_steps(
+            &[json!({"tool": "wait", "steps": []})],
+            &vars,
+            0,
+            &mut out,
+            &mut budget,
+        )
+        .unwrap_err();
         assert!(err_steps.contains("step 0") && err_steps.contains("steps"));
 
         // Misplaced keys on a repeat step object itself.
@@ -3004,6 +3189,7 @@ mod tests {
             &vars,
             0,
             &mut out,
+            &mut budget,
         )
         .unwrap_err();
         assert!(err_repeat_top.starts_with("invalid_args:"));
@@ -3021,6 +3207,7 @@ mod tests {
                 &vars,
                 0,
                 &mut out,
+                &mut budget,
             )
             .unwrap_err();
             assert!(err_nested.starts_with("invalid_args:"));
@@ -3039,6 +3226,7 @@ mod tests {
             &vars,
             0,
             &mut out,
+            &mut budget,
         )
         .unwrap();
         assert_eq!(out.len(), 2);
@@ -3288,6 +3476,127 @@ mod tests {
             nested_err
                 .contains("for loops, use a repeat block with repeat + steps and no tool/args"),
             "got: {nested_err}"
+        );
+    }
+
+    #[test]
+    fn nofollow_helpers_reject_symlinks_and_dangling_targets() {
+        let dir =
+            std::env::temp_dir().join(format!("unbox-mcp-nofollow-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let real_file = dir.join("real.txt");
+        fs::write(&real_file, b"hello").unwrap();
+        let sym_file = dir.join("sym.txt");
+        std::os::unix::fs::symlink(&real_file, &sym_file).unwrap();
+        let dangling_target = dir.join("should-not-exist.txt");
+        let dangling_sym = dir.join("dangling.txt");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_sym).unwrap();
+
+        // Read rejects symlink.
+        let read_err = read_file_nofollow(&sym_file, 1024, "sym.txt").unwrap_err();
+        assert!(read_err.contains("symlink"), "got: {read_err}");
+        // Read succeeds on regular file.
+        assert_eq!(
+            read_file_nofollow(&real_file, 1024, "real.txt").unwrap(),
+            b"hello"
+        );
+        // Write rejects dangling symlink even when overwrite=false or true.
+        assert!(write_file_nofollow(&dangling_sym, b"bad", false).is_err());
+        assert!(!dangling_target.exists());
+        assert!(write_file_nofollow(&dangling_sym, b"bad", true).is_err());
+        assert!(!dangling_target.exists());
+        // Write rejects existing file when overwrite=false, succeeds when overwrite=true.
+        assert!(
+            write_file_nofollow(&real_file, b"new", false)
+                .unwrap_err()
+                .contains("already exists")
+        );
+        write_file_nofollow(&real_file, b"updated", true).unwrap();
+        assert_eq!(fs::read(&real_file).unwrap(), b"updated");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_expanded_byte_budget_blocks_var_amplification() {
+        let mut vars = BTreeMap::new();
+        vars.insert("big".to_string(), json!("A".repeat(64 * 1024)));
+        let steps = vec![json!({
+            "repeat": 300,
+            "steps": [{"tool": "type", "args": {"text": "${big}"}}]
+        })];
+        let mut out = Vec::new();
+        let mut budget = MAX_BATCH_EXPANDED_BYTES;
+        let err = expand_batch_steps(&steps, &vars, 0, &mut out, &mut budget).unwrap_err();
+        assert!(err.contains("exceeds max"), "got: {err}");
+    }
+
+    #[test]
+    fn strict_validation_catches_window_selector_hex_pairing_and_types() {
+        // Invalid window selectors fail instead of defaulting to focused window.
+        assert!(build_windows_request(&json!({"action": "close", "window": -1})).is_err());
+        assert!(build_windows_request(&json!({"action": "close", "window": 1.5})).is_err());
+        assert!(build_windows_request(&json!({"action": "close", "window": true})).is_err());
+        assert!(build_windows_request(&json!({"action": "resize", "width": 0})).is_err());
+        assert!(build_windows_request(&json!({"action": "resize", "height": 0})).is_err());
+
+        // assert pixel_equals validates hex in pre-flight.
+        assert!(
+            build_assert_request(&json!({"kind": "pixel_equals", "x": 1, "y": 2, "hex": "nope"}))
+                .is_err()
+        );
+        assert!(
+            build_assert_request(
+                &json!({"kind": "pixel_equals", "x": 1, "y": 2, "hex": "#FF00AA"})
+            )
+            .is_ok()
+        );
+
+        // click enforces x/y and to_x/to_y pairing.
+        assert!(build_click_request(&json!({"x": 10})).is_err());
+        assert!(build_click_request(&json!({"to_x": 10})).is_err());
+        assert!(build_click_request(&json!({"modifiers": ["ctrl", 42]})).is_err());
+
+        // type focus_click rejects 0, explicit null combo/key does not override implicit type.
+        assert!(
+            build_type_request(&json!({"text": "hi", "x": 10, "y": 10, "focus_click": 0})).is_err()
+        );
+        match build_type_request(&json!({"text": "hi", "combo": null, "key": null})).unwrap() {
+            DaemonRequest::Keyboard { action, .. } => assert_eq!(action, KeyOp::Type),
+            other => panic!("expected Keyboard Type, got {other:?}"),
+        }
+
+        // Strict bool/string checks reject wrong types.
+        assert!(build_screenshot_request(&json!({"no_image": "yes"})).is_err());
+        assert!(build_click_request(&json!({"check_change": 1})).is_err());
+        assert!(build_type_request(&json!({"expect_change": "true"})).is_err());
+        assert!(build_exec_request(&json!({"command": "true", "cwd": 123})).is_err());
+
+        // Null optional fields accepted consistently.
+        assert!(
+            build_screenshot_request(&json!({"region": null, "mark": null, "sample": null}))
+                .is_ok()
+        );
+        assert!(
+            build_request_access(&json!({"reason": "net", "net": true, "mounts": null})).is_ok()
+        );
+
+        // request_access rejects unknown keys inside mounts[i].
+        assert!(
+            build_request_access(&json!({
+                "reason": "test",
+                "mounts": [{"source": "/tmp/a", "bogus": true}]
+            }))
+            .is_err()
+        );
+
+        // Cumulative clipboard write size check rejects combined > 10 MiB.
+        let big = "a".repeat(6 * 1024 * 1024);
+        assert!(
+            build_clipboard_request(&json!({"action": "write", "html": big, "text": big}), None)
+                .is_err()
         );
     }
 }

@@ -216,11 +216,13 @@ fn describe_event(kind: &AgentEventKind) -> Option<(&'static str, [u8; 3], Strin
 }
 
 pub fn short_session_label(session_id: &str) -> String {
-    if session_id.len() <= 24 {
+    let char_count = session_id.chars().count();
+    if char_count <= 24 {
         session_id.to_string()
     } else {
-        let tail = &session_id[session_id.len() - 6..];
-        format!("{}..{tail}", &session_id[..16])
+        let head: String = session_id.chars().take(16).collect();
+        let tail: String = session_id.chars().skip(char_count - 6).collect();
+        format!("{head}..{tail}")
     }
 }
 
@@ -273,5 +275,25 @@ mod tests {
         assert!(entries[1].detail.contains("L x2 (420, 210)"));
         assert_eq!(entries[2].badge, "HOTKEY");
         assert_eq!(entries[2].detail, "ctrl+s");
+    }
+
+    #[test]
+    fn short_session_label_handles_multibyte_utf8_without_panicking() {
+        let short = "café-browser";
+        assert_eq!(short_session_label(short), short);
+
+        // 12 CJK chars = 36 bytes (> 24 bytes, <= 24 chars): kept intact.
+        let cjk_short = "日本語テストセッション名";
+        assert_eq!(short_session_label(cjk_short), cjk_short);
+
+        // 28 CJK chars (> 24 chars): truncated on char boundaries.
+        let cjk_long = "日本語テストセッション名前がとても長いテスト文字列ですよ";
+        let truncated = short_session_label(cjk_long);
+        assert!(truncated.contains(".."));
+        assert_eq!(truncated.chars().count(), 16 + 2 + 6);
+
+        let emoji_long = "🚀🔥✨🎯💡🧪📦🔒🚀🔥✨🎯💡🧪📦🔒🚀🔥✨🎯💡🧪📦🔒🚀🔥";
+        let emoji_trunc = short_session_label(emoji_long);
+        assert_eq!(emoji_trunc.chars().count(), 16 + 2 + 6);
     }
 }

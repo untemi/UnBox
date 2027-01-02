@@ -223,9 +223,16 @@ pub fn sample_rgba(
     height: u32,
     points: &[[i32; 2]],
 ) -> Result<Vec<SampleColor>> {
+    let total_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| Error::Protocol("framebuffer size mismatch".into()))?;
+    if rgba.len() < total_bytes {
+        return Err(Error::Protocol("framebuffer size mismatch".into()));
+    }
     let mut out = Vec::with_capacity(points.len());
     for &[x, y] in points {
-        if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+        if x < 0 || y < 0 || (x as u32) >= width || (y as u32) >= height {
             return Err(Error::InvalidArgument(format!(
                 "sample point [{x}, {y}] outside image {width}x{height}"
             )));
@@ -270,8 +277,29 @@ pub fn find_color_rgba(
 ) -> Result<ColorMatch> {
     let [tr, tg, tb] = parse_hex_rgb(raw_hex)?;
     let norm_hex = format!("#{tr:02X}{tg:02X}{tb:02X}");
-    let total_pixels = (width as usize).saturating_mul(height as usize);
-    if total_pixels == 0 || rgba.len() < total_pixels * 4 {
+    let Some(total_pixels) = (width as usize).checked_mul(height as usize) else {
+        return Ok(ColorMatch {
+            hex: norm_hex,
+            tolerance,
+            found: false,
+            count: 0,
+            pct: 0.0,
+            bbox: None,
+            centroid: None,
+        });
+    };
+    let Some(total_bytes) = total_pixels.checked_mul(4) else {
+        return Ok(ColorMatch {
+            hex: norm_hex,
+            tolerance,
+            found: false,
+            count: 0,
+            pct: 0.0,
+            bbox: None,
+            centroid: None,
+        });
+    };
+    if total_pixels == 0 || rgba.len() < total_bytes {
         return Ok(ColorMatch {
             hex: norm_hex,
             tolerance,
@@ -333,11 +361,11 @@ pub fn find_color_rgba(
     }
 
     let pct = ((count as f64 / total_pixels as f64) * 10_000.0).round() / 100.0;
-    let ox = origin[0].max(0) as u32;
-    let oy = origin[1].max(0) as u32;
-    let bbox = [ox + min_x, oy + min_y, max_x - min_x + 1, max_y - min_y + 1];
-    let cx = ox + (sum_x / count) as u32;
-    let cy = oy + (sum_y / count) as u32;
+    let bx = (i64::from(origin[0]) + i64::from(min_x)).clamp(0, i64::from(u32::MAX)) as u32;
+    let by = (i64::from(origin[1]) + i64::from(min_y)).clamp(0, i64::from(u32::MAX)) as u32;
+    let bbox = [bx, by, max_x - min_x + 1, max_y - min_y + 1];
+    let cx = (i64::from(origin[0]) + (sum_x / count) as i64).clamp(0, i64::from(u32::MAX)) as u32;
+    let cy = (i64::from(origin[1]) + (sum_y / count) as i64).clamp(0, i64::from(u32::MAX)) as u32;
 
     Ok(ColorMatch {
         hex: norm_hex,
@@ -354,6 +382,8 @@ pub fn find_color_rgba(
 pub const MAX_MULTI_REGIONS: usize = 8;
 /// Hard output pixel cap on a stitched contact sheet (prevents OOM).
 const MAX_CONTACT_SHEET_PIXELS: u64 = 3840 * 2160;
+/// Maximum allowed coordinate grid spacing in pixels.
+pub const MAX_GRID_STEP: u32 = 4096;
 
 /// Crop 1..=8 screen regions from a single RGBA framebuffer, draw optional
 /// screen-aligned coordinate grids on each tile, and stitch them into a single
@@ -384,34 +414,82 @@ pub fn process_regions_rgba(
             "quality must be between 1 and 100".into(),
         ));
     }
-    let src_img = RgbaImage::from_raw(src_width, src_height, rgba.to_vec())
-        .ok_or_else(|| Error::Protocol("framebuffer size mismatch".into()))?;
+    if grid > MAX_GRID_STEP {
+        return Err(Error::InvalidArgument(format!(
+            "grid step must be at most {MAX_GRID_STEP}"
+        )));
+    }
 
     const PAD: u32 = 8;
     const HEADER_H: u32 = 16;
     const MAX_ROW_W: u32 = 2048;
 
-    let mut tiles: Vec<(Rect, RgbaImage, String)> = Vec::with_capacity(regions.len());
+    // Validate all region bounds and compute contact-sheet layout + pixel cap
+    // BEFORE allocating or resizing any tile images to prevent OOM.
+    let mut scaled_dims: Vec<(u32, u32)> = Vec::with_capacity(regions.len());
+    let mut placements: Vec<(u32, u32)> = Vec::with_capacity(regions.len());
+    let mut cur_x = PAD;
+    let mut cur_y = PAD;
+    let mut row_h = 0u32;
+    let mut total_w = 0u32;
     for (idx, r) in regions.iter().enumerate() {
         if r.x < 0
             || r.y < 0
             || r.width == 0
             || r.height == 0
-            || r.x as u32 + r.width > src_width
-            || r.y as u32 + r.height > src_height
+            || (r.x as u32)
+                .checked_add(r.width)
+                .is_none_or(|end| end > src_width)
+            || (r.y as u32)
+                .checked_add(r.height)
+                .is_none_or(|end| end > src_height)
         {
             return Err(Error::InvalidArgument(format!(
                 "regions[{idx}] [{}, {}, {}, {}] outside image {src_width}x{src_height}",
                 r.x, r.y, r.width, r.height
             )));
         }
+        let (tw, th) = if (scale - 1.0).abs() > f32::EPSILON {
+            (
+                ((r.width as f32) * scale).round().max(1.0) as u32,
+                ((r.height as f32) * scale).round().max(1.0) as u32,
+            )
+        } else {
+            (r.width, r.height)
+        };
+        scaled_dims.push((tw, th));
+        let cell_w = tw.max(120);
+        let cell_h = HEADER_H.saturating_add(th);
+        if cur_x > PAD && cur_x.saturating_add(cell_w).saturating_add(PAD) > MAX_ROW_W {
+            cur_y = cur_y.saturating_add(row_h.saturating_add(PAD));
+            cur_x = PAD;
+            row_h = 0;
+        }
+        placements.push((cur_x, cur_y));
+        cur_x = cur_x.saturating_add(cell_w.saturating_add(PAD));
+        total_w = total_w.max(cur_x);
+        row_h = row_h.max(cell_h);
+    }
+    let total_h = cur_y.saturating_add(row_h.saturating_add(PAD));
+    if (total_w as u64).saturating_mul(total_h as u64) > MAX_CONTACT_SHEET_PIXELS {
+        return Err(Error::InvalidArgument(format!(
+            "combined regions canvas {total_w}x{total_h} exceeds 3840x2160 pixel limit; reduce scale or region sizes"
+        )));
+    }
+
+    let src_img = RgbaImage::from_raw(src_width, src_height, rgba.to_vec())
+        .ok_or_else(|| Error::Protocol("framebuffer size mismatch".into()))?;
+
+    let mut sheet = RgbaImage::from_pixel(total_w, total_h, Rgba([16, 20, 28, 255]));
+    let mut metas = Vec::with_capacity(regions.len());
+    for (idx, ((r, (nw, nh)), (px, py))) in
+        regions.iter().zip(scaled_dims).zip(placements).enumerate()
+    {
         let mut tile =
             image::imageops::crop_imm(&src_img, r.x as u32, r.y as u32, r.width, r.height)
                 .to_image();
         let tile_hash = format!("{:x}", Sha256::digest(tile.as_raw()))[..16].to_string();
         if (scale - 1.0).abs() > f32::EPSILON {
-            let nw = ((tile.width() as f32) * scale).round().max(1.0) as u32;
-            let nh = ((tile.height() as f32) * scale).round().max(1.0) as u32;
             tile = image::imageops::resize(&tile, nw, nh, FilterType::Triangle);
         }
         if grid > 0 {
@@ -425,38 +503,6 @@ pub fn process_regions_rgba(
                 scale,
             );
         }
-        tiles.push((*r, tile, tile_hash));
-    }
-
-    // Lay out tiles into wrapped rows (max width MAX_ROW_W unless a single tile is wider).
-    let mut placements: Vec<(u32, u32)> = Vec::with_capacity(tiles.len());
-    let mut cur_x = PAD;
-    let mut cur_y = PAD;
-    let mut row_h = 0u32;
-    let mut total_w = 0u32;
-    for (_, tile, _) in &tiles {
-        let cell_w = tile.width().max(120);
-        let cell_h = HEADER_H + tile.height();
-        if cur_x > PAD && cur_x + cell_w + PAD > MAX_ROW_W {
-            cur_y = cur_y.saturating_add(row_h + PAD);
-            cur_x = PAD;
-            row_h = 0;
-        }
-        placements.push((cur_x, cur_y));
-        cur_x = cur_x.saturating_add(cell_w + PAD);
-        total_w = total_w.max(cur_x);
-        row_h = row_h.max(cell_h);
-    }
-    let total_h = cur_y.saturating_add(row_h + PAD);
-    if (total_w as u64).saturating_mul(total_h as u64) > MAX_CONTACT_SHEET_PIXELS {
-        return Err(Error::InvalidArgument(format!(
-            "combined regions canvas {total_w}x{total_h} exceeds 3840x2160 pixel limit; reduce scale or region sizes"
-        )));
-    }
-
-    let mut sheet = RgbaImage::from_pixel(total_w, total_h, Rgba([16, 20, 28, 255]));
-    let mut metas = Vec::with_capacity(tiles.len());
-    for (idx, ((r, tile, tile_hash), (px, py))) in tiles.into_iter().zip(placements).enumerate() {
         let label = format!("{idx}:{},{} {}x{}", r.x, r.y, r.width, r.height);
         draw_label(
             &mut sheet,
@@ -534,12 +580,17 @@ pub fn process_rgba(
             "quality must be between 1 and 100".into(),
         ));
     }
+    if grid > MAX_GRID_STEP {
+        return Err(Error::InvalidArgument(format!(
+            "grid step must be at most {MAX_GRID_STEP}"
+        )));
+    }
 
     let mut img = RgbaImage::from_raw(src_width, src_height, rgba)
         .ok_or_else(|| Error::Protocol("framebuffer size mismatch".into()))?;
 
     if let Some([mx, my]) = mark
-        && (mx < 0 || my < 0 || mx >= src_width as i32 || my >= src_height as i32)
+        && (mx < 0 || my < 0 || (mx as u32) >= src_width || (my as u32) >= src_height)
     {
         return Err(Error::InvalidArgument(format!(
             "mark [{mx}, {my}] outside image {src_width}x{src_height}"
@@ -551,8 +602,12 @@ pub fn process_rgba(
             || r.y < 0
             || r.width == 0
             || r.height == 0
-            || r.x as u32 + r.width > src_width
-            || r.y as u32 + r.height > src_height
+            || (r.x as u32)
+                .checked_add(r.width)
+                .is_none_or(|end| end > src_width)
+            || (r.y as u32)
+                .checked_add(r.height)
+                .is_none_or(|end| end > src_height)
         {
             return Err(Error::InvalidArgument(format!(
                 "region [{}, {}, {}, {}] outside image {}x{}",
@@ -588,12 +643,19 @@ pub fn process_rgba(
             scale,
         );
     }
-    if let Some(cur) = cursor {
-        let px = ((cur.x as f32) * scale).round() as i32;
-        let py = ((cur.y as f32) * scale).round() as i32;
-        if px >= 0 && py >= 0 && px < img.width() as i32 && py < img.height() as i32 {
-            draw_cursor(&mut img, px, py, cur.label_x, cur.label_y);
-        }
+    if let Some(cur) = cursor
+        && cur.x >= 0
+        && cur.y >= 0
+        && cur.x < pre_scale_w
+        && cur.y < pre_scale_h
+    {
+        let px = ((cur.x as f32) * scale)
+            .round()
+            .clamp(0.0, img.width().saturating_sub(1) as f32) as i32;
+        let py = ((cur.y as f32) * scale)
+            .round()
+            .clamp(0.0, img.height().saturating_sub(1) as f32) as i32;
+        draw_cursor(&mut img, px, py, cur.label_x, cur.label_y);
     }
     if let Some([mx, my]) = mark {
         let local_x = mx - ox;
@@ -725,13 +787,20 @@ fn draw_grid(
     src_h: i32,
     scale: f32,
 ) {
+    if step == 0 || step > MAX_GRID_STEP || src_w <= 0 || src_h <= 0 {
+        return;
+    }
     let w = img.width() as i32;
     let h = img.height() as i32;
     let scaled_step_px = step as f32 * scale;
     let label_scale = grid_label_scale(img.width(), img.height(), scaled_step_px);
     let label_h = label_height(label_scale);
     let label_gap = 2 * label_scale;
-    let step_i = step as i32;
+    let step_i = i64::from(step);
+    let origin_x64 = i64::from(origin_x);
+    let origin_y64 = i64::from(origin_y);
+    let end_x64 = origin_x64 + i64::from(src_w);
+    let end_y64 = origin_y64 + i64::from(src_h);
     let line = Rgba([255, 59, 48, 105]);
     let sub_line = Rgba([255, 255, 255, 48]);
     let label_bg = Rgba([0, 0, 0, 185]);
@@ -740,7 +809,7 @@ fn draw_grid(
     // Align grid lines to exact multiples of `step` in true screen coordinates
     // so cropped and scaled captures (including `after: "thumbnail"`) display
     // directly clickable screen coordinates without manual origin/scale math.
-    let first_multiple = |start: i32, stride: i32| -> i32 {
+    let first_multiple = |start: i64, stride: i64| -> i64 {
         let rem = start.rem_euclid(stride);
         if rem == 0 {
             start
@@ -752,11 +821,11 @@ fn draw_grid(
     // Draw a subtle dashed half-step sub-grid only when scaled step spacing is
     // wide enough; compact thumbnails skip it to avoid cluttering busy UIs.
     if step >= 40 && scaled_step_px >= 64.0 {
-        let half = (step / 2) as i32;
-        let mut wx = first_multiple(origin_x, half);
-        while wx < origin_x + src_w {
+        let half = i64::from(step / 2);
+        let mut wx = first_multiple(origin_x64, half);
+        while wx < end_x64 {
             if wx.rem_euclid(step_i) != 0 {
-                let x = ((wx - origin_x) as f32 * scale).round() as i32;
+                let x = ((wx - origin_x64) as f32 * scale).round() as i32;
                 for y in 0..h {
                     if (y / 4) % 2 == 0 {
                         blend_pixel(img, x, y, sub_line);
@@ -765,10 +834,10 @@ fn draw_grid(
             }
             wx += half;
         }
-        let mut wy = first_multiple(origin_y, half);
-        while wy < origin_y + src_h {
+        let mut wy = first_multiple(origin_y64, half);
+        while wy < end_y64 {
             if wy.rem_euclid(step_i) != 0 {
-                let y = ((wy - origin_y) as f32 * scale).round() as i32;
+                let y = ((wy - origin_y64) as f32 * scale).round() as i32;
                 for x in 0..w {
                     if (x / 4) % 2 == 0 {
                         blend_pixel(img, x, y, sub_line);
@@ -781,12 +850,12 @@ fn draw_grid(
 
     let mut last_x_label_end: Option<i32> = None;
     let mut top_left_x_occupied = false;
-    let mut wx = first_multiple(origin_x, step_i);
+    let mut wx = first_multiple(origin_x64, step_i);
     if wx == 0 {
         wx = step_i;
     }
-    while wx < origin_x + src_w {
-        let x = ((wx - origin_x) as f32 * scale).round() as i32;
+    while wx < end_x64 {
+        let x = ((wx - origin_x64) as f32 * scale).round() as i32;
         for y in 0..h {
             blend_pixel(img, x, y, line);
         }
@@ -809,12 +878,12 @@ fn draw_grid(
     } else {
         None
     };
-    let mut wy = first_multiple(origin_y, step_i);
+    let mut wy = first_multiple(origin_y64, step_i);
     if wy == 0 {
         wy = step_i;
     }
-    while wy < origin_y + src_h {
-        let y = ((wy - origin_y) as f32 * scale).round() as i32;
+    while wy < end_y64 {
+        let y = ((wy - origin_y64) as f32 * scale).round() as i32;
         for x in 0..w {
             blend_pixel(img, x, y, line);
         }
@@ -992,10 +1061,11 @@ where
         let (min_w, min_h) = if scale < 0.15 { (32, 18) } else { (64, 36) };
         let tw = ((w as f32 * scale).round() as u32).max(min_w).min(w);
         let th = ((h as f32 * scale).round() as u32).max(min_h).min(h);
-        if candidates
-            .last()
-            .is_some_and(|&(pw, ph, _)| pw == tw && ph == th)
+        if let Some(last) = candidates.last_mut()
+            && last.0 == tw
+            && last.1 == th
         {
+            last.2 = last.2.min(min_q);
             continue;
         }
         candidates.push((tw, th, min_q));
@@ -1127,7 +1197,7 @@ pub fn encode_inline_preview_jpeg(raw_image_bytes: &[u8], max_bytes: usize) -> O
     if max_bytes < 512 {
         return None;
     }
-    if raw_image_bytes.len() <= max_bytes {
+    if raw_image_bytes.len() <= max_bytes && raw_image_bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some(raw_image_bytes.to_vec());
     }
     let decoded = image::load_from_memory(raw_image_bytes).ok()?;
@@ -1135,7 +1205,7 @@ pub fn encode_inline_preview_jpeg(raw_image_bytes: &[u8], max_bytes: usize) -> O
     encode_inline_preview_with(&rgba, max_bytes, 82, encode_rgb_jpeg_progressive)
 }
 
-/// Tiny built-in 3x5 bitmap font for digits and `,` (zero font dependencies).
+/// Tiny built-in 3x5 bitmap font for digits and label punctuation (zero font dependencies).
 fn glyph(ch: char) -> [u8; 5] {
     match ch {
         '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
@@ -1149,6 +1219,9 @@ fn glyph(ch: char) -> [u8; 5] {
         '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
         '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
         ',' => [0b000, 0b000, 0b000, 0b010, 0b100],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        'x' => [0b000, 0b101, 0b010, 0b101, 0b000],
+        '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
         _ => [0; 5],
     }
 }
@@ -1590,5 +1663,227 @@ mod tests {
             height: 50,
         }];
         assert!(process_regions_rgba(&buf, 320, 240, &oob, 1.0, ImageFormat::Png, 85, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_grid_overflow_crop_u32_overflow_and_oversized_contact_sheet_before_alloc() {
+        let rgba = vec![20u8; 4 * 160 * 120];
+        // Huge grid values (including 2^31 and u32::MAX) must fail cleanly instead of panicking/hanging.
+        for bad_grid in [MAX_GRID_STEP + 1, 2_147_483_648, u32::MAX] {
+            assert!(
+                process_rgba(
+                    rgba.clone(),
+                    160,
+                    120,
+                    None,
+                    1.0,
+                    ImageFormat::Png,
+                    80,
+                    bad_grid,
+                    None,
+                    None,
+                )
+                .is_err()
+            );
+            assert!(
+                process_regions_rgba(
+                    &rgba,
+                    160,
+                    120,
+                    &[Rect {
+                        x: 0,
+                        y: 0,
+                        width: 40,
+                        height: 40,
+                    }],
+                    1.0,
+                    ImageFormat::Png,
+                    80,
+                    bad_grid,
+                )
+                .is_err()
+            );
+        }
+
+        // Unchecked u32 addition overflow in region bounds must be rejected.
+        let overflow_rect = Rect {
+            x: 100,
+            y: 0,
+            width: u32::MAX - 50,
+            height: 10,
+        };
+        assert!(
+            process_rgba(
+                rgba.clone(),
+                160,
+                120,
+                Some(overflow_rect),
+                1.0,
+                ImageFormat::Png,
+                80,
+                0,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            process_regions_rgba(
+                &rgba,
+                160,
+                120,
+                &[overflow_rect],
+                1.0,
+                ImageFormat::Png,
+                80,
+                0,
+            )
+            .is_err()
+        );
+
+        // 8 huge regions at 4.0x scale exceed MAX_CONTACT_SHEET_PIXELS and must fail
+        // immediately in pre-check without allocating the source image or tiles.
+        let huge_regions = vec![
+            Rect {
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+            };
+            MAX_MULTI_REGIONS
+        ];
+        assert!(
+            process_regions_rgba(&[], 3840, 2160, &huge_regions, 4.0, ImageFormat::Png, 80, 0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn fixes_cursor_edge_bounds_negative_origin_color_sample_len_glyphs_and_small_png_jpeg() {
+        // Right/bottom edge cursor at 0.5x scale is clamped and drawn; -1 outside crop is skipped.
+        let rgba = vec![20u8; 4 * 100 * 80];
+        let plain = process_rgba(
+            rgba.clone(),
+            100,
+            80,
+            None,
+            0.5,
+            ImageFormat::Png,
+            80,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        let edge_cur = process_rgba(
+            rgba.clone(),
+            100,
+            80,
+            None,
+            0.5,
+            ImageFormat::Png,
+            80,
+            0,
+            None,
+            Some(CursorOverlay {
+                x: 99,
+                y: 79,
+                label_x: 99,
+                label_y: 79,
+            }),
+        )
+        .unwrap();
+        assert_ne!(edge_cur.sha256, plain.sha256);
+
+        let outside_cur = process_rgba(
+            rgba.clone(),
+            100,
+            80,
+            None,
+            0.25,
+            ImageFormat::Png,
+            80,
+            0,
+            None,
+            Some(CursorOverlay {
+                x: -1,
+                y: 10,
+                label_x: -1,
+                label_y: 10,
+            }),
+        )
+        .unwrap();
+        let plain_quarter = process_rgba(
+            rgba,
+            100,
+            80,
+            None,
+            0.25,
+            ImageFormat::Png,
+            80,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outside_cur.sha256, plain_quarter.sha256);
+
+        // Negative origin in find_color_rgba adds before clamping to 0.
+        let mut buf = vec![0u8; 150 * 40 * 4];
+        let idx = (10 * 150 + 120) * 4;
+        buf[idx] = 0xFF;
+        buf[idx + 1] = 0x00;
+        buf[idx + 2] = 0x00;
+        buf[idx + 3] = 0xFF;
+        let hit = find_color_rgba(&buf, 150, 40, [-100, -5], "#FF0000", 0).unwrap();
+        assert_eq!(hit.bbox, Some([20, 5, 1, 1]));
+        assert_eq!(hit.centroid, Some([20, 5]));
+
+        // Short buffer in sample_rgba returns Err instead of panicking.
+        assert!(sample_rgba(&[0u8; 8], 10, 10, &[[5, 5]]).is_err());
+
+        // Punctuation glyphs are defined.
+        assert_ne!(glyph(':'), [0; 5]);
+        assert_ne!(glyph('x'), [0; 5]);
+        assert_ne!(glyph('-'), [0; 5]);
+
+        // Small PNG passed to encode_inline_preview_jpeg returns actual JPEG bytes.
+        let tiny_img = RgbaImage::from_pixel(8, 8, Rgba([40, 80, 120, 255]));
+        let tiny_png = encode(&tiny_img, ImageFormat::Png, 85).unwrap();
+        assert!(tiny_png.len() < 4096);
+        let jpg = encode_inline_preview_jpeg(&tiny_png, 4096).unwrap();
+        assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+    }
+
+    #[test]
+    fn inline_preview_decodes_oversized_webp_input() {
+        let (w, h) = (320u32, 200u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.push(((x * 13 + y * 29) % 256) as u8);
+                rgb.push((((x * 17) ^ (y * 7)) % 256) as u8);
+                rgb.push(((x * 5 + y * 23) % 256) as u8);
+            }
+        }
+        let full_webp = encode_rgb_webp_lossy(&rgb, w, h, 95).expect("encode full webp");
+        assert!(full_webp.starts_with(b"RIFF") && &full_webp[8..12] == b"WEBP");
+        assert!(
+            full_webp.len() > 4_000,
+            "synthetic webp should exceed preview cap (got {} bytes)",
+            full_webp.len()
+        );
+
+        let (preview, mime) =
+            encode_inline_preview(&full_webp, 4_000).expect("oversized webp should re-encode");
+        assert!(preview.len() <= 4_000, "got {} bytes", preview.len());
+        assert!(matches!(mime, "image/webp" | "image/jpeg"));
+        let decoded = image::load_from_memory(&preview).expect("preview should decode cleanly");
+        assert!(decoded.width() > 0 && decoded.height() > 0);
+
+        let jpg_preview = encode_inline_preview_jpeg(&full_webp, 4_000)
+            .expect("oversized webp should re-encode to jpeg");
+        assert!(jpg_preview.len() <= 4_000);
+        assert!(jpg_preview.starts_with(&[0xFF, 0xD8, 0xFF]));
     }
 }

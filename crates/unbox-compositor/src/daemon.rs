@@ -1,16 +1,24 @@
 //! Embedded compositor daemon loop and host-only Unix RPC server.
 
+use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl, open, openat};
+use rustix::pipe::{PipeFlags, pipe_with};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
@@ -23,6 +31,7 @@ use unbox_core::{
     WaitKind, WindowOp,
 };
 use unbox_sandbox::{ENV_SPEC, LaunchSpec};
+use unbox_sys::SigtermFd;
 
 use crate::access;
 use crate::capture;
@@ -36,6 +45,406 @@ pub struct DaemonConfig {
     pub resolution: Resolution,
     pub policy: SandboxPolicy,
     pub paths: SessionPaths,
+}
+
+const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WATCH_SUBSCRIBERS: usize = 16;
+const MAX_PENDING_ACCEPTS: usize = 32;
+const MAX_QUEUED_RPCS: usize = 32;
+
+struct PendingAccept {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    accepted_at: Instant,
+}
+
+struct QueuedRpc {
+    stream: UnixStream,
+    request: DaemonRequest,
+    leftover: Vec<u8>,
+}
+
+struct DaemonControl<'a> {
+    ctl_listener: Option<&'a UnixListener>,
+    sigterm: Option<SigtermFd>,
+    shutdown_requested: bool,
+    pending_accepts: Vec<PendingAccept>,
+    queued_rpcs: VecDeque<QueuedRpc>,
+}
+
+impl<'a> DaemonControl<'a> {
+    fn none() -> Self {
+        Self {
+            ctl_listener: None,
+            sigterm: None,
+            shutdown_requested: false,
+            pending_accepts: Vec::new(),
+            queued_rpcs: VecDeque::new(),
+        }
+    }
+
+    fn new(ctl_listener: &'a UnixListener, sigterm: Option<SigtermFd>) -> Self {
+        Self {
+            ctl_listener: Some(ctl_listener),
+            sigterm,
+            shutdown_requested: false,
+            pending_accepts: Vec::new(),
+            queued_rpcs: VecDeque::new(),
+        }
+    }
+
+    fn poll_signals(&mut self) {
+        if self.sigterm.as_ref().is_some_and(SigtermFd::drain) {
+            self.shutdown_requested = true;
+        }
+    }
+}
+
+fn set_fd_nonblocking(fd: &impl AsFd) {
+    if let Ok(flags) = fcntl_getfl(fd) {
+        let _ = fcntl_setfl(fd, flags | OFlags::NONBLOCK);
+    }
+}
+
+fn kill_child_process_group(pid: u32, sig: Signal) {
+    if let Some(p) = Pid::from_raw(pid as i32) {
+        let _ = kill_process_group(p, sig);
+        let _ = kill_process(p, sig);
+    }
+}
+
+fn build_status_response(state: &mut UnboxCompositor, config: &DaemonConfig) -> DaemonResponse {
+    let windows = state.list_windows();
+    let popups = state.list_popups();
+    let pointer_constraint = state.pointer_constraint_kind();
+    let mut data = json!({
+        "running": true,
+        "session_id": config.session_id,
+        "resolution": state.resolution.to_string(),
+        "width": state.resolution.width,
+        "height": state.resolution.height,
+        "windows": windows.len(),
+        "focused_window_id": state.focused_window_id,
+        "renderer": state.renderer.kind_name(),
+        "shots_dir": config.paths.shots.display().to_string(),
+        "out_dir": config.paths.out.display().to_string(),
+        "in_dir": config.paths.input.display().to_string(),
+        "policy": config.policy,
+    });
+    if let Some(obj) = data.as_object_mut() {
+        if state.watch.has_active_controller() {
+            obj.insert("human_control".into(), json!(true));
+        }
+        if pointer_constraint != Some("locked") {
+            obj.insert(
+                "pointer".into(),
+                json!([
+                    state.pointer_pos.x.round() as i32,
+                    state.pointer_pos.y.round() as i32
+                ]),
+            );
+        }
+        if !popups.is_empty() {
+            obj.insert("popup_count".into(), json!(popups.len()));
+        }
+        if let Some(constraint) = pointer_constraint {
+            obj.insert("pointer_constraint".into(), json!(constraint));
+        }
+        if let Some(d) = state.xwayland_display {
+            obj.insert("xwayland".into(), json!(format!(":{d}")));
+        }
+    }
+    DaemonResponse::Ok { data }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_subscribe_request(
+    mut stream: UnixStream,
+    leftover: Vec<u8>,
+    max_fps: u32,
+    max_width: u32,
+    max_height: u32,
+    quality: u8,
+    shm: bool,
+    state: &mut UnboxCompositor,
+    config: &DaemonConfig,
+) {
+    if state.watch.subscriber_count() >= MAX_WATCH_SUBSCRIBERS {
+        let _ = write_resp(
+            &mut stream,
+            &err_resp(Error::Protocol(format!(
+                "too many concurrent watchers (max {MAX_WATCH_SUBSCRIBERS})"
+            ))),
+        );
+        return;
+    }
+    let ack = DaemonResponse::Ok {
+        data: json!({
+            "subscribed": true,
+            "session_id": config.session_id,
+            "width": state.resolution.width,
+            "height": state.resolution.height,
+            "renderer": state.renderer.kind_name(),
+            "shm": shm,
+        }),
+    };
+    if !write_resp(&mut stream, &ack) {
+        return;
+    }
+    let popups = state.list_popups();
+    let win_count = state.windows.len();
+    let pointer = state.pointer_xy();
+    let pointer_constraint = state.pointer_constraint_kind().map(str::to_string);
+    let human_request = state.active_human_request.as_ref().map(|r| r.to_info());
+    let _ = state.watch.add_subscriber(
+        stream,
+        leftover,
+        max_fps,
+        max_width,
+        max_height,
+        quality,
+        shm,
+        config.session_id.clone(),
+        state.resolution.width,
+        state.resolution.height,
+        state.renderer.kind_name().to_string(),
+        win_count,
+        pointer,
+        state.frame_gen,
+        popups,
+        pointer_constraint,
+        human_request,
+    );
+    state.last_watch_pointer_constraint = state.pointer_constraint_kind();
+    let _ = state.flush_watchers();
+}
+
+/// Service incoming connections on `ctl_listener` and `SIGTERM` while a
+/// long-running RPC (`request_human`, `wait`, `exec`, `run_host_prompt`,
+/// `wait_until_human_releases_control`) is waiting. Handles `Subscribe`,
+/// `Ping`, `Status`, and `Shutdown` immediately without blocking, and queues
+/// any other RPCs for execution as soon as the current RPC finishes.
+fn service_ctl_during_wait(
+    ctrl: &mut DaemonControl<'_>,
+    state: &mut UnboxCompositor,
+    config: &DaemonConfig,
+) {
+    ctrl.poll_signals();
+    if let Some(ctl_listener) = ctrl.ctl_listener {
+        while ctrl.pending_accepts.len() < MAX_PENDING_ACCEPTS {
+            match ctl_listener.accept() {
+                Ok((stream, _)) => {
+                    if stream.set_nonblocking(true).is_ok() {
+                        ctrl.pending_accepts.push(PendingAccept {
+                            stream,
+                            buf: Vec::new(),
+                            accepted_at: Instant::now(),
+                        });
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    if ctrl.pending_accepts.is_empty() {
+        return;
+    }
+
+    let pending = std::mem::take(&mut ctrl.pending_accepts);
+    let mut chunk = [0u8; 8192];
+    for mut entry in pending {
+        let mut eof = false;
+        let mut io_failed = false;
+        let mut too_large = false;
+
+        loop {
+            match entry.stream.read(&mut chunk) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    if entry.buf.len().saturating_add(n) > MAX_RPC_LINE_BYTES + 1 {
+                        too_large = true;
+                        break;
+                    }
+                    entry.buf.extend_from_slice(&chunk[..n]);
+                    if entry.buf.contains(&b'\n') {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    io_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if too_large {
+            let _ = entry.stream.set_nonblocking(false);
+            let _ = entry.stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = write_resp(
+                &mut entry.stream,
+                &err_resp(Error::InvalidArgument(format!(
+                    "rpc request exceeds {MAX_RPC_LINE_BYTES} byte limit"
+                ))),
+            );
+            continue;
+        }
+        if io_failed {
+            continue;
+        }
+
+        let Some(nl_pos) = entry.buf.iter().position(|&b| b == b'\n') else {
+            if !eof && entry.accepted_at.elapsed() < Duration::from_secs(10) {
+                ctrl.pending_accepts.push(entry);
+            }
+            continue;
+        };
+
+        let line_bytes: Vec<u8> = entry.buf.drain(..=nl_pos).collect();
+        let leftover = entry.buf;
+        if line_bytes.len() > MAX_RPC_LINE_BYTES {
+            let _ = entry.stream.set_nonblocking(false);
+            let _ = entry.stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = write_resp(
+                &mut entry.stream,
+                &err_resp(Error::InvalidArgument(format!(
+                    "rpc request exceeds {MAX_RPC_LINE_BYTES} byte limit"
+                ))),
+            );
+            continue;
+        }
+        let line_str = match std::str::from_utf8(&line_bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = entry.stream.set_nonblocking(false);
+                let _ = entry.stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = write_resp(
+                    &mut entry.stream,
+                    &err_resp(Error::InvalidArgument(format!(
+                        "malformed rpc utf-8: {err}"
+                    ))),
+                );
+                continue;
+            }
+        };
+        if line_str.trim().is_empty() {
+            if !eof {
+                ctrl.pending_accepts.push(PendingAccept {
+                    stream: entry.stream,
+                    buf: leftover,
+                    accepted_at: Instant::now(),
+                });
+            }
+            continue;
+        }
+        let req: DaemonRequest = match serde_json::from_str(line_str) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = entry.stream.set_nonblocking(false);
+                let _ = entry.stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = write_resp(
+                    &mut entry.stream,
+                    &err_resp(Error::InvalidArgument(format!(
+                        "malformed rpc request: {err}"
+                    ))),
+                );
+                continue;
+            }
+        };
+
+        match req {
+            DaemonRequest::Subscribe {
+                max_fps,
+                max_width,
+                max_height,
+                quality,
+                shm,
+            } => {
+                let _ = entry.stream.set_nonblocking(false);
+                let _ = entry.stream.set_write_timeout(Some(Duration::from_secs(5)));
+                handle_subscribe_request(
+                    entry.stream,
+                    leftover,
+                    max_fps,
+                    max_width,
+                    max_height,
+                    quality,
+                    shm,
+                    state,
+                    config,
+                );
+            }
+            DaemonRequest::Ping => {
+                let _ = entry.stream.set_nonblocking(false);
+                let _ = entry.stream.set_write_timeout(Some(Duration::from_secs(2)));
+                if write_resp(
+                    &mut entry.stream,
+                    &DaemonResponse::Ok {
+                        data: json!({"ok": true}),
+                    },
+                ) && !leftover.is_empty()
+                    && entry.stream.set_nonblocking(true).is_ok()
+                {
+                    ctrl.pending_accepts.push(PendingAccept {
+                        stream: entry.stream,
+                        buf: leftover,
+                        accepted_at: Instant::now(),
+                    });
+                }
+            }
+            DaemonRequest::Status => {
+                let _ = entry.stream.set_nonblocking(false);
+                let _ = entry.stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let resp = build_status_response(state, config);
+                if write_resp(&mut entry.stream, &resp)
+                    && !leftover.is_empty()
+                    && entry.stream.set_nonblocking(true).is_ok()
+                {
+                    ctrl.pending_accepts.push(PendingAccept {
+                        stream: entry.stream,
+                        buf: leftover,
+                        accepted_at: Instant::now(),
+                    });
+                }
+            }
+            DaemonRequest::Shutdown => {
+                let _ = entry.stream.set_nonblocking(false);
+                let _ = entry.stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = write_resp(
+                    &mut entry.stream,
+                    &DaemonResponse::Ok {
+                        data: json!({"ok": true, "stopping": true}),
+                    },
+                );
+                ctrl.shutdown_requested = true;
+            }
+            other => {
+                let _ = entry.stream.set_nonblocking(false);
+                let _ = entry.stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = entry
+                    .stream
+                    .set_write_timeout(Some(Duration::from_secs(30)));
+                if ctrl.queued_rpcs.len() < MAX_QUEUED_RPCS {
+                    ctrl.queued_rpcs.push_back(QueuedRpc {
+                        stream: entry.stream,
+                        request: other,
+                        leftover,
+                    });
+                } else {
+                    let _ = entry.stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let _ = write_resp(
+                        &mut entry.stream,
+                        &err_resp(Error::Protocol("daemon busy; retry request".into())),
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub fn run(mut config: DaemonConfig) -> Result<()> {
@@ -58,27 +467,13 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
         fs::Permissions::from_mode(0o600),
     );
 
-    if config.paths.ctl_sock.exists() {
-        let _ = fs::remove_file(&config.paths.ctl_sock);
-    }
-    let ctl_listener = UnixListener::bind(&config.paths.ctl_sock).map_err(|source| Error::Io {
-        path: config.paths.ctl_sock.clone(),
-        source,
-    })?;
-    fs::set_permissions(&config.paths.ctl_sock, fs::Permissions::from_mode(0o600)).map_err(
-        |source| Error::Io {
-            path: config.paths.ctl_sock.clone(),
-            source,
-        },
-    )?;
-    ctl_listener
-        .set_nonblocking(true)
-        .map_err(|source| Error::Io {
-            path: config.paths.ctl_sock.clone(),
-            source,
-        })?;
-
-    let mut state = UnboxCompositor::new(dh, config.resolution, config.policy.gpu)?;
+    let mut state = match UnboxCompositor::new(dh, config.resolution, config.policy.gpu) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = fs::remove_file(&config.paths.wayland_sock);
+            return Err(err);
+        }
+    };
     state.watch.set_shm_dir(config.paths.work.clone());
     state.shot_seq = highest_existing_auto_shot_seq(&config.paths.shots);
     // Propagate effective GPU state so sandboxed apps never receive /dev/dri
@@ -89,8 +484,12 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
     let mut last_frame_tick = Instant::now();
 
     if config.policy.xwayland {
-        state.start_xwayland(&config.paths.work)?;
+        if let Err(err) = state.start_xwayland(&config.paths.work) {
+            let _ = fs::remove_file(&config.paths.wayland_sock);
+            return Err(err);
+        }
         let xwl_deadline = Instant::now() + Duration::from_secs(3);
+        let init_ctrl = DaemonControl::none();
         while Instant::now() < xwl_deadline && !state.xwayland_ready && !state.xwayland_failed {
             pump_wayland(&mut display, &wl_listener, &mut state, &mut last_frame_tick);
             if state.xwayland_ready || state.xwayland_failed {
@@ -102,7 +501,7 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
             wait_wayland_or_timeout(
                 &mut display,
                 &wl_listener,
-                None,
+                &init_ctrl,
                 &state,
                 rem,
                 &last_frame_tick,
@@ -111,7 +510,6 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
         }
         if !state.xwayland_ready {
             state.shutdown_xwayland();
-            let _ = fs::remove_file(&config.paths.ctl_sock);
             let _ = fs::remove_file(&config.paths.wayland_sock);
             return Err(Error::Protocol(
                 "Xwayland did not become ready within 3s (is Xwayland installed and working?)"
@@ -120,11 +518,97 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
         }
     }
 
+    // Bind `ctl_sock` only after compositor and optional Xwayland initialization
+    // succeed so `session::start_named` never connects early to an unready socket.
+    if config.paths.ctl_sock.exists() {
+        let _ = fs::remove_file(&config.paths.ctl_sock);
+    }
+    let ctl_listener = match UnixListener::bind(&config.paths.ctl_sock) {
+        Ok(l) => l,
+        Err(source) => {
+            state.shutdown_xwayland();
+            let _ = fs::remove_file(&config.paths.wayland_sock);
+            return Err(Error::Io {
+                path: config.paths.ctl_sock.clone(),
+                source,
+            });
+        }
+    };
+    if let Err(source) =
+        fs::set_permissions(&config.paths.ctl_sock, fs::Permissions::from_mode(0o600))
+    {
+        state.shutdown_xwayland();
+        let _ = fs::remove_file(&config.paths.ctl_sock);
+        let _ = fs::remove_file(&config.paths.wayland_sock);
+        return Err(Error::Io {
+            path: config.paths.ctl_sock.clone(),
+            source,
+        });
+    }
+    if let Err(source) = ctl_listener.set_nonblocking(true) {
+        state.shutdown_xwayland();
+        let _ = fs::remove_file(&config.paths.ctl_sock);
+        let _ = fs::remove_file(&config.paths.wayland_sock);
+        return Err(Error::Io {
+            path: config.paths.ctl_sock.clone(),
+            source,
+        });
+    }
+
+    let sigterm = SigtermFd::new().ok();
+    let mut ctrl = DaemonControl::new(&ctl_listener, sigterm);
     let mut running = true;
 
-    while running {
+    while running && !ctrl.shutdown_requested {
         pump_wayland(&mut display, &wl_listener, &mut state, &mut last_frame_tick);
         state.reap_children();
+        ctrl.poll_signals();
+        if ctrl.shutdown_requested {
+            break;
+        }
+
+        if let Some(queued) = ctrl.queued_rpcs.pop_front() {
+            if handle_rpc_connection(
+                queued.stream,
+                Some(queued.request),
+                queued.leftover,
+                &mut ctrl,
+                &mut display,
+                &wl_listener,
+                &mut state,
+                &mut config,
+                &mut last_frame_tick,
+            ) || ctrl.shutdown_requested
+            {
+                running = false;
+            }
+            continue;
+        }
+
+        if let Some(pending) = ctrl.pending_accepts.pop() {
+            let _ = pending.stream.set_nonblocking(false);
+            let _ = pending
+                .stream
+                .set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = pending
+                .stream
+                .set_write_timeout(Some(Duration::from_secs(30)));
+            if handle_rpc_connection(
+                pending.stream,
+                None,
+                pending.buf,
+                &mut ctrl,
+                &mut display,
+                &wl_listener,
+                &mut state,
+                &mut config,
+                &mut last_frame_tick,
+            ) || ctrl.shutdown_requested
+            {
+                running = false;
+            }
+            continue;
+        }
 
         match ctl_listener.accept() {
             Ok((stream, _)) => {
@@ -133,13 +617,16 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                 if handle_rpc_connection(
                     stream,
-                    &ctl_listener,
+                    None,
+                    Vec::new(),
+                    &mut ctrl,
                     &mut display,
                     &wl_listener,
                     &mut state,
                     &mut config,
                     &mut last_frame_tick,
-                ) {
+                ) || ctrl.shutdown_requested
+                {
                     running = false;
                 }
             }
@@ -154,7 +641,7 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
                 wait_wayland_or_timeout(
                     &mut display,
                     &wl_listener,
-                    Some(&ctl_listener),
+                    &ctrl,
                     &state,
                     idle_wait,
                     &last_frame_tick,
@@ -168,6 +655,9 @@ pub fn run(mut config: DaemonConfig) -> Result<()> {
     }
 
     state.watch.broadcast_shutdown();
+    for child in &state.bg_children {
+        kill_child_process_group(child.id(), Signal::KILL);
+    }
     state.kill_all_children();
     state.shutdown_xwayland();
     crate::session::unregister_session(&config.session_id);
@@ -186,7 +676,7 @@ fn poll_timeout(dur: Duration) -> Timespec {
 fn wait_wayland_or_timeout(
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
-    ctl_listener: Option<&UnixListener>,
+    ctrl: &DaemonControl<'_>,
     state: &UnboxCompositor,
     max_wait: Duration,
     last_frame_tick: &Instant,
@@ -203,9 +693,15 @@ fn wait_wayland_or_timeout(
     let backend_fd = display.backend().poll_fd();
     let xwayland_fd = state.xwayland_poll_fd();
     let watch_fds = state.watch.subscriber_fds();
-    let mut fds = Vec::with_capacity(4 + watch_fds.len());
-    if let Some(ctl) = ctl_listener {
+    let mut fds = Vec::with_capacity(5 + watch_fds.len() + ctrl.pending_accepts.len());
+    if let Some(ctl) = ctrl.ctl_listener {
         fds.push(PollFd::new(ctl, PollFlags::IN));
+    }
+    if let Some(ref sig) = ctrl.sigterm {
+        fds.push(PollFd::new(sig, PollFlags::IN));
+    }
+    for pending in &ctrl.pending_accepts {
+        fds.push(PollFd::new(&pending.stream, PollFlags::IN));
     }
     fds.push(PollFd::new(wl_listener, PollFlags::IN));
     fds.push(PollFd::new(&backend_fd, PollFlags::IN));
@@ -304,6 +800,7 @@ fn flush_and_settle_frame(
         return;
     }
 
+    let no_ctrl = DaemonControl::none();
     let start_gen = state.frame_gen;
     let deadline = Instant::now() + Duration::from_millis(120);
     let mut saw_commit = false;
@@ -319,7 +816,7 @@ fn flush_and_settle_frame(
         wait_wayland_or_timeout(
             display,
             wl_listener,
-            None,
+            &no_ctrl,
             state,
             rem,
             last_frame_tick,
@@ -349,7 +846,7 @@ fn flush_and_settle_frame(
             wait_wayland_or_timeout(
                 display,
                 wl_listener,
-                None,
+                &no_ctrl,
                 state,
                 rem,
                 last_frame_tick,
@@ -366,6 +863,7 @@ fn pump_for(
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) {
+    let no_ctrl = DaemonControl::none();
     let deadline = Instant::now() + duration;
     loop {
         pump_wayland(display, wl_listener, state, last_frame_tick);
@@ -376,7 +874,7 @@ fn pump_for(
         wait_wayland_or_timeout(
             display,
             wl_listener,
-            None,
+            &no_ctrl,
             state,
             deadline.saturating_duration_since(now),
             last_frame_tick,
@@ -385,12 +883,79 @@ fn pump_for(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn pump_for_with_ctl(
+    duration: Duration,
+    ctrl: &mut DaemonControl<'_>,
+    config: &DaemonConfig,
+    display: &mut Display<UnboxCompositor>,
+    wl_listener: &ListeningSocket,
+    state: &mut UnboxCompositor,
+    last_frame_tick: &mut Instant,
+) {
+    let deadline = Instant::now() + duration;
+    loop {
+        pump_wayland(display, wl_listener, state, last_frame_tick);
+        service_ctl_during_wait(ctrl, state, config);
+        if ctrl.shutdown_requested {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        wait_wayland_or_timeout(
+            display,
+            wl_listener,
+            ctrl,
+            state,
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50)),
+            last_frame_tick,
+            !state.windows.is_empty(),
+        );
+    }
+}
+
+enum CappedLine {
+    Eof,
+    Line(String),
+    TooLarge,
+    InvalidUtf8(std::str::Utf8Error),
+}
+
+fn read_rpc_line_capped<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<CappedLine> {
+    buf.clear();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(CappedLine::Eof);
+    }
+    if buf.len() > max_bytes {
+        return Ok(CappedLine::TooLarge);
+    }
+    match std::str::from_utf8(buf) {
+        Ok(s) => Ok(CappedLine::Line(s.to_owned())),
+        Err(err) => Ok(CappedLine::InvalidUtf8(err)),
+    }
+}
+
 /// Serve one or more newline-delimited RPC requests over a keep-alive connection.
 /// Yields cleanly if another client connects on `ctl_listener` while idle, and
 /// returns `true` if shutdown was requested.
+#[allow(clippy::too_many_arguments)]
 fn handle_rpc_connection(
     mut stream: UnixStream,
-    ctl_listener: &UnixListener,
+    mut initial_request: Option<DaemonRequest>,
+    mut pending_bytes: Vec<u8>,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -401,79 +966,198 @@ fn handle_rpc_connection(
         return false;
     };
     let mut reader = BufReader::new(read_stream);
-    let mut line = String::new();
+    let mut line_buf = Vec::new();
     let mut last_activity = Instant::now();
 
     loop {
-        // If BufReader has no buffered bytes, poll the client fd alongside
-        // Wayland fds and ctl_listener so Wayland keeps ticking while an MCP
-        // client is idle and competing CLI clients are never starved.
-        if reader.buffer().is_empty() {
-            loop {
-                pump_wayland(display, wl_listener, state, last_frame_tick);
-                state.reap_children();
-                let cap_frame = !state.windows.is_empty();
-                let base_wait = if state.watch.has_pending_writes() {
-                    Duration::from_millis(16)
-                } else if cap_frame {
-                    Duration::from_millis(16).saturating_sub(last_frame_tick.elapsed())
-                } else if state.watch.has_subscribers() {
-                    Duration::from_millis(50)
-                } else {
-                    Duration::from_millis(250)
-                };
-                let ts = poll_timeout(base_wait);
-                let _ = display.flush_clients();
-                let backend_fd = display.backend().poll_fd();
-                let xwl_fd = state.xwayland_poll_fd();
-                let mut fds = Vec::with_capacity(5);
-                fds.push(PollFd::new(reader.get_ref(), PollFlags::IN));
-                fds.push(PollFd::new(ctl_listener, PollFlags::IN));
-                fds.push(PollFd::new(wl_listener, PollFlags::IN));
-                fds.push(PollFd::new(&backend_fd, PollFlags::IN));
-                if let Some(ref xwl) = xwl_fd {
-                    fds.push(PollFd::new(xwl, PollFlags::IN));
+        ctrl.poll_signals();
+        if ctrl.shutdown_requested {
+            return true;
+        }
+
+        let request: DaemonRequest = if let Some(req) = initial_request.take() {
+            last_activity = Instant::now();
+            req
+        } else if let Some(nl_pos) = pending_bytes.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = pending_bytes.drain(..=nl_pos).collect();
+            last_activity = Instant::now();
+            if line_bytes.len() > MAX_RPC_LINE_BYTES {
+                let _ = write_resp(
+                    &mut stream,
+                    &err_resp(Error::InvalidArgument(format!(
+                        "rpc request exceeds {MAX_RPC_LINE_BYTES} byte limit"
+                    ))),
+                );
+                return false;
+            }
+            let line_str = match std::str::from_utf8(&line_bytes) {
+                Ok(s) => s,
+                Err(err) => {
+                    if !write_resp(
+                        &mut stream,
+                        &err_resp(Error::InvalidArgument(format!(
+                            "malformed rpc utf-8: {err}"
+                        ))),
+                    ) {
+                        return false;
+                    }
+                    continue;
                 }
-                let _ = poll(&mut fds, Some(&ts));
-                let client_ready = !fds[0].revents().is_empty();
-                let other_ctl_ready = fds[1].revents().contains(PollFlags::IN);
-                if client_ready {
-                    break;
-                }
-                if other_ctl_ready {
-                    return false;
-                }
-                if last_activity.elapsed() >= Duration::from_secs(60) {
-                    return false;
+            };
+            if line_str.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str(line_str) {
+                Ok(req) => req,
+                Err(err) => {
+                    if !write_resp(
+                        &mut stream,
+                        &DaemonResponse::Err {
+                            code: "invalid_args".into(),
+                            message: format!("malformed rpc request: {err}"),
+                            image_base64: None,
+                            mime: None,
+                        },
+                    ) {
+                        return false;
+                    }
+                    continue;
                 }
             }
-        }
+        } else {
+            // If neither pending_bytes nor BufReader has a complete line, poll
+            // the client fd alongside Wayland, watch, signal, and ctl_listener
+            // fds so Wayland and watchers keep ticking while an MCP client is
+            // idle and competing CLI clients are never starved.
+            if reader.buffer().is_empty() {
+                loop {
+                    pump_wayland(display, wl_listener, state, last_frame_tick);
+                    state.reap_children();
+                    ctrl.poll_signals();
+                    if ctrl.shutdown_requested {
+                        return true;
+                    }
+                    if !ctrl.queued_rpcs.is_empty() || !ctrl.pending_accepts.is_empty() {
+                        return false;
+                    }
+                    let cap_frame = !state.windows.is_empty();
+                    let base_wait = if state.watch.has_pending_writes() {
+                        Duration::from_millis(16)
+                    } else if cap_frame {
+                        Duration::from_millis(16).saturating_sub(last_frame_tick.elapsed())
+                    } else if state.watch.has_subscribers() {
+                        Duration::from_millis(50)
+                    } else {
+                        Duration::from_millis(250)
+                    };
+                    let ts = poll_timeout(base_wait);
+                    let _ = display.flush_clients();
+                    let backend_fd = display.backend().poll_fd();
+                    let xwl_fd = state.xwayland_poll_fd();
+                    let watch_fds = state.watch.subscriber_fds();
+                    let mut fds = Vec::with_capacity(6 + watch_fds.len());
+                    fds.push(PollFd::new(reader.get_ref(), PollFlags::IN));
+                    let ctl_idx = if let Some(ctl) = ctrl.ctl_listener {
+                        fds.push(PollFd::new(ctl, PollFlags::IN));
+                        Some(fds.len() - 1)
+                    } else {
+                        None
+                    };
+                    if let Some(ref sig) = ctrl.sigterm {
+                        fds.push(PollFd::new(sig, PollFlags::IN));
+                    }
+                    fds.push(PollFd::new(wl_listener, PollFlags::IN));
+                    fds.push(PollFd::new(&backend_fd, PollFlags::IN));
+                    if let Some(ref xwl) = xwl_fd {
+                        fds.push(PollFd::new(xwl, PollFlags::IN));
+                    }
+                    for wfd in &watch_fds {
+                        fds.push(PollFd::new(wfd, PollFlags::IN));
+                    }
+                    let _ = poll(&mut fds, Some(&ts));
+                    let client_ready = !fds[0].revents().is_empty();
+                    let other_ctl_ready =
+                        ctl_idx.is_some_and(|i| fds[i].revents().contains(PollFlags::IN));
+                    if client_ready {
+                        break;
+                    }
+                    if other_ctl_ready {
+                        return false;
+                    }
+                    if last_activity.elapsed() >= Duration::from_secs(60) {
+                        return false;
+                    }
+                }
+            }
 
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return false,
-            Ok(_) => {}
-        }
-        last_activity = Instant::now();
-        if line.trim().is_empty() {
-            continue;
-        }
-
-        let request: DaemonRequest = match serde_json::from_str(&line) {
-            Ok(req) => req,
-            Err(err) => {
-                if !write_resp(
-                    &mut stream,
-                    &DaemonResponse::Err {
-                        code: "invalid_args".into(),
-                        message: format!("malformed rpc request: {err}"),
-                        image_base64: None,
-                        mime: None,
-                    },
-                ) {
+            let prefix_len = pending_bytes.len();
+            let remaining_cap = MAX_RPC_LINE_BYTES.saturating_sub(prefix_len);
+            let line = match read_rpc_line_capped(&mut reader, &mut line_buf, remaining_cap) {
+                Ok(CappedLine::Eof) | Err(_) => return false,
+                Ok(CappedLine::TooLarge) => {
+                    let _ = write_resp(
+                        &mut stream,
+                        &err_resp(Error::InvalidArgument(format!(
+                            "rpc request exceeds {MAX_RPC_LINE_BYTES} byte limit"
+                        ))),
+                    );
                     return false;
                 }
+                Ok(CappedLine::InvalidUtf8(err)) => {
+                    pending_bytes.clear();
+                    if !write_resp(
+                        &mut stream,
+                        &err_resp(Error::InvalidArgument(format!(
+                            "malformed rpc utf-8: {err}"
+                        ))),
+                    ) {
+                        return false;
+                    }
+                    continue;
+                }
+                Ok(CappedLine::Line(s)) => {
+                    if pending_bytes.is_empty() {
+                        s
+                    } else {
+                        let mut combined = std::mem::take(&mut pending_bytes);
+                        combined.extend_from_slice(s.as_bytes());
+                        match String::from_utf8(combined) {
+                            Ok(full) => full,
+                            Err(err) => {
+                                if !write_resp(
+                                    &mut stream,
+                                    &err_resp(Error::InvalidArgument(format!(
+                                        "malformed rpc utf-8: {err}"
+                                    ))),
+                                ) {
+                                    return false;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+            };
+            last_activity = Instant::now();
+            if line.trim().is_empty() {
                 continue;
+            }
+            match serde_json::from_str(&line) {
+                Ok(req) => req,
+                Err(err) => {
+                    if !write_resp(
+                        &mut stream,
+                        &DaemonResponse::Err {
+                            code: "invalid_args".into(),
+                            message: format!("malformed rpc request: {err}"),
+                            image_base64: None,
+                            mime: None,
+                        },
+                    ) {
+                        return false;
+                    }
+                    continue;
+                }
             }
         };
 
@@ -485,61 +1169,27 @@ fn handle_rpc_connection(
             shm,
         } = request
         {
-            let ack = DaemonResponse::Ok {
-                data: json!({
-                    "subscribed": true,
-                    "session_id": config.session_id,
-                    "width": state.resolution.width,
-                    "height": state.resolution.height,
-                    "renderer": state.renderer.kind_name(),
-                    "shm": shm,
-                }),
-            };
-            if !write_resp(&mut stream, &ack) {
-                return false;
-            }
-            let leftover = reader.buffer().to_vec();
+            let mut leftover = std::mem::take(&mut pending_bytes);
+            leftover.extend_from_slice(reader.buffer());
             drop(reader);
-            let popups = state.list_popups();
-            let win_count = state.windows.len();
-            let pointer = state.pointer_xy();
-            let pointer_constraint = state.pointer_constraint_kind().map(str::to_string);
-            let human_request = state.active_human_request.as_ref().map(|r| r.to_info());
-            let _ = state.watch.add_subscriber(
-                stream,
-                leftover,
-                max_fps,
-                max_width,
-                max_height,
-                quality,
-                shm,
-                config.session_id.clone(),
-                state.resolution.width,
-                state.resolution.height,
-                state.renderer.kind_name().to_string(),
-                win_count,
-                pointer,
-                state.frame_gen,
-                popups,
-                pointer_constraint,
-                human_request,
+            handle_subscribe_request(
+                stream, leftover, max_fps, max_width, max_height, quality, shm, state, config,
             );
-            state.last_watch_pointer_constraint = state.pointer_constraint_kind();
-            let _ = state.flush_watchers();
             return false;
         }
 
         let shutdown = matches!(request, DaemonRequest::Shutdown);
         let response = dispatch_rpc(
             request,
+            ctrl,
             display,
             wl_listener,
             state,
             config,
             last_frame_tick,
         );
-        if !write_resp(&mut stream, &response) || shutdown {
-            return shutdown;
+        if !write_resp(&mut stream, &response) || shutdown || ctrl.shutdown_requested {
+            return shutdown || ctrl.shutdown_requested;
         }
     }
 }
@@ -607,24 +1257,111 @@ fn err_resp_with_after(
     }
 }
 
+fn clamp_rect_to_screen(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    screen_w: u32,
+    screen_h: u32,
+) -> Option<Rect> {
+    let x0 = i64::from(x);
+    let y0 = i64::from(y);
+    let x1 = x0.saturating_add(i64::from(width));
+    let y1 = y0.saturating_add(i64::from(height));
+    let sw = i64::from(screen_w);
+    let sh = i64::from(screen_h);
+    let cx0 = x0.clamp(0, sw);
+    let cy0 = y0.clamp(0, sh);
+    let cx1 = x1.clamp(0, sw);
+    let cy1 = y1.clamp(0, sh);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+    Some(Rect {
+        x: cx0 as i32,
+        y: cy0 as i32,
+        width: (cx1 - cx0) as u32,
+        height: (cy1 - cy0) as u32,
+    })
+}
+
+fn compute_screen_changed_box(
+    before: Option<&crate::state::RenderedFrame>,
+    state: &mut UnboxCompositor,
+) -> Option<[u32; 4]> {
+    let base = before?;
+    let cur_w = state.resolution.width;
+    let cur_h = state.resolution.height;
+    let cur_after = state.render_screen_cached().ok()?;
+    if base.width != cur_w || base.height != cur_h {
+        return Some([0, 0, cur_w, cur_h]);
+    }
+    capture::diff_rgba_stats(&base.rgba, cur_after, cur_w, cur_h, 4).map(|s| s.bbox)
+}
+
 fn resolve_wait_after_region(
     region: Option<Rect>,
     window_id: Option<u64>,
     window_query: Option<&str>,
     state: &mut UnboxCompositor,
 ) -> Option<Rect> {
-    region.map(|r| {
+    let sw = state.resolution.width;
+    let sh = state.resolution.height;
+    region.and_then(|r| {
         if (window_id.is_some() || window_query.is_some())
             && let Ok(w) = state.resolve_window(window_id, window_query)
         {
-            Rect {
-                x: r.x + w.x,
-                y: r.y + w.y,
-                width: r.width,
-                height: r.height,
-            }
+            clamp_rect_to_screen(
+                r.x.saturating_add(w.x),
+                r.y.saturating_add(w.y),
+                r.width,
+                r.height,
+                sw,
+                sh,
+            )
         } else {
-            r
+            clamp_rect_to_screen(r.x, r.y, r.width, r.height, sw, sh)
+        }
+    })
+}
+
+fn resolve_wait_after_changed_box(
+    changed_box: Option<[u32; 4]>,
+    window_id: Option<u64>,
+    window_query: Option<&str>,
+    state: &mut UnboxCompositor,
+) -> Option<[u32; 4]> {
+    let sw = state.resolution.width;
+    let sh = state.resolution.height;
+    changed_box.and_then(|[bx, by, bw, bh]| {
+        if (window_id.is_some() || window_query.is_some())
+            && let Ok(w) = state.resolve_window(window_id, window_query)
+        {
+            let sx = i64::from(bx).saturating_add(i64::from(w.x));
+            let sy = i64::from(by).saturating_add(i64::from(w.y));
+            let clamped = clamp_rect_to_screen(
+                sx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                sy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                bw,
+                bh,
+                sw,
+                sh,
+            )?;
+            Some([
+                clamped.x as u32,
+                clamped.y as u32,
+                clamped.width,
+                clamped.height,
+            ])
+        } else {
+            let clamped = clamp_rect_to_screen(bx as i32, by as i32, bw, bh, sw, sh)?;
+            Some([
+                clamped.x as u32,
+                clamped.y as u32,
+                clamped.width,
+                clamped.height,
+            ])
         }
     })
 }
@@ -656,7 +1393,10 @@ fn is_mutating_agent_request(req: &DaemonRequest) -> bool {
 /// While a human holds interactive `[CONTROL]` in `unbox watch`, pump Wayland
 /// and watcher sockets smoothly until they release control (or `max_wait`
 /// elapses) so agent RPCs never fight the human's cursor or keyboard.
+#[allow(clippy::too_many_arguments)]
 fn wait_until_human_releases_control(
+    ctrl: &mut DaemonControl<'_>,
+    config: &DaemonConfig,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -664,10 +1404,14 @@ fn wait_until_human_releases_control(
     max_wait: Duration,
 ) -> bool {
     let deadline = Instant::now() + max_wait;
-    while state.watch.has_active_controller() && Instant::now() < deadline {
+    while state.watch.has_active_controller()
+        && Instant::now() < deadline
+        && !ctrl.shutdown_requested
+    {
         pump_wayland(display, wl_listener, state, last_frame_tick);
-        if !state.watch.has_active_controller() {
-            return true;
+        service_ctl_during_wait(ctrl, state, config);
+        if !state.watch.has_active_controller() || ctrl.shutdown_requested {
+            return !state.watch.has_active_controller();
         }
         let rem = deadline
             .saturating_duration_since(Instant::now())
@@ -675,7 +1419,7 @@ fn wait_until_human_releases_control(
         wait_wayland_or_timeout(
             display,
             wl_listener,
-            None,
+            ctrl,
             state,
             rem,
             last_frame_tick,
@@ -706,8 +1450,10 @@ fn spawn_desktop_notification(session_id: &str, reason: &str) {
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_rpc(
     req: DaemonRequest,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -717,6 +1463,8 @@ fn dispatch_rpc(
     pump_wayland(display, wl_listener, state, last_frame_tick);
     if is_mutating_agent_request(&req) && state.watch.has_active_controller() {
         let released = wait_until_human_releases_control(
+            ctrl,
+            config,
             display,
             wl_listener,
             state,
@@ -742,6 +1490,7 @@ fn dispatch_rpc(
     }
     dispatch_rpc_inner(
         req,
+        ctrl,
         display,
         wl_listener,
         state,
@@ -754,6 +1503,7 @@ fn dispatch_rpc(
 #[allow(clippy::too_many_arguments)]
 fn dispatch_rpc_inner(
     req: DaemonRequest,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -767,49 +1517,7 @@ fn dispatch_rpc_inner(
         DaemonRequest::Ping => DaemonResponse::Ok {
             data: json!({"ok": true}),
         },
-        DaemonRequest::Status => {
-            let windows = state.list_windows();
-            let popups = state.list_popups();
-            let pointer_constraint = state.pointer_constraint_kind();
-            let mut data = json!({
-                "running": true,
-                "session_id": config.session_id,
-                "resolution": state.resolution.to_string(),
-                "width": state.resolution.width,
-                "height": state.resolution.height,
-                "windows": windows.len(),
-                "focused_window_id": state.focused_window_id,
-                "renderer": state.renderer.kind_name(),
-                "shots_dir": config.paths.shots.display().to_string(),
-                "out_dir": config.paths.out.display().to_string(),
-                "in_dir": config.paths.input.display().to_string(),
-                "policy": config.policy,
-            });
-            if let Some(obj) = data.as_object_mut() {
-                if state.watch.has_active_controller() {
-                    obj.insert("human_control".into(), json!(true));
-                }
-                if pointer_constraint != Some("locked") {
-                    obj.insert(
-                        "pointer".into(),
-                        json!([
-                            state.pointer_pos.x.round() as i32,
-                            state.pointer_pos.y.round() as i32
-                        ]),
-                    );
-                }
-                if !popups.is_empty() {
-                    obj.insert("popup_count".into(), json!(popups.len()));
-                }
-                if let Some(constraint) = pointer_constraint {
-                    obj.insert("pointer_constraint".into(), json!(constraint));
-                }
-                if let Some(d) = state.xwayland_display {
-                    obj.insert("xwayland".into(), json!(format!(":{d}")));
-                }
-            }
-            DaemonResponse::Ok { data }
-        }
+        DaemonRequest::Status => build_status_response(state, config),
         DaemonRequest::Resize { width, height } => match Resolution::new(width, height) {
             Ok(res) => {
                 state.resize_output(res);
@@ -1027,10 +1735,23 @@ fn dispatch_rpc_inner(
                     } else {
                         config.paths.shots.join(raw_name)
                     };
-                    if custom_save && let Some(parent) = out_path.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    if fs::write(&out_path, &encoded.bytes).is_ok() {
+                    if custom_save {
+                        if let Some(parent) = out_path.parent()
+                            && let Err(source) = fs::create_dir_all(parent)
+                        {
+                            return err_resp(Error::Io {
+                                path: parent.to_path_buf(),
+                                source,
+                            });
+                        }
+                        if let Err(source) = fs::write(&out_path, &encoded.bytes) {
+                            return err_resp(Error::Io {
+                                path: out_path,
+                                source,
+                            });
+                        }
+                        Some(out_path.display().to_string())
+                    } else if fs::write(&out_path, &encoded.bytes).is_ok() {
                         Some(out_path.display().to_string())
                     } else {
                         None
@@ -1089,8 +1810,12 @@ fn dispatch_rpc_inner(
                             || r.y < 0
                             || r.width == 0
                             || r.height == 0
-                            || r.x as u32 + r.width > rendered.width
-                            || r.y as u32 + r.height > rendered.height
+                            || (r.x as u32)
+                                .checked_add(r.width)
+                                .is_none_or(|end| end > rendered.width)
+                            || (r.y as u32)
+                                .checked_add(r.height)
+                                .is_none_or(|end| end > rendered.height)
                         {
                             return err_resp(Error::InvalidArgument(format!(
                                 "region [{}, {}, {}, {}] outside image {}x{}",
@@ -1101,14 +1826,24 @@ fn dispatch_rpc_inner(
                     }
                     None => (rendered.width, rendered.height),
                 };
+                state.record_observed_frame(
+                    target_id,
+                    rendered.width,
+                    rendered.height,
+                    &rendered.rgba,
+                );
                 let unchanged = state
                     .last_shot_key
                     .as_ref()
                     .is_some_and(|k| k.frame_gen == state.frame_gen && k.window_id == target_id);
-                let sha256 = state
-                    .last_frame_hash
-                    .clone()
-                    .unwrap_or_else(|| format!("gen-{:016x}", state.frame_gen));
+                let sha256 = if unchanged {
+                    state
+                        .last_frame_hash
+                        .clone()
+                        .unwrap_or_else(|| format!("gen-{:016x}", state.frame_gen))
+                } else {
+                    format!("gen-{:016x}", state.frame_gen)
+                };
                 let meta = ScreenshotMeta {
                     width: out_w,
                     height: out_h,
@@ -1247,10 +1982,23 @@ fn dispatch_rpc_inner(
                 } else {
                     config.paths.shots.join(raw_name)
                 };
-                if custom_save && let Some(parent) = out_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if fs::write(&out_path, &encoded.bytes).is_ok() {
+                if custom_save {
+                    if let Some(parent) = out_path.parent()
+                        && let Err(source) = fs::create_dir_all(parent)
+                    {
+                        return err_resp(Error::Io {
+                            path: parent.to_path_buf(),
+                            source,
+                        });
+                    }
+                    if let Err(source) = fs::write(&out_path, &encoded.bytes) {
+                        return err_resp(Error::Io {
+                            path: out_path,
+                            source,
+                        });
+                    }
+                    Some(out_path.display().to_string())
+                } else if fs::write(&out_path, &encoded.bytes).is_ok() {
                     Some(out_path.display().to_string())
                 } else {
                     None
@@ -1359,6 +2107,7 @@ fn dispatch_rpc_inner(
             crop_pad,
             grid,
             config,
+            ctrl,
             display,
             wl_listener,
             state,
@@ -1417,6 +2166,7 @@ fn dispatch_rpc_inner(
             crop_pad,
             grid,
             config,
+            ctrl,
             display,
             wl_listener,
             state,
@@ -1521,6 +2271,7 @@ fn dispatch_rpc_inner(
             after,
             grid,
             config,
+            ctrl,
             display,
             wl_listener,
             state,
@@ -1557,6 +2308,7 @@ fn dispatch_rpc_inner(
             crop_pad,
             grid,
             config,
+            ctrl,
             display,
             wl_listener,
             state,
@@ -1577,6 +2329,7 @@ fn dispatch_rpc_inner(
             continue_on_error,
             after,
             grid,
+            ctrl,
             display,
             wl_listener,
             state,
@@ -1594,6 +2347,7 @@ fn dispatch_rpc_inner(
             after,
             grid,
             config,
+            ctrl,
             display,
             wl_listener,
             state,
@@ -1611,6 +2365,7 @@ fn dispatch_rpc_inner(
             net,
             mounts,
             config,
+            ctrl,
             display,
             wl_listener,
             state,
@@ -1652,6 +2407,7 @@ fn handle_batch(
     continue_on_error: bool,
     batch_after: AfterAction,
     batch_grid: u32,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -1671,32 +2427,31 @@ fn handle_batch(
     }
     let delay = step_delay_ms.min(2000);
     let total_steps = steps.len();
+    let batch_before_frame = (batch_after == AfterAction::ChangedCrop)
+        .then(|| state.render_rgba(None).ok())
+        .flatten();
 
-    // Only encode the final image-producing step; intermediate unsaved
-    // screenshots bypass PNG/JPEG encoding and auto-save completely.
-    let last_image_idx = steps.iter().rposition(|s| {
+    // Only skip encoding an intermediate unsaved Screenshot when a later step
+    // (or batch_after) is guaranteed to produce an image on success. Do not
+    // count conditional `ChangedCrop` steps (which return no image when
+    // unchanged) or skip under `continue_on_error` when `batch_after == None`.
+    let last_guaranteed_image_idx = steps.iter().rposition(|s| {
         matches!(
             s.request,
             DaemonRequest::Screenshot {
                 no_image: false,
                 ..
             } | DaemonRequest::Pointer {
-                after: AfterAction::ChangedCrop
-                    | AfterAction::RegionCrop
-                    | AfterAction::Full
-                    | AfterAction::Thumbnail,
+                after: AfterAction::RegionCrop | AfterAction::Full | AfterAction::Thumbnail,
                 ..
             } | DaemonRequest::Keyboard {
-                after: AfterAction::ChangedCrop
-                    | AfterAction::RegionCrop
-                    | AfterAction::Full
-                    | AfterAction::Thumbnail,
+                after: AfterAction::RegionCrop | AfterAction::Full | AfterAction::Thumbnail,
                 ..
             } | DaemonRequest::Wait {
-                after: AfterAction::ChangedCrop
-                    | AfterAction::RegionCrop
-                    | AfterAction::Full
-                    | AfterAction::Thumbnail,
+                after: AfterAction::RegionCrop | AfterAction::Full | AfterAction::Thumbnail,
+                ..
+            } | DaemonRequest::Exec {
+                after: AfterAction::Full | AfterAction::Thumbnail,
                 ..
             }
         )
@@ -1712,6 +2467,18 @@ fn handle_batch(
 
     for (idx, step) in steps.into_iter().enumerate() {
         pump_wayland(display, wl_listener, state, last_frame_tick);
+        service_ctl_during_wait(ctrl, state, config);
+        if ctrl.shutdown_requested {
+            release_batch_held_inputs(
+                batch_held_keys,
+                batch_held_buttons,
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
+            return err_resp(Error::Protocol("daemon shutting down during batch".into()));
+        }
         if state.watch.has_active_controller() {
             release_batch_held_inputs(
                 batch_held_keys,
@@ -1722,6 +2489,8 @@ fn handle_batch(
                 last_frame_tick,
             );
             let released = wait_until_human_releases_control(
+                ctrl,
+                config,
                 display,
                 wl_listener,
                 state,
@@ -1749,6 +2518,11 @@ fn handle_batch(
                 AfterAction::Thumbnail
             };
             let cap_grid = if batch_grid > 0 { batch_grid } else { 100 };
+            let cbox = if cap_mode == AfterAction::ChangedCrop {
+                compute_screen_changed_box(batch_before_frame.as_ref(), state)
+            } else {
+                None
+            };
             if let DaemonResponse::Batch {
                 data: cap_meta,
                 image_base64: cap_b64,
@@ -1756,7 +2530,7 @@ fn handle_batch(
             } = attach_after_capture(
                 json!({}),
                 cap_mode,
-                None,
+                cbox,
                 None,
                 true,
                 24,
@@ -1832,16 +2606,19 @@ fn handle_batch(
             tool: tool.clone(),
             label: label.clone(),
         });
+        let will_have_later_image = batch_after != AfterAction::None
+            || (!continue_on_error && last_guaranteed_image_idx.is_some_and(|last| idx < last));
         let skip_encode = matches!(
             request,
             DaemonRequest::Screenshot {
                 save_path: None,
                 ..
             }
-        ) && last_image_idx != Some(idx);
+        ) && will_have_later_image;
 
         let resp = dispatch_rpc_inner(
             request,
+            ctrl,
             display,
             wl_listener,
             state,
@@ -1903,8 +2680,9 @@ fn handle_batch(
                     last_screenshot_meta = Some(data.clone());
                 }
                 trace.push(format_batch_trace(idx, &tool, label.as_deref(), &data));
-                let keep =
-                    !compact || (data.get("changed").is_some() && data.get("shot_path").is_none());
+                let keep = !compact
+                    || matches!(tool.as_str(), "exec" | "clipboard" | "windows")
+                    || (data.get("changed").is_some() && data.get("shot_path").is_none());
                 if keep {
                     let mut entry = json!({"step": idx, "tool": tool, "result": data});
                     if let Some(lbl) = label
@@ -1980,6 +2758,11 @@ fn handle_batch(
                     let mut final_mime = mime;
                     if final_img.is_none() && batch_after != AfterAction::None {
                         flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+                        let cbox = if batch_after == AfterAction::ChangedCrop {
+                            compute_screen_changed_box(batch_before_frame.as_ref(), state)
+                        } else {
+                            None
+                        };
                         if let DaemonResponse::Batch {
                             data: cap_meta,
                             image_base64: cap_b64,
@@ -1987,7 +2770,7 @@ fn handle_batch(
                         } = attach_after_capture(
                             json!({}),
                             batch_after,
-                            None,
+                            cbox,
                             None,
                             true,
                             24,
@@ -2015,8 +2798,10 @@ fn handle_batch(
         }
 
         if delay > 0 && idx + 1 < total_steps {
-            pump_for(
+            pump_for_with_ctl(
                 Duration::from_millis(delay),
+                ctrl,
+                config,
                 display,
                 wl_listener,
                 state,
@@ -2056,10 +2841,15 @@ fn handle_batch(
 
     if batch_after != AfterAction::None {
         flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+        let cbox = if batch_after == AfterAction::ChangedCrop {
+            compute_screen_changed_box(batch_before_frame.as_ref(), state)
+        } else {
+            None
+        };
         return attach_after_capture(
             summary,
             batch_after,
-            None,
+            cbox,
             None,
             true,
             24,
@@ -2315,11 +3105,17 @@ fn handle_pointer(
     crop_pad: u32,
     grid: u32,
     config: &DaemonConfig,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
+    if after == AfterAction::RegionCrop && region.is_none() {
+        return err_resp(Error::InvalidArgument(
+            "after='region_crop' requires region [x, y, width, height]".into(),
+        ));
+    }
     if let Some(pct) = min_change_pct
         && (!pct.is_finite() || !(0.0..=100.0).contains(&pct))
     {
@@ -2403,23 +3199,160 @@ fn handle_pointer(
         Err(err) => return err_resp(err),
     };
 
+    let locked = state.pointer_constraint_kind() == Some("locked");
+    // Validate action arguments up front before pressing modifiers or mutating input state.
+    match action {
+        PointerOp::Move => {
+            if dx.is_some() || dy.is_some() {
+                if x.is_some() || y.is_some() {
+                    return err_resp(Error::InvalidArgument(
+                        "specify either absolute x/y or relative dx/dy, not both".into(),
+                    ));
+                }
+            } else if locked {
+                return err_resp(Error::InvalidArgument(
+                    "pointer is locked by the focused client; use relative dx/dy instead of absolute x/y".into(),
+                ));
+            } else if steps.is_some() {
+                return err_resp(Error::InvalidArgument(
+                    "steps requires relative dx or dy".into(),
+                ));
+            }
+        }
+        PointerOp::Click => {
+            if let Err(err) = keys::mouse_button_code(button) {
+                return err_resp(err);
+            }
+            if dx.is_some() || dy.is_some() {
+                if x.is_some() || y.is_some() {
+                    return err_resp(Error::InvalidArgument(
+                        "specify either absolute x/y or relative dx/dy, not both".into(),
+                    ));
+                }
+            } else {
+                if steps.is_some() {
+                    return err_resp(Error::InvalidArgument(
+                        "steps requires relative dx or dy".into(),
+                    ));
+                }
+                if locked && (x.is_some() || y.is_some()) {
+                    return err_resp(Error::InvalidArgument(
+                        "pointer is locked by the focused client; omit absolute x/y or use relative dx/dy".into(),
+                    ));
+                }
+            }
+        }
+        PointerOp::Drag => {
+            if let Err(err) = keys::mouse_button_code(button) {
+                return err_resp(err);
+            }
+            if dx.is_some() || dy.is_some() {
+                if x.is_some() || y.is_some() || to_x.is_some() || to_y.is_some() {
+                    return err_resp(Error::InvalidArgument(
+                        "specify either absolute x/y/to_x/to_y or relative dx/dy on drag, not both"
+                            .into(),
+                    ));
+                }
+            } else {
+                if locked {
+                    return err_resp(Error::InvalidArgument(
+                        "pointer is locked by the focused client; use relative dx/dy instead of absolute x/y/to_x/to_y on drag".into(),
+                    ));
+                }
+                if steps.is_some() {
+                    return err_resp(Error::InvalidArgument(
+                        "steps requires relative dx or dy".into(),
+                    ));
+                }
+                if to_x.is_none() || to_y.is_none() {
+                    return err_resp(Error::InvalidArgument(
+                        "drag requires to_x and to_y (or relative dx/dy)".into(),
+                    ));
+                }
+            }
+        }
+        PointerOp::DragPath => {
+            if locked {
+                return err_resp(Error::InvalidArgument(
+                    "pointer is locked by the focused client; drag_path requires absolute coordinates".into(),
+                ));
+            }
+            if points.is_empty() || points.len() > 200 {
+                return err_resp(Error::InvalidArgument(
+                    "drag_path requires between 1 and 200 [x, y] points".into(),
+                ));
+            }
+            if x.is_some()
+                || y.is_some()
+                || to_x.is_some()
+                || to_y.is_some()
+                || dx.is_some()
+                || dy.is_some()
+                || steps.is_some()
+            {
+                return err_resp(Error::InvalidArgument(
+                    "drag_path points are mutually exclusive with x/y/to_x/to_y/dx/dy/steps".into(),
+                ));
+            }
+            if let Err(err) = keys::mouse_button_code(button) {
+                return err_resp(err);
+            }
+        }
+        PointerOp::Down | PointerOp::Up => {
+            if let Err(err) = keys::mouse_button_code(button) {
+                return err_resp(err);
+            }
+            if dx.is_some() || dy.is_some() {
+                if x.is_some() || y.is_some() {
+                    return err_resp(Error::InvalidArgument(
+                        "specify either absolute x/y or relative dx/dy, not both".into(),
+                    ));
+                }
+            } else {
+                if steps.is_some() {
+                    return err_resp(Error::InvalidArgument(
+                        "steps requires relative dx or dy".into(),
+                    ));
+                }
+                if locked && (x.is_some() || y.is_some()) {
+                    return err_resp(Error::InvalidArgument(
+                        "pointer is locked by the focused client; omit absolute x/y or use relative dx/dy".into(),
+                    ));
+                }
+            }
+        }
+        PointerOp::Scroll => {
+            if locked && (x.is_some() || y.is_some()) {
+                return err_resp(Error::InvalidArgument(
+                    "pointer is locked by the focused client; omit absolute x/y on scroll".into(),
+                ));
+            }
+        }
+    }
+
     let want_diff = check_change || expect_change || after != AfterAction::None;
     let cur_x = state.pointer_pos.x.round() as i32;
     let cur_y = state.pointer_pos.y.round() as i32;
     let sx = x.map(|v| v + origin.0).unwrap_or(cur_x);
     let sy = y.map(|v| v + origin.1).unwrap_or(cur_y);
 
+    let mut newly_pressed_mods = Vec::new();
     if !mod_codes.is_empty() {
         for &mc in &mod_codes {
-            state.send_evdev(mc, true);
+            if !state.pressed_evdev.contains(&mc) {
+                state.send_evdev(mc, true);
+                newly_pressed_mods.push(mc);
+            }
         }
-        pump_for(
-            Duration::from_millis(mod_pump_ms),
-            display,
-            wl_listener,
-            state,
-            last_frame_tick,
-        );
+        if !newly_pressed_mods.is_empty() {
+            pump_for(
+                Duration::from_millis(mod_pump_ms),
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
+        }
     }
 
     // For Move and Scroll, capture baseline before moving/scrolling.
@@ -2428,7 +3361,6 @@ fn handle_pointer(
     let popups_before = state.list_popups().len();
     let mut before: Option<crate::state::RenderedFrame> = None;
     let mut before_gen = state.frame_gen;
-    let locked = state.pointer_constraint_kind() == Some("locked");
 
     let outcome: Result<serde_json::Value> = (|| match action {
         PointerOp::Move => {
@@ -2774,7 +3706,7 @@ fn handle_pointer(
             });
             pump_wayland(display, wl_listener, state, last_frame_tick);
 
-            let drag_dur_ms = duration_ms.unwrap_or(150);
+            let drag_dur_ms = duration_ms.unwrap_or(150).clamp(10, 5000);
             let drag_steps = (drag_dur_ms / 10).clamp(4, 100) as usize;
             let step_delay = Duration::from_millis((drag_dur_ms / drag_steps as u64).max(2));
             for step in 1..=drag_steps {
@@ -3074,8 +4006,8 @@ fn handle_pointer(
         }
     })();
 
-    if !mod_codes.is_empty() {
-        for &mc in mod_codes.iter().rev() {
+    if !newly_pressed_mods.is_empty() {
+        for &mc in newly_pressed_mods.iter().rev() {
             state.send_evdev(mc, false);
         }
         pump_for(
@@ -3105,6 +4037,7 @@ fn handle_pointer(
         crop_pad,
         grid,
         config,
+        ctrl,
         display,
         wl_listener,
         state,
@@ -3129,6 +4062,7 @@ fn finish_with_change_check(
     crop_pad: u32,
     grid: u32,
     config: &DaemonConfig,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -3141,8 +4075,10 @@ fn finish_with_change_check(
         Err(err) => return err_resp(err),
     };
     if wait_ms > 0 {
-        pump_for(
+        pump_for_with_ctl(
             Duration::from_millis(wait_ms.min(15_000)),
+            ctrl,
+            config,
             display,
             wl_listener,
             state,
@@ -3236,7 +4172,7 @@ fn finish_with_change_check(
             wait_wayland_or_timeout(
                 display,
                 wl_listener,
-                None,
+                ctrl,
                 state,
                 deadline
                     .saturating_duration_since(now)
@@ -3244,6 +4180,10 @@ fn finish_with_change_check(
                 last_frame_tick,
                 !state.windows.is_empty(),
             );
+            service_ctl_during_wait(ctrl, state, config);
+            if ctrl.shutdown_requested {
+                break;
+            }
         }
 
         // When capturing an `after` image, wait one brief quiet window after the
@@ -3257,7 +4197,7 @@ fn finish_with_change_check(
             let mut quiet_since = Instant::now();
             let mut seen_gen = last_checked_gen;
             let mut seen_popups = state.list_popups().len();
-            while Instant::now() < grace_deadline {
+            while Instant::now() < grace_deadline && !ctrl.shutdown_requested {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
                 let cur_popups = state.list_popups().len();
                 if state.has_screen_changed_since(seen_gen) || cur_popups != seen_popups {
@@ -3275,7 +4215,7 @@ fn finish_with_change_check(
                 wait_wayland_or_timeout(
                     display,
                     wl_listener,
-                    None,
+                    ctrl,
                     state,
                     rem,
                     last_frame_tick,
@@ -3557,11 +4497,17 @@ fn handle_keyboard(
     crop_pad: u32,
     grid: u32,
     config: &DaemonConfig,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
+    if after == AfterAction::RegionCrop && region.is_none() {
+        return err_resp(Error::InvalidArgument(
+            "after='region_crop' requires region [x, y, width, height]".into(),
+        ));
+    }
     if let Some(m) = method
         && !matches!(m, "auto" | "keys" | "paste")
     {
@@ -3684,6 +4630,253 @@ fn handle_keyboard(
         InputPace::Slow => 60,
     };
 
+    // Reject absolute pointer targeting on locked pointers before any side
+    // effects (even when focus_click == 0, since pointer_move would emit
+    // unintended relative motion while locked).
+    if (x.is_some() || y.is_some()) && state.pointer_constraint_kind() == Some("locked") {
+        return err_resp(Error::InvalidArgument(
+            "pointer is locked by the focused client; x/y targeting requires an unlocked pointer"
+                .into(),
+        ));
+    }
+
+    // Validate all action arguments and complete any host approval prompt for
+    // `text_file` BEFORE focusing, moving the pointer, or sending `focus_click`.
+    enum PreparedKeyAction<'a> {
+        TypeFile(Vec<keys::KeyPress>),
+        TypeKeys(&'a str, Vec<keys::KeyPress>),
+        TypePaste(&'a str),
+        Tap(&'a str, keys::KeyPress),
+        Down(&'a str, keys::KeyPress),
+        Up(&'a str, keys::KeyPress),
+        Hotkey(&'a str, Vec<u32>, keys::KeyPress),
+        ReleaseAll,
+    }
+
+    let prepared = match action {
+        KeyOp::Type => {
+            if let Some(raw_file) = text_file {
+                if text.is_some() {
+                    return err_resp(Error::InvalidArgument(
+                        "specify either text or text_file, not both".into(),
+                    ));
+                }
+                let canon = match access::validate_type_file_path(
+                    raw_file,
+                    &config.host_home,
+                    &config.paths,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => return err_resp(err),
+                };
+                // Open with O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK BEFORE prompting
+                // so the file cannot be swapped to a symlink/FIFO or grown during
+                // the prompt.
+                let fd = match open(
+                    &canon,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(err) => {
+                        return err_resp(Error::Io {
+                            path: canon,
+                            source: err.into(),
+                        });
+                    }
+                };
+                let file = fs::File::from(fd);
+                let meta = match file.metadata() {
+                    Ok(m) => m,
+                    Err(source) => {
+                        return err_resp(Error::Io {
+                            path: canon,
+                            source,
+                        });
+                    }
+                };
+                if !meta.is_file() {
+                    return err_resp(Error::InvalidArgument(format!(
+                        "text_file '{}' must be a regular file",
+                        canon.display()
+                    )));
+                }
+                if meta.len() > access::MAX_TYPE_FILE_BYTES {
+                    return err_resp(Error::InvalidArgument(format!(
+                        "text_file '{}' exceeds {} byte limit",
+                        canon.display(),
+                        access::MAX_TYPE_FILE_BYTES
+                    )));
+                }
+                let preapproved = access::is_type_file_preapproved(
+                    &canon,
+                    &config.paths,
+                    &config.policy.allow_type_file_dirs,
+                );
+                if !preapproved {
+                    if let Some(last_denied) = state.last_access_denial {
+                        let elapsed = last_denied.elapsed().as_secs();
+                        if elapsed < access::DENIAL_COOLDOWN_SECS {
+                            let wait = access::DENIAL_COOLDOWN_SECS - elapsed;
+                            return err_resp(Error::InvalidArgument(format!(
+                                "access request was recently denied; wait {wait}s before requesting again"
+                            )));
+                        }
+                    }
+                    if !access::has_host_display() {
+                        return err_resp(Error::Protocol(
+                            "cannot display interactive approval overlay for text_file because no host WAYLAND_DISPLAY or DISPLAY is available; start unbox with --allow-type-file <DIR> or stage the file into /sandbox/in".into(),
+                        ));
+                    }
+                    let nonce = match access::generate_request_nonce() {
+                        Ok(n) => n,
+                        Err(err) => return err_resp(err),
+                    };
+                    let spec = AccessPromptSpec {
+                        request_id: nonce,
+                        session_id: config.session_id.clone(),
+                        reason: format!(
+                            "Type contents of host file '{}' into the focused window (contents are never shown to the agent)",
+                            canon.display()
+                        ),
+                        net: false,
+                        mounts: Vec::new(),
+                        type_file: Some(canon.clone()),
+                        timeout_secs: access::PROMPT_TIMEOUT_SECS,
+                    };
+                    let prompt_outcome = match run_host_prompt(
+                        &spec,
+                        config,
+                        ctrl,
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    ) {
+                        Ok(o) => o,
+                        Err(err) => return err_resp(err),
+                    };
+                    if !prompt_outcome.approved {
+                        state.last_access_denial = Some(Instant::now());
+                        return err_resp(Error::Protocol(format!(
+                            "host user {} typing file '{}'",
+                            prompt_outcome.status.as_str(),
+                            canon.display()
+                        )));
+                    }
+                }
+                let mut bytes = Vec::new();
+                if let Err(source) = file
+                    .take(access::MAX_TYPE_FILE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                {
+                    return err_resp(Error::Io {
+                        path: canon,
+                        source,
+                    });
+                }
+                if bytes.len() as u64 > access::MAX_TYPE_FILE_BYTES {
+                    return err_resp(Error::InvalidArgument(format!(
+                        "text_file '{}' exceeds {} byte limit",
+                        canon.display(),
+                        access::MAX_TYPE_FILE_BYTES
+                    )));
+                }
+                let raw_text = match String::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return err_resp(Error::InvalidArgument(
+                            "text_file must contain valid UTF-8 text".into(),
+                        ));
+                    }
+                };
+                let secret_text = raw_text.trim_end_matches(['\r', '\n']);
+                let presses: Vec<keys::KeyPress> = match secret_text
+                    .chars()
+                    .map(|ch| {
+                        keys::lookup_char(ch).ok_or_else(|| {
+                            Error::InvalidArgument(
+                                "text_file contains a character unsupported by method='keys'"
+                                    .into(),
+                            )
+                        })
+                    })
+                    .collect::<Result<_>>()
+                {
+                    Ok(p) => p,
+                    Err(err) => return err_resp(err),
+                };
+                PreparedKeyAction::TypeFile(presses)
+            } else {
+                let Some(text) = text else {
+                    return err_resp(Error::InvalidArgument("text is required".into()));
+                };
+                if text.len() > 65_536 {
+                    return err_resp(Error::InvalidArgument("text exceeds 65536 bytes".into()));
+                }
+                let use_paste = match method.unwrap_or("auto") {
+                    "paste" => true,
+                    "keys" => false,
+                    _ => !text.is_ascii() || text.len() > 128,
+                };
+                if use_paste {
+                    PreparedKeyAction::TypePaste(text)
+                } else {
+                    let presses: Vec<keys::KeyPress> = match text
+                        .chars()
+                        .map(|ch| {
+                            keys::lookup_char(ch).ok_or_else(|| {
+                                Error::InvalidArgument(format!("unmapped char: {ch:?}"))
+                            })
+                        })
+                        .collect::<Result<_>>()
+                    {
+                        Ok(p) => p,
+                        Err(err) => return err_resp(err),
+                    };
+                    PreparedKeyAction::TypeKeys(text, presses)
+                }
+            }
+        }
+        KeyOp::Tap => {
+            let Some(name) = key else {
+                return err_resp(Error::InvalidArgument("key is required".into()));
+            };
+            match keys::lookup_key(name) {
+                Ok(kp) => PreparedKeyAction::Tap(name, kp),
+                Err(err) => return err_resp(err),
+            }
+        }
+        KeyOp::Down => {
+            let Some(name) = key else {
+                return err_resp(Error::InvalidArgument("key is required".into()));
+            };
+            match keys::lookup_key(name) {
+                Ok(kp) => PreparedKeyAction::Down(name, kp),
+                Err(err) => return err_resp(err),
+            }
+        }
+        KeyOp::Up => {
+            let Some(name) = key else {
+                return err_resp(Error::InvalidArgument("key is required".into()));
+            };
+            match keys::lookup_key(name) {
+                Ok(kp) => PreparedKeyAction::Up(name, kp),
+                Err(err) => return err_resp(err),
+            }
+        }
+        KeyOp::Hotkey => {
+            let Some(raw) = combo else {
+                return err_resp(Error::InvalidArgument("combo is required".into()));
+            };
+            match keys::parse_combo(raw) {
+                Ok((mods, kp)) => PreparedKeyAction::Hotkey(raw, mods, kp),
+                Err(err) => return err_resp(err),
+            }
+        }
+        KeyOp::ReleaseAll => PreparedKeyAction::ReleaseAll,
+    };
+
     let origin = if window_id.is_some() || window_query.is_some() {
         match state.resolve_window(window_id, window_query) {
             Ok(w) => {
@@ -3719,9 +4912,9 @@ fn handle_keyboard(
 
     // Optional pre-keyboard pointer targeting for pointer-routed apps.
     if let (Some(px), Some(py)) = (x, y) {
-        if focus_click > 0 && state.pointer_constraint_kind() == Some("locked") {
+        if state.pointer_constraint_kind() == Some("locked") {
             return err_resp(Error::InvalidArgument(
-                "pointer is locked by the focused client; focus_click requires an unlocked pointer"
+                "pointer is locked by the focused client; x/y targeting requires an unlocked pointer"
                     .into(),
             ));
         }
@@ -3797,141 +4990,44 @@ fn handle_keyboard(
             );
         }
 
-        let mut res = match action {
-            KeyOp::Type => {
-                if let Some(raw_file) = text_file {
-                    if text.is_some() {
-                        return Err(Error::InvalidArgument(
-                            "specify either text or text_file, not both".into(),
-                        ));
-                    }
-                    let canon = access::validate_type_file_path(
-                        raw_file,
-                        &config.host_home,
-                        &config.paths,
-                    )?;
-                    let preapproved = access::is_type_file_preapproved(
-                        &canon,
-                        &config.paths,
-                        &config.policy.allow_type_file_dirs,
+        let mut res = match prepared {
+            PreparedKeyAction::TypeFile(presses) => {
+                if clear {
+                    send_clear_field(
+                        hk_mod_ms,
+                        hk_hold_ms,
+                        hk_rel_ms,
+                        hk_after_ms,
+                        aux_tap_ms,
+                        tap_after_ms,
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
                     );
-                    if !preapproved {
-                        if let Some(last_denied) = state.last_access_denial {
-                            let elapsed = last_denied.elapsed().as_secs();
-                            if elapsed < access::DENIAL_COOLDOWN_SECS {
-                                let wait = access::DENIAL_COOLDOWN_SECS - elapsed;
-                                return Err(Error::InvalidArgument(format!(
-                                    "access request was recently denied; wait {wait}s before requesting again"
-                                )));
-                            }
-                        }
-                        if !access::has_host_display() {
-                            return Err(Error::Protocol(
-                            "cannot display interactive approval overlay for text_file because no host WAYLAND_DISPLAY or DISPLAY is available; start unbox with --allow-type-file <DIR> or stage the file into /sandbox/in".into(),
-                        ));
-                        }
-                        let nonce = access::generate_request_nonce()?;
-                        let spec = AccessPromptSpec {
-                            request_id: nonce,
-                            session_id: config.session_id.clone(),
-                            reason: format!(
-                                "Type contents of host file '{}' into the focused window (contents are never shown to the agent)",
-                                canon.display()
-                            ),
-                            net: false,
-                            mounts: Vec::new(),
-                            type_file: Some(canon.clone()),
-                            timeout_secs: access::PROMPT_TIMEOUT_SECS,
-                        };
-                        let prompt_outcome =
-                            run_host_prompt(&spec, display, wl_listener, state, last_frame_tick)?;
-                        if !prompt_outcome.approved {
-                            state.last_access_denial = Some(Instant::now());
-                            return Err(Error::Protocol(format!(
-                                "host user {} typing file '{}'",
-                                prompt_outcome.status.as_str(),
-                                canon.display()
-                            )));
-                        }
-                    }
-                    let bytes = fs::read(&canon).map_err(|source| Error::Io {
-                        path: canon.clone(),
-                        source,
-                    })?;
-                    if bytes.len() as u64 > access::MAX_TYPE_FILE_BYTES {
-                        return Err(Error::InvalidArgument(format!(
-                            "text_file '{}' exceeds {} byte limit",
-                            canon.display(),
-                            access::MAX_TYPE_FILE_BYTES
-                        )));
-                    }
-                    let raw_text = String::from_utf8(bytes).map_err(|_| {
-                        Error::InvalidArgument("text_file must contain valid UTF-8 text".into())
-                    })?;
-                    let secret_text = raw_text.trim_end_matches(['\r', '\n']);
-                    // Always type via keystrokes (never clipboard) and redact the
-                    // content from logs, events, errors, and MCP responses.
-                    let presses: Vec<keys::KeyPress> = secret_text
-                        .chars()
-                        .map(|ch| {
-                            keys::lookup_char(ch).ok_or_else(|| {
-                                Error::InvalidArgument(
-                                    "text_file contains a character unsupported by method='keys'"
-                                        .into(),
-                                )
-                            })
-                        })
-                        .collect::<Result<_>>()?;
-                    if clear {
-                        send_clear_field(
-                            hk_mod_ms,
-                            hk_hold_ms,
-                            hk_rel_ms,
-                            hk_after_ms,
-                            aux_tap_ms,
-                            tap_after_ms,
+                }
+                let chars = presses.len();
+                state.emit_event(AgentEventKind::Type {
+                    summary: "<redacted file>".into(),
+                    chars,
+                    method: "keys".into(),
+                });
+                let shift_was_held = state.pressed_evdev.contains(&keys::EVDEV_LEFTSHIFT);
+                let mut shift_held = shift_was_held;
+                for kp in presses {
+                    if kp.shift && !shift_held {
+                        state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
+                        shift_held = true;
+                        pump_for(
+                            Duration::from_millis(shift_pump_ms),
                             display,
                             wl_listener,
                             state,
                             last_frame_tick,
                         );
-                    }
-                    let chars = presses.len();
-                    state.emit_event(AgentEventKind::Type {
-                        summary: "<redacted file>".into(),
-                        chars,
-                        method: "keys".into(),
-                    });
-                    let mut shift_held = false;
-                    for kp in presses {
-                        if kp.shift && !shift_held {
-                            state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
-                            shift_held = true;
-                            pump_for(
-                                Duration::from_millis(shift_pump_ms),
-                                display,
-                                wl_listener,
-                                state,
-                                last_frame_tick,
-                            );
-                        } else if !kp.shift && shift_held {
-                            state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
-                            shift_held = false;
-                            pump_for(
-                                Duration::from_millis(shift_pump_ms),
-                                display,
-                                wl_listener,
-                                state,
-                                last_frame_tick,
-                            );
-                        }
-                        state.send_evdev(kp.evdev, true);
-                        pump_for(delay, display, wl_listener, state, last_frame_tick);
-                        state.send_evdev(kp.evdev, false);
-                        pump_for(delay, display, wl_listener, state, last_frame_tick);
-                    }
-                    if shift_held {
+                    } else if !kp.shift && shift_held {
                         state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+                        shift_held = false;
                         pump_for(
                             Duration::from_millis(shift_pump_ms),
                             display,
@@ -3940,182 +5036,196 @@ fn handle_keyboard(
                             last_frame_tick,
                         );
                     }
-                    if submit {
-                        send_submit_return(
-                            aux_tap_ms,
-                            tap_after_ms,
-                            display,
-                            wl_listener,
-                            state,
-                            last_frame_tick,
-                        );
-                    }
-                    json!({
-                        "ok": true,
-                        "typed_file": true,
-                        "chars": chars,
-                        "method": "keys",
-                    })
-                } else {
-                    let text =
-                        text.ok_or_else(|| Error::InvalidArgument("text is required".into()))?;
-                    if text.len() > 65_536 {
-                        return Err(Error::InvalidArgument("text exceeds 65536 bytes".into()));
-                    }
-                    let use_paste = match method.unwrap_or("auto") {
-                        "paste" => true,
-                        "keys" => false,
-                        _ => !text.is_ascii() || text.len() > 128,
-                    };
-                    // Pre-resolve all key presses before clearing or typing so an
-                    // unmapped char never clears a field or leaves Shift stuck.
-                    let presses: Option<Vec<keys::KeyPress>> = if use_paste {
-                        None
-                    } else {
-                        Some(
-                            text.chars()
-                                .map(|ch| {
-                                    keys::lookup_char(ch).ok_or_else(|| {
-                                        Error::InvalidArgument(format!("unmapped char: {ch:?}"))
-                                    })
-                                })
-                                .collect::<Result<_>>()?,
-                        )
-                    };
-                    if clear {
-                        send_clear_field(
-                            hk_mod_ms,
-                            hk_hold_ms,
-                            hk_rel_ms,
-                            hk_after_ms,
-                            aux_tap_ms,
-                            tap_after_ms,
-                            display,
-                            wl_listener,
-                            state,
-                            last_frame_tick,
-                        );
-                    }
-                    state.emit_event(AgentEventKind::Type {
-                        summary: preview_text(text, 32),
-                        chars: text.chars().count(),
-                        method: if use_paste { "paste" } else { "keys" }.into(),
-                    });
-                    if let Some(presses) = presses {
-                        let mut shift_held = false;
-                        for kp in presses {
-                            if kp.shift && !shift_held {
-                                state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
-                                shift_held = true;
-                                pump_for(
-                                    Duration::from_millis(shift_pump_ms),
-                                    display,
-                                    wl_listener,
-                                    state,
-                                    last_frame_tick,
-                                );
-                            } else if !kp.shift && shift_held {
-                                state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
-                                shift_held = false;
-                                pump_for(
-                                    Duration::from_millis(shift_pump_ms),
-                                    display,
-                                    wl_listener,
-                                    state,
-                                    last_frame_tick,
-                                );
-                            }
-                            state.send_evdev(kp.evdev, true);
-                            pump_for(delay, display, wl_listener, state, last_frame_tick);
-                            state.send_evdev(kp.evdev, false);
-                            pump_for(delay, display, wl_listener, state, last_frame_tick);
-                        }
-                        if shift_held {
-                            state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
-                            pump_for(
-                                Duration::from_millis(shift_pump_ms),
-                                display,
-                                wl_listener,
-                                state,
-                                last_frame_tick,
-                            );
-                        }
-                        if submit {
-                            send_submit_return(
-                                aux_tap_ms,
-                                tap_after_ms,
-                                display,
-                                wl_listener,
-                                state,
-                                last_frame_tick,
-                            );
-                        }
-                        json!({"ok": true, "chars": text.chars().count(), "method": "keys"})
-                    } else {
-                        let v_code = keys::lookup_char('v').map(|kp| kp.evdev).unwrap_or(47);
-                        state.set_clipboard(text.to_string());
-                        pump_for(
-                            Duration::from_millis(paste_clip_ms),
-                            display,
-                            wl_listener,
-                            state,
-                            last_frame_tick,
-                        );
-                        state.send_evdev(keys::EVDEV_LEFTCTRL, true);
-                        pump_for(
-                            Duration::from_millis(paste_mod_ms),
-                            display,
-                            wl_listener,
-                            state,
-                            last_frame_tick,
-                        );
-                        state.send_evdev(v_code, true);
-                        pump_for(
-                            Duration::from_millis(paste_hold_ms),
-                            display,
-                            wl_listener,
-                            state,
-                            last_frame_tick,
-                        );
-                        state.send_evdev(v_code, false);
-                        pump_for(
-                            Duration::from_millis(paste_rel_ms),
-                            display,
-                            wl_listener,
-                            state,
-                            last_frame_tick,
-                        );
-                        state.send_evdev(keys::EVDEV_LEFTCTRL, false);
-                        pump_for(
-                            Duration::from_millis(paste_after_ms),
-                            display,
-                            wl_listener,
-                            state,
-                            last_frame_tick,
-                        );
-                        if submit {
-                            send_submit_return(
-                                aux_tap_ms,
-                                tap_after_ms,
-                                display,
-                                wl_listener,
-                                state,
-                                last_frame_tick,
-                            );
-                        }
-                        json!({"ok": true, "chars": text.chars().count(), "method": "paste"})
-                    }
+                    state.send_evdev(kp.evdev, true);
+                    pump_for(delay, display, wl_listener, state, last_frame_tick);
+                    state.send_evdev(kp.evdev, false);
+                    pump_for(delay, display, wl_listener, state, last_frame_tick);
                 }
+                if shift_held != shift_was_held {
+                    state.send_evdev(keys::EVDEV_LEFTSHIFT, shift_was_held);
+                    pump_for(
+                        Duration::from_millis(shift_pump_ms),
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+                if submit {
+                    send_submit_return(
+                        aux_tap_ms,
+                        tap_after_ms,
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+                json!({
+                    "ok": true,
+                    "typed_file": true,
+                    "chars": chars,
+                    "method": "keys",
+                })
             }
-            KeyOp::Tap => {
-                let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
-                let kp = keys::lookup_key(name)?;
+            PreparedKeyAction::TypeKeys(text, presses) => {
+                if clear {
+                    send_clear_field(
+                        hk_mod_ms,
+                        hk_hold_ms,
+                        hk_rel_ms,
+                        hk_after_ms,
+                        aux_tap_ms,
+                        tap_after_ms,
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+                state.emit_event(AgentEventKind::Type {
+                    summary: preview_text(text, 32),
+                    chars: text.chars().count(),
+                    method: "keys".into(),
+                });
+                let shift_was_held = state.pressed_evdev.contains(&keys::EVDEV_LEFTSHIFT);
+                let mut shift_held = shift_was_held;
+                for kp in presses {
+                    if kp.shift && !shift_held {
+                        state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
+                        shift_held = true;
+                        pump_for(
+                            Duration::from_millis(shift_pump_ms),
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                    } else if !kp.shift && shift_held {
+                        state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
+                        shift_held = false;
+                        pump_for(
+                            Duration::from_millis(shift_pump_ms),
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                    }
+                    state.send_evdev(kp.evdev, true);
+                    pump_for(delay, display, wl_listener, state, last_frame_tick);
+                    state.send_evdev(kp.evdev, false);
+                    pump_for(delay, display, wl_listener, state, last_frame_tick);
+                }
+                if shift_held != shift_was_held {
+                    state.send_evdev(keys::EVDEV_LEFTSHIFT, shift_was_held);
+                    pump_for(
+                        Duration::from_millis(shift_pump_ms),
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+                if submit {
+                    send_submit_return(
+                        aux_tap_ms,
+                        tap_after_ms,
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+                json!({"ok": true, "chars": text.chars().count(), "method": "keys"})
+            }
+            PreparedKeyAction::TypePaste(text) => {
+                if clear {
+                    send_clear_field(
+                        hk_mod_ms,
+                        hk_hold_ms,
+                        hk_rel_ms,
+                        hk_after_ms,
+                        aux_tap_ms,
+                        tap_after_ms,
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+                state.emit_event(AgentEventKind::Type {
+                    summary: preview_text(text, 32),
+                    chars: text.chars().count(),
+                    method: "paste".into(),
+                });
+                let v_code = keys::lookup_char('v').map(|kp| kp.evdev).unwrap_or(47);
+                state.set_clipboard(text.to_string());
+                pump_for(
+                    Duration::from_millis(paste_clip_ms),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                let pressed_ctrl = !state.pressed_evdev.contains(&keys::EVDEV_LEFTCTRL);
+                if pressed_ctrl {
+                    state.send_evdev(keys::EVDEV_LEFTCTRL, true);
+                    pump_for(
+                        Duration::from_millis(paste_mod_ms),
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+                state.send_evdev(v_code, true);
+                pump_for(
+                    Duration::from_millis(paste_hold_ms),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                state.send_evdev(v_code, false);
+                pump_for(
+                    Duration::from_millis(paste_rel_ms),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                if pressed_ctrl {
+                    state.send_evdev(keys::EVDEV_LEFTCTRL, false);
+                }
+                pump_for(
+                    Duration::from_millis(paste_after_ms),
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                if submit {
+                    send_submit_return(
+                        aux_tap_ms,
+                        tap_after_ms,
+                        display,
+                        wl_listener,
+                        state,
+                        last_frame_tick,
+                    );
+                }
+                json!({"ok": true, "chars": text.chars().count(), "method": "paste"})
+            }
+            PreparedKeyAction::Tap(name, kp) => {
                 let tap_hold = Duration::from_millis(hold_ms.unwrap_or(delay_ms).clamp(1, 10_000));
                 state.emit_event(AgentEventKind::Key {
                     action: "key".into(),
                     label: name.to_string(),
                 });
-                if kp.shift {
+                let pressed_shift =
+                    kp.shift && !state.pressed_evdev.contains(&keys::EVDEV_LEFTSHIFT);
+                if pressed_shift {
                     state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
                     pump_for(
                         Duration::from_millis(tap_shift_ms),
@@ -4128,7 +5238,7 @@ fn handle_keyboard(
                 state.send_evdev(kp.evdev, true);
                 pump_for(tap_hold, display, wl_listener, state, last_frame_tick);
                 state.send_evdev(kp.evdev, false);
-                if kp.shift {
+                if pressed_shift {
                     pump_for(
                         Duration::from_millis(tap_shift_ms),
                         display,
@@ -4147,9 +5257,7 @@ fn handle_keyboard(
                 );
                 json!({"ok": true, "key": name, "hold_ms": tap_hold.as_millis() as u64})
             }
-            KeyOp::Down => {
-                let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
-                let kp = keys::lookup_key(name)?;
+            PreparedKeyAction::Down(name, kp) => {
                 state.emit_event(AgentEventKind::Key {
                     action: "down".into(),
                     label: name.to_string(),
@@ -4158,9 +5266,7 @@ fn handle_keyboard(
                 pump_wayland(display, wl_listener, state, last_frame_tick);
                 json!({"ok": true, "key": name, "state": "down"})
             }
-            KeyOp::Up => {
-                let name = key.ok_or_else(|| Error::InvalidArgument("key is required".into()))?;
-                let kp = keys::lookup_key(name)?;
+            PreparedKeyAction::Up(name, kp) => {
                 state.emit_event(AgentEventKind::Key {
                     action: "up".into(),
                     label: name.to_string(),
@@ -4169,21 +5275,23 @@ fn handle_keyboard(
                 pump_wayland(display, wl_listener, state, last_frame_tick);
                 json!({"ok": true, "key": name, "state": "up"})
             }
-            KeyOp::Hotkey => {
-                let raw =
-                    combo.ok_or_else(|| Error::InvalidArgument("combo is required".into()))?;
-                let (mods, kp) = keys::parse_combo(raw)?;
+            PreparedKeyAction::Hotkey(raw, mods, kp) => {
                 let need_implicit_shift = kp.shift
                     && !mods.contains(&keys::EVDEV_LEFTSHIFT)
                     && !mods.contains(&keys::EVDEV_RIGHTSHIFT);
                 state.emit_event(AgentEventKind::Hotkey {
                     combo: raw.to_string(),
                 });
+                let mut newly_pressed = Vec::new();
                 for &m in &mods {
-                    state.send_evdev(m, true);
+                    if !state.pressed_evdev.contains(&m) {
+                        state.send_evdev(m, true);
+                        newly_pressed.push(m);
+                    }
                 }
-                if need_implicit_shift {
+                if need_implicit_shift && !state.pressed_evdev.contains(&keys::EVDEV_LEFTSHIFT) {
                     state.send_evdev(keys::EVDEV_LEFTSHIFT, true);
+                    newly_pressed.push(keys::EVDEV_LEFTSHIFT);
                 }
                 // Flush and wait briefly so Wayland clients apply wl_keyboard.modifiers
                 // with an earlier timestamp before receiving the main key press.
@@ -4210,10 +5318,7 @@ fn handle_keyboard(
                     state,
                     last_frame_tick,
                 );
-                if need_implicit_shift {
-                    state.send_evdev(keys::EVDEV_LEFTSHIFT, false);
-                }
-                for &m in mods.iter().rev() {
+                for &m in newly_pressed.iter().rev() {
                     state.send_evdev(m, false);
                 }
                 pump_for(
@@ -4225,7 +5330,7 @@ fn handle_keyboard(
                 );
                 json!({"ok": true, "combo": raw})
             }
-            KeyOp::ReleaseAll => {
+            PreparedKeyAction::ReleaseAll => {
                 let released = state.release_all_keys();
                 state.emit_event(AgentEventKind::Key {
                     action: "release".into(),
@@ -4266,6 +5371,7 @@ fn handle_keyboard(
         crop_pad,
         grid,
         config,
+        ctrl,
         display,
         wl_listener,
         state,
@@ -4290,14 +5396,17 @@ fn send_clear_field(
     let bs_code = keys::lookup_key("BackSpace")
         .map(|kp| kp.evdev)
         .unwrap_or(14);
-    state.send_evdev(keys::EVDEV_LEFTCTRL, true);
-    pump_for(
-        Duration::from_millis(hk_mod_ms),
-        display,
-        wl_listener,
-        state,
-        last_frame_tick,
-    );
+    let pressed_ctrl = !state.pressed_evdev.contains(&keys::EVDEV_LEFTCTRL);
+    if pressed_ctrl {
+        state.send_evdev(keys::EVDEV_LEFTCTRL, true);
+        pump_for(
+            Duration::from_millis(hk_mod_ms),
+            display,
+            wl_listener,
+            state,
+            last_frame_tick,
+        );
+    }
     state.send_evdev(a_code, true);
     pump_for(
         Duration::from_millis(hk_hold_ms),
@@ -4314,7 +5423,9 @@ fn send_clear_field(
         state,
         last_frame_tick,
     );
-    state.send_evdev(keys::EVDEV_LEFTCTRL, false);
+    if pressed_ctrl {
+        state.send_evdev(keys::EVDEV_LEFTCTRL, false);
+    }
     pump_for(
         Duration::from_millis(hk_after_ms),
         display,
@@ -4373,15 +5484,16 @@ fn read_clipboard_bytes(
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
     last_frame_tick: &mut Instant,
-) -> Result<(String, Vec<u8>)> {
+) -> Result<(String, Vec<u8>, bool)> {
     if !state.client_owns_clipboard && !state.x11_owns_clipboard {
         return match state.lookup_compositor_clipboard(requested_mime) {
-            Some((mime, bytes)) => Ok((mime, bytes.to_vec())),
+            Some((mime, bytes)) => Ok((mime, bytes.to_vec(), false)),
             None => Ok((
                 requested_mime
                     .unwrap_or("text/plain;charset=utf-8")
                     .to_string(),
                 Vec::new(),
+                false,
             )),
         };
     }
@@ -4405,7 +5517,7 @@ fn read_clipboard_bytes(
         }
     };
 
-    let (read_fd, write_fd) = rustix::pipe::pipe()
+    let (read_fd, write_fd) = pipe_with(PipeFlags::CLOEXEC)
         .map_err(|err| Error::Protocol(format!("clipboard pipe failed: {err}")))?;
     if state.x11_owns_clipboard {
         let sent = if let (Some(wm), Some(xloop)) =
@@ -4422,13 +5534,13 @@ fn read_clipboard_bytes(
             false
         };
         if !sent {
-            return Ok((target_mime, Vec::new()));
+            return Ok((target_mime, Vec::new(), false));
         }
     } else {
         let seat = state.seat.clone();
         let req_res = request_data_device_client_selection(&seat, target_mime.clone(), write_fd);
         if req_res.is_err() {
-            return Ok((target_mime, Vec::new()));
+            return Ok((target_mime, Vec::new(), false));
         }
     }
 
@@ -4438,11 +5550,11 @@ fn read_clipboard_bytes(
     let mut chunk = [0u8; 8192];
     let deadline = Instant::now() + Duration::from_millis(500);
 
-    loop {
+    let truncated = loop {
         pump_wayland(display, wl_listener, state, last_frame_tick);
         let now = Instant::now();
         if now >= deadline {
-            break;
+            break true;
         }
         let rem = deadline
             .saturating_duration_since(now)
@@ -4464,19 +5576,66 @@ fn read_clipboard_bytes(
         };
         if pipe_ready.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
             match reader.read(&mut chunk) {
-                Ok(0) => return Ok((target_mime, buf)),
+                Ok(0) => return Ok((target_mime, buf, false)),
                 Ok(n) => {
-                    let take = n.min(max_clip.saturating_sub(buf.len()));
-                    buf.extend_from_slice(&chunk[..take]);
+                    let room = max_clip.saturating_sub(buf.len());
+                    if n > room {
+                        buf.extend_from_slice(&chunk[..room]);
+                        return Ok((target_mime, buf, true));
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
                     if buf.len() >= max_clip {
-                        return Ok((target_mime, buf));
+                        return Ok((target_mime, buf, true));
                     }
                 }
-                Err(_) => break,
+                Err(_) => break !buf.is_empty(),
             }
         }
+    };
+    Ok((target_mime, buf, truncated))
+}
+
+fn write_regular_file_nofollow(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let out_path = dir.join(name);
+    let dir_fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| Error::Io {
+        path: dir.to_path_buf(),
+        source: err.into(),
+    })?;
+    let fd = openat(
+        &dir_fd,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|err| Error::Io {
+        path: out_path.clone(),
+        source: err.into(),
+    })?;
+    let mut file = fs::File::from(fd);
+    let meta = file.metadata().map_err(|source| Error::Io {
+        path: out_path.clone(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(Error::InvalidArgument(format!(
+            "clipboard save target '{}' is not a regular file",
+            out_path.display()
+        )));
     }
-    Ok((target_mime, buf))
+    file.set_len(0).map_err(|source| Error::Io {
+        path: out_path.clone(),
+        source,
+    })?;
+    file.write_all(bytes).map_err(|source| Error::Io {
+        path: out_path.clone(),
+        source,
+    })?;
+    Ok(out_path)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4491,19 +5650,14 @@ fn handle_clipboard_read(
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
     if let Some(name) = save_name
-        && (name.is_empty()
-            || name.contains('/')
-            || name.contains('\\')
-            || name == "."
-            || name == ".."
-            || name.contains(".."))
+        && (name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']))
     {
         return err_resp(Error::InvalidArgument(format!(
             "invalid clipboard save_name '{name}'; must be a single filename"
         )));
     }
     let (mimes, owner) = state.clipboard_mimes();
-    let (mime, bytes) =
+    let (mime, bytes, truncated) =
         match read_clipboard_bytes(requested_mime, display, wl_listener, state, last_frame_tick) {
             Ok(v) => v,
             Err(err) => return err_resp(err),
@@ -4520,15 +5674,15 @@ fn handle_clipboard_read(
         "owner": owner,
         "bytes": bytes.len(),
     });
+    if truncated && let Some(obj) = data.as_object_mut() {
+        obj.insert("truncated".into(), json!(true));
+    }
 
     if let Some(name) = save_name {
-        let out_path = config.paths.out.join(name);
-        if let Err(err) = fs::write(&out_path, &bytes) {
-            return err_resp(Error::Io {
-                path: out_path,
-                source: err,
-            });
-        }
+        let out_path = match write_regular_file_nofollow(&config.paths.out, name, &bytes) {
+            Ok(p) => p,
+            Err(err) => return err_resp(err),
+        };
         let digest = format!("{:x}", Sha256::digest(&bytes));
         if let Some(obj) = data.as_object_mut() {
             obj.insert("path".into(), json!(out_path.display().to_string()));
@@ -4596,6 +5750,7 @@ fn handle_request_human(
     after: AfterAction,
     grid: u32,
     config: &DaemonConfig,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -4617,6 +5772,9 @@ fn handle_request_human(
             "request_human does not support after='region_crop'".into(),
         ));
     }
+    let before_frame = (after == AfterAction::ChangedCrop)
+        .then(|| state.render_rgba(None).ok())
+        .flatten();
     let timeout_clamped = timeout_ms.clamp(5_000, 600_000);
     let started_at = Instant::now();
     let deadline = started_at + Duration::from_millis(timeout_clamped);
@@ -4637,8 +5795,13 @@ fn handle_request_human(
     });
 
     let mut outcome = "timed_out";
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !ctrl.shutdown_requested {
         pump_wayland(display, wl_listener, state, last_frame_tick);
+        service_ctl_during_wait(ctrl, state, config);
+        if ctrl.shutdown_requested {
+            outcome = "cancelled";
+            break;
+        }
         if let Some(action) = state.pending_human_action.take() {
             outcome = match action {
                 unbox_core::HumanControlAction::Resume => "resumed",
@@ -4652,7 +5815,7 @@ fn handle_request_human(
         wait_wayland_or_timeout(
             display,
             wl_listener,
-            None,
+            ctrl,
             state,
             rem,
             last_frame_tick,
@@ -4675,9 +5838,151 @@ fn handle_request_human(
     });
     if after != AfterAction::None {
         flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
-        return attach_after_capture(data, after, None, None, true, 24, grid, config, state);
+        let cbox = if after == AfterAction::ChangedCrop {
+            compute_screen_changed_box(before_frame.as_ref(), state)
+        } else {
+            None
+        };
+        return attach_after_capture(data, after, cbox, None, true, 24, grid, config, state);
     }
     DaemonResponse::Ok { data }
+}
+
+struct BgStderrCapture {
+    buf: Arc<Mutex<VecDeque<u8>>>,
+    capturing: Arc<AtomicBool>,
+}
+
+impl BgStderrCapture {
+    fn spawn<R: Read + Send + 'static>(mut pipe: R, max_bytes: usize) -> Self {
+        let buf = Arc::new(Mutex::new(VecDeque::with_capacity(max_bytes.min(4096))));
+        let capturing = Arc::new(AtomicBool::new(true));
+        let buf_bg = Arc::clone(&buf);
+        let cap_bg = Arc::clone(&capturing);
+        let _ = thread::Builder::new()
+            .name("unbox-bg-stderr".into())
+            .spawn(move || {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if cap_bg.load(Ordering::Relaxed)
+                                && let Ok(mut guard) = buf_bg.lock()
+                            {
+                                let slice = if n >= max_bytes {
+                                    guard.clear();
+                                    &chunk[n - max_bytes..n]
+                                } else {
+                                    let overflow =
+                                        guard.len().saturating_add(n).saturating_sub(max_bytes);
+                                    if overflow > 0 {
+                                        guard.drain(..overflow);
+                                    }
+                                    &chunk[..n]
+                                };
+                                guard.extend(slice.iter().copied());
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+        Self { buf, capturing }
+    }
+
+    fn take_tail_and_stop(&self) -> Option<String> {
+        self.capturing.store(false, Ordering::Relaxed);
+        let Ok(mut guard) = self.buf.lock() else {
+            return None;
+        };
+        let bytes: Vec<u8> = guard.drain(..).collect();
+        guard.shrink_to_fit();
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
+
+    fn stop_discarding(&self) {
+        self.capturing.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.buf.lock() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+    }
+}
+
+struct NonblockingPipeBuffer {
+    pipe: Option<std::fs::File>,
+    buf: Vec<u8>,
+    max_bytes: usize,
+    truncated: bool,
+    eof: bool,
+}
+
+impl NonblockingPipeBuffer {
+    fn new(file: Option<std::fs::File>, max_bytes: usize) -> Self {
+        if let Some(ref f) = file {
+            set_fd_nonblocking(f);
+        }
+        Self {
+            eof: file.is_none(),
+            pipe: file,
+            buf: Vec::new(),
+            max_bytes,
+            truncated: false,
+        }
+    }
+
+    fn drain_available(&mut self) -> bool {
+        let Some(ref mut f) = self.pipe else {
+            self.eof = true;
+            return false;
+        };
+        let mut read_any = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match f.read(&mut chunk) {
+                Ok(0) => {
+                    self.eof = true;
+                    self.pipe = None;
+                    break;
+                }
+                Ok(n) => {
+                    read_any = true;
+                    let room = self.max_bytes.saturating_sub(self.buf.len());
+                    if room > 0 {
+                        let take = n.min(room);
+                        self.buf.extend_from_slice(&chunk[..take]);
+                        if n > take {
+                            self.truncated = true;
+                        }
+                    } else {
+                        self.truncated = true;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.eof = true;
+                    self.pipe = None;
+                    break;
+                }
+            }
+        }
+        read_any
+    }
+
+    fn into_string(self) -> String {
+        let mut s = String::from_utf8_lossy(&self.buf).into_owned();
+        if self.truncated {
+            s.push_str("\n... [truncated at 1 MiB]");
+        }
+        s
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4691,6 +5996,7 @@ fn handle_exec(
     after: AfterAction,
     grid: u32,
     config: &DaemonConfig,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -4702,6 +6008,9 @@ fn handle_exec(
                 .into(),
         ));
     }
+    let before_frame = (after == AfterAction::ChangedCrop)
+        .then(|| state.render_rgba(None).ok())
+        .flatten();
     let exe = match unbox_sandbox::ns::current_exe_path() {
         Ok(p) => p,
         Err(err) => return err_resp(Error::Protocol(format!("current_exe failed: {err}"))),
@@ -4727,48 +6036,37 @@ fn handle_exec(
     let mut cmd = Command::new(exe);
     cmd.arg("internal-sandbox")
         .env(ENV_SPEC, spec_json)
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .process_group(0);
 
     if background {
         let existing_ids: Vec<u64> = state.list_windows().into_iter().map(|w| w.id).collect();
         cmd.stdout(Stdio::null());
-        let err_path = if wait_window_ms > 0 {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let p = config.paths.work.join(format!("bg-{stamp}.err"));
-            match fs::File::create(&p) {
-                Ok(f) => {
-                    cmd.stderr(Stdio::from(f));
-                    Some(p)
-                }
-                Err(_) => {
-                    cmd.stderr(Stdio::null());
-                    None
-                }
-            }
+        if wait_window_ms > 0 {
+            cmd.stderr(Stdio::piped());
         } else {
             cmd.stderr(Stdio::null());
-            None
-        };
-        let child = match cmd.spawn() {
+        }
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(err) => {
-                if let Some(ref p) = err_path {
-                    let _ = fs::remove_file(p);
-                }
-                return err_resp(Error::Sandbox(format!("spawn failed: {err}")));
-            }
+            Err(err) => return err_resp(Error::Sandbox(format!("spawn failed: {err}"))),
         };
         let pid = child.id();
+        let stderr_cap = child
+            .stderr
+            .take()
+            .map(|pipe| BgStderrCapture::spawn(pipe, 4096));
         state.bg_children.push(child);
 
         if wait_window_ms > 0 {
             let mut deadline = Instant::now() + Duration::from_millis(wait_window_ms.min(15_000));
             let mut exited_zero = false;
-            while Instant::now() < deadline {
+            while Instant::now() < deadline && !ctrl.shutdown_requested {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
+                service_ctl_during_wait(ctrl, state, config);
+                if ctrl.shutdown_requested {
+                    break;
+                }
                 let wins = state.list_windows();
                 if let Some(new_win) = wins.into_iter().find(|w| !existing_ids.contains(&w.id)) {
                     let maximized = maximize && state.maximize_window_by_id(new_win.id).is_ok();
@@ -4782,8 +6080,12 @@ fn handle_exec(
                         deadline.min(Instant::now() + Duration::from_millis(4_000));
                     let mut painted = false;
                     let mut last_checked_gen = 0u64;
-                    while Instant::now() < paint_deadline {
+                    while Instant::now() < paint_deadline && !ctrl.shutdown_requested {
                         pump_wayland(display, wl_listener, state, last_frame_tick);
+                        service_ctl_during_wait(ctrl, state, config);
+                        if ctrl.shutdown_requested {
+                            break;
+                        }
                         if state.has_screen_changed_since(last_checked_gen) {
                             let cur_gen = state.frame_gen;
                             if let Ok(info) = state.resolve_window(Some(new_win.id), None)
@@ -4803,7 +6105,7 @@ fn handle_exec(
                         wait_wayland_or_timeout(
                             display,
                             wl_listener,
-                            None,
+                            ctrl,
                             state,
                             rem,
                             last_frame_tick,
@@ -4819,8 +6121,8 @@ fn handle_exec(
                             last_frame_tick,
                         );
                     }
-                    if let Some(ref p) = err_path {
-                        let _ = fs::remove_file(p);
+                    if let Some(ref cap) = stderr_cap {
+                        cap.stop_discarding();
                     }
                     let updated = state
                         .resolve_window(Some(new_win.id), None)
@@ -4836,8 +6138,13 @@ fn handle_exec(
                     }
                     if after != AfterAction::None {
                         flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+                        let cbox = if after == AfterAction::ChangedCrop {
+                            compute_screen_changed_box(before_frame.as_ref(), state)
+                        } else {
+                            None
+                        };
                         return attach_after_capture(
-                            data, after, None, None, true, 24, grid, config, state,
+                            data, after, cbox, None, true, 24, grid, config, state,
                         );
                     }
                     return DaemonResponse::Ok { data };
@@ -4848,14 +6155,13 @@ fn handle_exec(
                     && let Ok(Some(status)) = child.try_wait()
                 {
                     state.bg_children.pop();
-                    let stderr_tail = err_path
-                        .as_ref()
-                        .and_then(|p| read_file_tail(p, 4096))
-                        .unwrap_or_default();
                     if !status.success() {
-                        if let Some(ref p) = err_path {
-                            let _ = fs::remove_file(p);
-                        }
+                        // Brief pause so the stderr reader thread drains final buffered bytes.
+                        thread::sleep(Duration::from_millis(10));
+                        let stderr_tail = stderr_cap
+                            .as_ref()
+                            .and_then(BgStderrCapture::take_tail_and_stop)
+                            .unwrap_or_default();
                         let code = status.code().unwrap_or(1);
                         let mut detail = if stderr_tail.trim().is_empty() {
                             format!("background command exited immediately with code {code}")
@@ -4881,21 +6187,18 @@ fn handle_exec(
                 wait_wayland_or_timeout(
                     display,
                     wl_listener,
-                    None,
+                    ctrl,
                     state,
                     rem,
                     last_frame_tick,
                     !state.windows.is_empty(),
                 );
             }
-            let stderr_tail = err_path
+            let stderr_tail = stderr_cap
                 .as_ref()
-                .and_then(|p| read_file_tail(p, 4096))
+                .and_then(BgStderrCapture::take_tail_and_stop)
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            if let Some(ref p) = err_path {
-                let _ = fs::remove_file(p);
-            }
             if exited_zero {
                 let mut data = json!({
                     "ok": true,
@@ -4911,6 +6214,17 @@ fn handle_exec(
                     if let Some(hint) = nested_sandbox_hint(tail) {
                         obj.insert("hint".into(), json!(hint.trim()));
                     }
+                }
+                if after != AfterAction::None {
+                    flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+                    let cbox = if after == AfterAction::ChangedCrop {
+                        compute_screen_changed_box(before_frame.as_ref(), state)
+                    } else {
+                        None
+                    };
+                    return attach_after_capture(
+                        data, after, cbox, None, true, 24, grid, config, state,
+                    );
                 }
                 return DaemonResponse::Ok { data };
             }
@@ -4930,19 +6244,27 @@ fn handle_exec(
             }
             if after != AfterAction::None {
                 flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+                let cbox = if after == AfterAction::ChangedCrop {
+                    compute_screen_changed_box(before_frame.as_ref(), state)
+                } else {
+                    None
+                };
                 return attach_after_capture(
-                    data, after, None, None, true, 24, grid, config, state,
+                    data, after, cbox, None, true, 24, grid, config, state,
                 );
             }
             return DaemonResponse::Ok { data };
-        } else if let Some(ref p) = err_path {
-            let _ = fs::remove_file(p);
         }
 
         let data = json!({"ok": true, "pid": pid, "background": true});
         if after != AfterAction::None {
             flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
-            return attach_after_capture(data, after, None, None, true, 24, grid, config, state);
+            let cbox = if after == AfterAction::ChangedCrop {
+                compute_screen_changed_box(before_frame.as_ref(), state)
+            } else {
+                None
+            };
+            return attach_after_capture(data, after, cbox, None, true, 24, grid, config, state);
         }
         return DaemonResponse::Ok { data };
     }
@@ -4952,51 +6274,128 @@ fn handle_exec(
         Ok(c) => c,
         Err(err) => return err_resp(Error::Sandbox(format!("spawn failed: {err}"))),
     };
+    let child_pid = child.id();
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_handle = thread::spawn(move || read_capped(stdout_pipe, 1024 * 1024));
-    let err_handle = thread::spawn(move || read_capped(stderr_pipe, 1024 * 1024));
+    let stdout_file = child
+        .stdout
+        .take()
+        .map(|s| fs::File::from(std::os::fd::OwnedFd::from(s)));
+    let stderr_file = child
+        .stderr
+        .take()
+        .map(|s| fs::File::from(std::os::fd::OwnedFd::from(s)));
+    let mut out_buf = NonblockingPipeBuffer::new(stdout_file, 1024 * 1024);
+    let mut err_buf = NonblockingPipeBuffer::new(stderr_file, 1024 * 1024);
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(100, 300_000));
     let mut timed_out = false;
     let exit_code = loop {
         pump_wayland(display, wl_listener, state, last_frame_tick);
+        service_ctl_during_wait(ctrl, state, config);
+        out_buf.drain_available();
+        err_buf.drain_available();
+        if ctrl.shutdown_requested {
+            timed_out = true;
+            kill_child_process_group(child_pid, Signal::KILL);
+            let _ = child.wait();
+            break 143;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status.code().unwrap_or(1),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_child_process_group(child_pid, Signal::KILL);
                     let _ = child.wait();
                     break 124;
                 }
-                wait_wayland_or_timeout(
-                    display,
-                    wl_listener,
-                    None,
-                    state,
-                    Duration::from_millis(8),
-                    last_frame_tick,
-                    !state.windows.is_empty(),
-                );
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(8));
+                let _ = display.flush_clients();
+                let backend_fd = display.backend().poll_fd();
+                let xwl_fd = state.xwayland_poll_fd();
+                let watch_fds = state.watch.subscriber_fds();
+                let mut fds = Vec::with_capacity(7 + watch_fds.len() + ctrl.pending_accepts.len());
+                if let Some(ref f) = out_buf.pipe {
+                    fds.push(PollFd::new(f, PollFlags::IN));
+                }
+                if let Some(ref f) = err_buf.pipe {
+                    fds.push(PollFd::new(f, PollFlags::IN));
+                }
+                if let Some(ctl) = ctrl.ctl_listener {
+                    fds.push(PollFd::new(ctl, PollFlags::IN));
+                }
+                if let Some(ref sig) = ctrl.sigterm {
+                    fds.push(PollFd::new(sig, PollFlags::IN));
+                }
+                for pending in &ctrl.pending_accepts {
+                    fds.push(PollFd::new(&pending.stream, PollFlags::IN));
+                }
+                fds.push(PollFd::new(wl_listener, PollFlags::IN));
+                fds.push(PollFd::new(&backend_fd, PollFlags::IN));
+                if let Some(ref xwl) = xwl_fd {
+                    fds.push(PollFd::new(xwl, PollFlags::IN));
+                }
+                for wfd in &watch_fds {
+                    fds.push(PollFd::new(wfd, PollFlags::IN));
+                }
+                let ts = poll_timeout(rem);
+                let _ = poll(&mut fds, Some(&ts));
             }
             Err(_) => break 1,
         }
     };
 
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
-
-    DaemonResponse::Ok {
-        data: json!({
-            "ok": !timed_out && exit_code == 0,
-            "exit_code": exit_code,
-            "timed_out": timed_out,
-            "stdout": stdout,
-            "stderr": stderr,
-        }),
+    // Bounded post-exit pipe drain so any already-buffered output is collected,
+    // while a grandchild holding stdout/stderr open (e.g. under --no-sandbox)
+    // can never deadlock the compositor daemon.
+    let drain_deadline = Instant::now() + Duration::from_millis(50);
+    while (!out_buf.eof || !err_buf.eof) && Instant::now() < drain_deadline {
+        let got_out = out_buf.drain_available();
+        let got_err = err_buf.drain_available();
+        if out_buf.eof && err_buf.eof {
+            break;
+        }
+        if !got_out && !got_err {
+            let mut fds = Vec::with_capacity(2);
+            if let Some(ref f) = out_buf.pipe {
+                fds.push(PollFd::new(f, PollFlags::IN));
+            }
+            if let Some(ref f) = err_buf.pipe {
+                fds.push(PollFd::new(f, PollFlags::IN));
+            }
+            if fds.is_empty() {
+                break;
+            }
+            let rem = drain_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10));
+            let ts = poll_timeout(rem);
+            let _ = poll(&mut fds, Some(&ts));
+        }
     }
+
+    let stdout = out_buf.into_string();
+    let stderr = err_buf.into_string();
+
+    let data = json!({
+        "ok": !timed_out && exit_code == 0,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "stdout": stdout,
+        "stderr": stderr,
+    });
+    if after != AfterAction::None {
+        flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
+        let cbox = if after == AfterAction::ChangedCrop {
+            compute_screen_changed_box(before_frame.as_ref(), state)
+        } else {
+            None
+        };
+        return attach_after_capture(data, after, cbox, None, true, 24, grid, config, state);
+    }
+    DaemonResponse::Ok { data }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5153,6 +6552,7 @@ fn handle_wait(
     crop_pad: u32,
     grid: u32,
     config: &DaemonConfig,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -5244,13 +6644,25 @@ fn handle_wait(
     let wait_res: Result<serde_json::Value> = (|| match kind {
         WaitKind::Time => {
             let wait = Duration::from_millis(ms.min(180_000));
-            pump_for(wait, display, wl_listener, state, last_frame_tick);
+            pump_for_with_ctl(
+                wait,
+                ctrl,
+                config,
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
             Ok(json!({"ok": true, "elapsed_ms": start.elapsed().as_millis() as u64}))
         }
         WaitKind::Window => {
             let deadline = start + timeout;
-            while Instant::now() < deadline {
+            while Instant::now() < deadline && !ctrl.shutdown_requested {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
+                service_ctl_during_wait(ctrl, state, config);
+                if ctrl.shutdown_requested {
+                    return Err(Error::Protocol("daemon shutting down during wait".into()));
+                }
                 let found = if window_id.is_some() || window_query.is_some() {
                     state.resolve_window(window_id, window_query).ok()
                 } else {
@@ -5267,7 +6679,7 @@ fn handle_wait(
                 wait_wayland_or_timeout(
                     display,
                     wl_listener,
-                    None,
+                    ctrl,
                     state,
                     rem,
                     last_frame_tick,
@@ -5278,8 +6690,12 @@ fn handle_wait(
         }
         WaitKind::WindowGone => {
             let deadline = start + timeout;
-            while Instant::now() < deadline {
+            while Instant::now() < deadline && !ctrl.shutdown_requested {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
+                service_ctl_during_wait(ctrl, state, config);
+                if ctrl.shutdown_requested {
+                    return Err(Error::Protocol("daemon shutting down during wait".into()));
+                }
                 let still_there = if window_id.is_some() || window_query.is_some() {
                     state.resolve_window(window_id, window_query).is_ok()
                 } else {
@@ -5296,7 +6712,7 @@ fn handle_wait(
                 wait_wayland_or_timeout(
                     display,
                     wl_listener,
-                    None,
+                    ctrl,
                     state,
                     rem,
                     last_frame_tick,
@@ -5329,8 +6745,12 @@ fn handle_wait(
                 let post_input_gen = state.frame_gen;
                 let first_commit_deadline =
                     deadline.min(Instant::now() + Duration::from_millis(500));
-                while Instant::now() < first_commit_deadline {
+                while Instant::now() < first_commit_deadline && !ctrl.shutdown_requested {
                     pump_wayland(display, wl_listener, state, last_frame_tick);
+                    service_ctl_during_wait(ctrl, state, config);
+                    if ctrl.shutdown_requested {
+                        return Err(Error::Protocol("daemon shutting down during wait".into()));
+                    }
                     if state.frame_gen != post_input_gen {
                         break;
                     }
@@ -5340,7 +6760,7 @@ fn handle_wait(
                     wait_wayland_or_timeout(
                         display,
                         wl_listener,
-                        None,
+                        ctrl,
                         state,
                         rem,
                         last_frame_tick,
@@ -5359,8 +6779,12 @@ fn handle_wait(
             let mut last_diff_at: Option<Instant> = None;
             let mut last_observed_pct = 0.0f64;
             let mut stable_since = Instant::now();
-            while Instant::now() < deadline {
+            while Instant::now() < deadline && !ctrl.shutdown_requested {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
+                service_ctl_during_wait(ctrl, state, config);
+                if ctrl.shutdown_requested {
+                    return Err(Error::Protocol("daemon shutting down during wait".into()));
+                }
                 let due_for_diff = !have_prev
                     || max_pct <= 0.0
                     || last_diff_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
@@ -5432,7 +6856,7 @@ fn handle_wait(
                 wait_wayland_or_timeout(
                     display,
                     wl_listener,
-                    None,
+                    ctrl,
                     state,
                     rem.min(quiet_rem).min(Duration::from_millis(50)),
                     last_frame_tick,
@@ -5490,16 +6914,29 @@ fn handle_wait(
             let mut last_observed_pct = 0.0f64;
             let mut peak_observed_pct = 0.0f64;
             let deadline = start + timeout;
-            while force_initial_check || Instant::now() < deadline {
+            let mut final_deadline_checked = false;
+            loop {
+                if ctrl.shutdown_requested {
+                    return Err(Error::Protocol("daemon shutting down during wait".into()));
+                }
                 pump_wayland(display, wl_listener, state, last_frame_tick);
+                service_ctl_during_wait(ctrl, state, config);
+                if ctrl.shutdown_requested {
+                    return Err(Error::Protocol("daemon shutting down during wait".into()));
+                }
+                let at_deadline = Instant::now() >= deadline;
                 let initial_check = force_initial_check;
                 let due_for_diff = initial_check
                     || threshold <= 0.0
-                    || last_diff_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(100));
+                    || last_diff_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+                    || (at_deadline && !final_deadline_checked);
                 if (initial_check || state.has_screen_changed_since(last_checked_gen))
                     && due_for_diff
                 {
                     force_initial_check = false;
+                    if at_deadline {
+                        final_deadline_checked = true;
+                    }
                     let cur_gen = state.frame_gen;
                     last_diff_at = Some(Instant::now());
                     if let Ok((after_rgba, aw, ah)) = capture_scoped_rgba(state, target_id, region)
@@ -5568,7 +7005,7 @@ fn handle_wait(
                     }
                     last_checked_gen = cur_gen;
                 }
-                if Instant::now() >= deadline {
+                if at_deadline {
                     break;
                 }
                 let rem = deadline
@@ -5577,7 +7014,7 @@ fn handle_wait(
                 wait_wayland_or_timeout(
                     display,
                     wl_listener,
-                    None,
+                    ctrl,
                     state,
                     rem,
                     last_frame_tick,
@@ -5612,8 +7049,10 @@ fn handle_wait(
         Err(err) => return err_resp(err),
     };
     if wait_ms > 0 {
-        pump_for(
+        pump_for_with_ctl(
             Duration::from_millis(wait_ms.min(15_000)),
+            ctrl,
+            config,
             display,
             wl_listener,
             state,
@@ -5631,10 +7070,12 @@ fn handle_wait(
     }
     flush_and_settle_frame(display, wl_listener, state, last_frame_tick);
     let after_region = resolve_wait_after_region(region, window_id, window_query, state);
+    let after_changed_box =
+        resolve_wait_after_changed_box(changed_box, window_id, window_query, state);
     attach_after_capture(
         data,
         after,
-        changed_box,
+        after_changed_box,
         after_region,
         true,
         crop_pad,
@@ -5696,8 +7137,10 @@ fn validate_screen_region(r: Rect, state: &UnboxCompositor) -> Result<()> {
         || r.y < 0
         || r.width == 0
         || r.height == 0
-        || r.x as u32 + r.width > sw
-        || r.y as u32 + r.height > sh
+        || (r.x as u32).checked_add(r.width).is_none_or(|end| end > sw)
+        || (r.y as u32)
+            .checked_add(r.height)
+            .is_none_or(|end| end > sh)
     {
         return Err(Error::InvalidArgument(format!(
             "region [{}, {}, {}, {}] outside screen {}x{}",
@@ -5712,8 +7155,12 @@ fn crop_rgba_region(rgba: &[u8], src_w: u32, src_h: u32, r: Rect) -> Result<Vec<
         || r.y < 0
         || r.width == 0
         || r.height == 0
-        || r.x as u32 + r.width > src_w
-        || r.y as u32 + r.height > src_h
+        || (r.x as u32)
+            .checked_add(r.width)
+            .is_none_or(|end| end > src_w)
+        || (r.y as u32)
+            .checked_add(r.height)
+            .is_none_or(|end| end > src_h)
     {
         return Err(Error::InvalidArgument(format!(
             "region [{}, {}, {}, {}] outside image {}x{}",
@@ -5754,10 +7201,15 @@ fn capture_scoped_rgba(
     }
 }
 
+#[allow(dead_code)]
 fn read_file_tail(path: &Path, max_bytes: usize) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    let start = bytes.len().saturating_sub(max_bytes);
-    Some(String::from_utf8_lossy(&bytes[start..]).into_owned())
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes as u64);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn preview_text(raw: &str, max_chars: usize) -> String {
@@ -5960,8 +7412,11 @@ fn handle_assert_inner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_host_prompt(
     spec: &AccessPromptSpec,
+    config: &DaemonConfig,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -5978,8 +7433,10 @@ fn run_host_prompt(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|err| Error::Protocol(format!("failed to launch host approval overlay: {err}")))?;
+    let child_pid = child.id();
 
     let stdout_pipe = child.stdout.take();
     let out_handle = thread::spawn(move || read_capped(stdout_pipe, 16 * 1024));
@@ -5988,19 +7445,25 @@ fn run_host_prompt(
     let mut timed_out = false;
     let status = loop {
         pump_wayland(display, wl_listener, state, last_frame_tick);
+        service_ctl_during_wait(ctrl, state, config);
+        if ctrl.shutdown_requested {
+            kill_child_process_group(child_pid, Signal::KILL);
+            let _ = child.wait();
+            break None;
+        }
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_child_process_group(child_pid, Signal::KILL);
                     let _ = child.wait();
                     break None;
                 }
                 wait_wayland_or_timeout(
                     display,
                     wl_listener,
-                    None,
+                    ctrl,
                     state,
                     Duration::from_millis(25),
                     last_frame_tick,
@@ -6008,7 +7471,7 @@ fn run_host_prompt(
                 );
             }
             Err(_) => {
-                let _ = child.kill();
+                kill_child_process_group(child_pid, Signal::KILL);
                 let _ = child.wait();
                 break None;
             }
@@ -6030,6 +7493,7 @@ fn handle_request_access(
     net: bool,
     mounts: Vec<MountSpec>,
     config: &mut DaemonConfig,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -6044,11 +7508,15 @@ fn handle_request_access(
         Ok(r) => r,
         Err(err) => return err_resp(err),
     };
-    let validated =
-        match access::validate_requested_mounts(&config.host_home, &config.paths, &mounts) {
-            Ok(m) => m,
-            Err(err) => return err_resp(err),
-        };
+    let validated = match access::validate_requested_mounts_for_policy(
+        &config.host_home,
+        &config.paths,
+        &config.policy,
+        &mounts,
+    ) {
+        Ok(m) => m,
+        Err(err) => return err_resp(err),
+    };
     let (need_net, need_mounts) = access::filter_new_capabilities(&config.policy, net, validated);
     if !need_net && need_mounts.is_empty() {
         return DaemonResponse::Ok {
@@ -6099,7 +7567,15 @@ fn handle_request_access(
         decision: "pending".into(),
     });
 
-    let outcome = match run_host_prompt(&spec, display, wl_listener, state, last_frame_tick) {
+    let outcome = match run_host_prompt(
+        &spec,
+        config,
+        ctrl,
+        display,
+        wl_listener,
+        state,
+        last_frame_tick,
+    ) {
         Ok(o) => o,
         Err(err) => return err_resp(err),
     };
@@ -6120,7 +7596,11 @@ fn handle_request_access(
                 downgrade,
             );
             if let Some(base_dir) = config.paths.work.parent() {
-                let _ = crate::session::update_policy(base_dir, &config.policy);
+                let _ = crate::session::update_policy_for_session(
+                    base_dir,
+                    &config.session_id,
+                    &config.policy,
+                );
             }
             DaemonResponse::Ok {
                 data: json!({
@@ -6352,6 +7832,7 @@ mod tests {
             },
         ];
 
+        let mut ctrl = DaemonControl::none();
         let resp = handle_batch(
             steps,
             0,
@@ -6359,6 +7840,7 @@ mod tests {
             false,
             AfterAction::None,
             0,
+            &mut ctrl,
             &mut display,
             &wl_listener,
             &mut state,
@@ -6410,6 +7892,7 @@ mod tests {
         let prev_white = vec![255u8; (res.width * res.height * 4) as usize];
         state.record_observed_frame(None, res.width, res.height, &prev_white);
 
+        let mut ctrl = DaemonControl::none();
         let resp = handle_wait(
             WaitKind::Change,
             None,
@@ -6431,6 +7914,7 @@ mod tests {
             24,
             0,
             &config,
+            &mut ctrl,
             &mut display,
             &wl_listener,
             &mut state,
@@ -6472,6 +7956,7 @@ mod tests {
             24,
             0,
             &config,
+            &mut ctrl,
             &mut display,
             &wl_listener,
             &mut state,
@@ -6502,6 +7987,7 @@ mod tests {
             24,
             0,
             &config,
+            &mut ctrl,
             &mut display,
             &wl_listener,
             &mut state,
@@ -6617,6 +8103,7 @@ mod tests {
         // Trigger immediate change via last_observed_frame + post-change wait_ms.
         let prev_white = vec![255u8; (res.width * res.height * 4) as usize];
         state.record_observed_frame(None, res.width, res.height, &prev_white);
+        let mut ctrl = DaemonControl::none();
         let resp = handle_wait(
             WaitKind::Change,
             None,
@@ -6633,6 +8120,7 @@ mod tests {
             24,
             0,
             &config,
+            &mut ctrl,
             &mut display,
             &wl_listener,
             &mut state,
@@ -6670,6 +8158,7 @@ mod tests {
             24,
             0,
             &config,
+            &mut ctrl,
             &mut display,
             &wl_listener,
             &mut state,
@@ -6701,6 +8190,7 @@ mod tests {
             24,
             0,
             &config,
+            &mut ctrl,
             &mut display,
             &wl_listener,
             &mut state,
@@ -6820,6 +8310,7 @@ mod tests {
             },
         ];
 
+        let mut ctrl = DaemonControl::none();
         let resp = handle_batch(
             steps,
             0,
@@ -6827,6 +8318,7 @@ mod tests {
             false,
             AfterAction::None,
             0,
+            &mut ctrl,
             &mut display,
             &wl_listener,
             &mut state,
@@ -6849,5 +8341,503 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clipboard_save_name_rejects_symlinks_and_writes_regular_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "unbox-clip-symlink-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let paths = SessionPaths::for_session(&base, "clip-symlink");
+        fs::create_dir_all(&paths.work).unwrap();
+        fs::create_dir_all(&paths.out).unwrap();
+        fs::create_dir_all(&paths.shots).unwrap();
+
+        let host_target = base.join("host-secret.txt");
+        fs::write(&host_target, b"ORIGINAL").unwrap();
+        std::os::unix::fs::symlink(&host_target, paths.out.join("evil.txt")).unwrap();
+
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let dh = display.handle();
+        let res = Resolution::new(320, 240).unwrap();
+        let mut state = UnboxCompositor::new(dh, res, false).unwrap();
+        state.set_clipboard("ATTACKER".into());
+        let wl_listener = ListeningSocket::bind_absolute(paths.wayland_sock.clone()).unwrap();
+        let config = DaemonConfig {
+            session_id: "clip-symlink".into(),
+            host_home: base.clone(),
+            resolution: res,
+            policy: SandboxPolicy::default(),
+            paths: paths.clone(),
+        };
+        let mut last_frame_tick = Instant::now();
+
+        let symlink_resp = handle_clipboard_read(
+            None,
+            Some("evil.txt"),
+            None,
+            &config,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut last_frame_tick,
+        );
+        assert!(
+            matches!(symlink_resp, DaemonResponse::Err { .. }),
+            "expected symlink save_name to be rejected, got {symlink_resp:?}"
+        );
+        assert_eq!(fs::read(&host_target).unwrap(), b"ORIGINAL");
+
+        // Reject NUL byte in save_name, allow benign double-dot filenames like `a..b.txt`.
+        let nul_resp = handle_clipboard_read(
+            None,
+            Some("bad\0name.txt"),
+            None,
+            &config,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut last_frame_tick,
+        );
+        assert!(matches!(nul_resp, DaemonResponse::Err { ref code, .. } if code == "invalid_args"));
+
+        let ok_resp = handle_clipboard_read(
+            None,
+            Some("report..v2.txt"),
+            None,
+            &config,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut last_frame_tick,
+        );
+        assert!(
+            matches!(ok_resp, DaemonResponse::Ok { .. }),
+            "got: {ok_resp:?}"
+        );
+        assert_eq!(
+            fs::read(paths.out.join("report..v2.txt")).unwrap(),
+            b"ATTACKER"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn request_human_accepts_late_watch_subscriber_and_resumes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "unbox-human-watch-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let paths = SessionPaths::for_session(&base, "s-human");
+        fs::create_dir_all(&paths.work).unwrap();
+        fs::create_dir_all(&paths.shots).unwrap();
+
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let dh = display.handle();
+        let res = Resolution::new(320, 240).unwrap();
+        let mut state = UnboxCompositor::new(dh, res, false).unwrap();
+        let wl_listener = ListeningSocket::bind_absolute(paths.wayland_sock.clone()).unwrap();
+        let ctl_listener = UnixListener::bind(&paths.ctl_sock).unwrap();
+        ctl_listener.set_nonblocking(true).unwrap();
+
+        let config = DaemonConfig {
+            session_id: "s-human".into(),
+            host_home: base.clone(),
+            resolution: res,
+            policy: SandboxPolicy::default(),
+            paths: paths.clone(),
+        };
+        let mut last_frame_tick = Instant::now();
+        let mut ctrl = DaemonControl::new(&ctl_listener, None);
+
+        let ctl_path = paths.ctl_sock.clone();
+        let watcher_thread = thread::spawn(move || {
+            // Connect AFTER handle_request_human has already entered its wait loop.
+            thread::sleep(Duration::from_millis(60));
+            let mut client =
+                crate::watch::WatchClient::connect(&ctl_path, 10, 320, 240, 70).unwrap();
+            client
+                .send_control(&unbox_core::WatchControl {
+                    human_action: Some(unbox_core::HumanControlAction::Resume),
+                    ..Default::default()
+                })
+                .unwrap();
+        });
+
+        let resp = handle_request_human(
+            "Complete login".into(),
+            5_000,
+            AfterAction::None,
+            0,
+            &config,
+            &mut ctrl,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut last_frame_tick,
+        );
+        watcher_thread.join().unwrap();
+
+        match resp {
+            DaemonResponse::Ok { data } => {
+                assert_eq!(data["ok"], true);
+                assert_eq!(data["status"], "resumed");
+            }
+            other => panic!("expected resumed Ok response, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_rpc_line_capped_enforces_limit_and_handles_valid_lines() {
+        let mut buf = Vec::new();
+        let mut small = std::io::Cursor::new(b"{\"ok\":true}\n".to_vec());
+        match read_rpc_line_capped(&mut small, &mut buf, 64).unwrap() {
+            CappedLine::Line(s) => assert_eq!(s, "{\"ok\":true}\n"),
+            other => panic!(
+                "expected Line, got {}",
+                matches!(other, CappedLine::TooLarge)
+            ),
+        }
+
+        let oversized = vec![b'a'; 128];
+        let mut large = std::io::Cursor::new(oversized);
+        assert!(matches!(
+            read_rpc_line_capped(&mut large, &mut buf, 64).unwrap(),
+            CappedLine::TooLarge
+        ));
+    }
+
+    #[test]
+    fn crop_region_validation_uses_checked_add_and_clamps_screen_bounds() {
+        let rgba = vec![0u8; 16 * 16 * 4];
+        let overflow_rect = Rect {
+            x: i32::MAX,
+            y: 0,
+            width: u32::MAX,
+            height: 4,
+        };
+        assert!(crop_rgba_region(&rgba, 16, 16, overflow_rect).is_err());
+
+        let clamped = clamp_rect_to_screen(-20, -10, 50, 40, 100, 100).unwrap();
+        assert_eq!(
+            clamped,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 30,
+                height: 30,
+            }
+        );
+        assert!(clamp_rect_to_screen(-50, 0, 20, 20, 100, 100).is_none());
+    }
+
+    #[test]
+    fn screenshot_bypass_encode_records_observed_frame_and_batch_keeps_image() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "unbox-bypass-shot-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let paths = SessionPaths::for_session(&base, "bypass-shot");
+        fs::create_dir_all(&paths.work).unwrap();
+        fs::create_dir_all(&paths.shots).unwrap();
+
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let dh = display.handle();
+        let res = Resolution::new(320, 240).unwrap();
+        let mut state = UnboxCompositor::new(dh, res, false).unwrap();
+        let wl_listener = ListeningSocket::bind_absolute(paths.wayland_sock.clone()).unwrap();
+        let mut config = DaemonConfig {
+            session_id: "bypass-shot".into(),
+            host_home: base.clone(),
+            resolution: res,
+            policy: SandboxPolicy::default(),
+            paths,
+        };
+        let mut last_frame_tick = Instant::now();
+        let mut ctrl = DaemonControl::none();
+
+        state.last_frame_hash = Some("stale-hash-from-prev-frame".into());
+        state.bump_frame_gen();
+        assert!(state.last_observed_frame.is_none());
+
+        let resp = dispatch_rpc_inner(
+            DaemonRequest::Screenshot {
+                window_id: None,
+                window_query: None,
+                region: None,
+                regions: Vec::new(),
+                format: ImageFormat::Jpeg,
+                quality: 80,
+                scale: 1.0,
+                grid: 0,
+                mark: None,
+                save_path: None,
+                sample: Vec::new(),
+                find_color: None,
+                no_image: true,
+                if_changed: false,
+                cursor: false,
+            },
+            &mut ctrl,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut config,
+            &mut last_frame_tick,
+            false,
+        );
+        match resp {
+            DaemonResponse::Ok { data } => {
+                assert_ne!(
+                    data["sha256"].as_str(),
+                    Some("stale-hash-from-prev-frame"),
+                    "bypass_encode must not return stale hash when frame_gen changed"
+                );
+                assert!(state.last_observed_frame.is_some());
+            }
+            other => panic!("expected Ok response, got {other:?}"),
+        }
+
+        // Batch with Screenshot followed by Pointer { after: ChangedCrop } that makes no change
+        // must still return the Screenshot's image.
+        let steps = vec![
+            BatchStep {
+                label: Some("shot".into()),
+                tool: "screenshot".into(),
+                request: DaemonRequest::Screenshot {
+                    window_id: None,
+                    window_query: None,
+                    region: None,
+                    regions: Vec::new(),
+                    format: ImageFormat::Jpeg,
+                    quality: 75,
+                    scale: 0.5,
+                    grid: 0,
+                    mark: None,
+                    save_path: None,
+                    sample: Vec::new(),
+                    find_color: None,
+                    no_image: false,
+                    if_changed: false,
+                    cursor: false,
+                },
+            },
+            BatchStep {
+                label: Some("noop-click".into()),
+                tool: "click".into(),
+                request: DaemonRequest::Pointer {
+                    action: PointerOp::Click,
+                    x: Some(50),
+                    y: Some(50),
+                    dx: None,
+                    dy: None,
+                    steps: None,
+                    to_x: None,
+                    to_y: None,
+                    points: Vec::new(),
+                    window_id: None,
+                    window_query: None,
+                    button: 1,
+                    count: 1,
+                    hover_ms: Some(0),
+                    hold_ms: Some(8),
+                    duration_ms: None,
+                    scroll_dx: 0,
+                    scroll_dy: 0,
+                    modifiers: Vec::new(),
+                    pace: InputPace::Fast,
+                    region: None,
+                    check_change: false,
+                    expect_change: false,
+                    min_change_pct: None,
+                    settle_ms: 40,
+                    wait_ms: 0,
+                    after: AfterAction::ChangedCrop,
+                    crop_pad: 24,
+                    grid: 0,
+                },
+            },
+        ];
+        let batch_resp = handle_batch(
+            steps,
+            0,
+            true,
+            false,
+            AfterAction::None,
+            0,
+            &mut ctrl,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut config,
+            &mut last_frame_tick,
+        );
+        assert!(
+            matches!(
+                batch_resp,
+                DaemonResponse::Batch {
+                    image_base64: Some(_),
+                    ..
+                }
+            ),
+            "expected batch to preserve step 0 screenshot image when step 1 ChangedCrop had no change, got {batch_resp:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keyboard_validates_before_focus_click_and_bg_stderr_ring_is_bounded() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "unbox-kb-validate-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let paths = SessionPaths::for_session(&base, "kb-validate");
+        fs::create_dir_all(&paths.work).unwrap();
+        fs::create_dir_all(&paths.shots).unwrap();
+
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let dh = display.handle();
+        let res = Resolution::new(320, 240).unwrap();
+        let mut state = UnboxCompositor::new(dh, res, false).unwrap();
+        let wl_listener = ListeningSocket::bind_absolute(paths.wayland_sock.clone()).unwrap();
+        let mut config = DaemonConfig {
+            session_id: "kb-validate".into(),
+            host_home: base.clone(),
+            resolution: res,
+            policy: SandboxPolicy::default(),
+            paths,
+        };
+        let mut last_frame_tick = Instant::now();
+        let mut ctrl = DaemonControl::none();
+
+        let resp = dispatch_rpc_inner(
+            DaemonRequest::Keyboard {
+                action: KeyOp::Hotkey,
+                text: None,
+                text_file: None,
+                key: None,
+                combo: Some("nonexistent_key_xyz".into()),
+                x: Some(120),
+                y: Some(120),
+                window_id: None,
+                window_query: None,
+                delay_ms: 4,
+                hold_ms: None,
+                method: None,
+                focus_click: 1,
+                clear: false,
+                submit: false,
+                pace: InputPace::Fast,
+                region: None,
+                check_change: false,
+                expect_change: false,
+                min_change_pct: None,
+                settle_ms: 40,
+                wait_ms: 0,
+                after: AfterAction::None,
+                crop_pad: 24,
+                grid: 0,
+            },
+            &mut ctrl,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut config,
+            &mut last_frame_tick,
+            false,
+        );
+        assert!(matches!(resp, DaemonResponse::Err { ref code, .. } if code == "invalid_args"));
+        assert!(
+            state.last_click_pos.is_none(),
+            "focus_click must not fire when keyboard arguments are invalid"
+        );
+
+        // Verify BgStderrCapture bounds memory to max_bytes and drains cleanly after stop.
+        let (rfd, wfd) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+        let cap = BgStderrCapture::spawn(fs::File::from(rfd), 64);
+        let mut writer = fs::File::from(wfd);
+        writer.write_all(&[b'x'; 200]).unwrap();
+        writer.write_all(b"TAIL").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let tail = cap.take_tail_and_stop().unwrap();
+        assert_eq!(tail.len(), 64);
+        assert!(tail.ends_with("TAIL"));
+        // Further writes after stop_discarding must not fail with EPIPE.
+        writer.write_all(&[b'y'; 8192]).unwrap();
+        drop(writer);
+
+        // Verify bounded read_file_tail reads only the tail.
+        let tail_file = base.join("tail.log");
+        fs::write(&tail_file, format!("{}END", "a".repeat(5000))).unwrap();
+        let tail_str = read_file_tail(&tail_file, 16).unwrap();
+        assert_eq!(tail_str.len(), 16);
+        assert!(tail_str.ends_with("END"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_regular_file_nofollow_rejects_fifo_without_blocking() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("unbox-fifo-test-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo_path = dir.join("clip.fifo");
+        let status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        // Without any reader, O_WRONLY | O_NONBLOCK must fail immediately (ENXIO).
+        let started = Instant::now();
+        let res_no_reader = write_regular_file_nofollow(&dir, "clip.fifo", b"hello");
+        assert!(res_no_reader.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "write_regular_file_nofollow blocked on readerless FIFO"
+        );
+
+        // Even with an open reader, metadata().is_file() must reject the FIFO before writing.
+        let reader_fd = open(
+            &fifo_path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let _reader_file = fs::File::from(reader_fd);
+        let started2 = Instant::now();
+        let res_with_reader = write_regular_file_nofollow(&dir, "clip.fifo", b"hello");
+        assert!(
+            matches!(res_with_reader, Err(Error::InvalidArgument(_))),
+            "expected InvalidArgument for FIFO with reader, got {res_with_reader:?}"
+        );
+        assert!(
+            started2.elapsed() < Duration::from_secs(1),
+            "write_regular_file_nofollow blocked on FIFO with reader"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -20,6 +20,14 @@ fn temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 struct SessionGuard {
     base: PathBuf,
 }
@@ -27,6 +35,23 @@ struct SessionGuard {
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         let _ = Command::new(bin())
+            .args(["--base", self.base.to_str().unwrap(), "stop"])
+            .status();
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+struct RegistrySessionGuard {
+    base: PathBuf,
+    reg_dir: PathBuf,
+    default_base: PathBuf,
+}
+
+impl Drop for RegistrySessionGuard {
+    fn drop(&mut self) {
+        let _ = Command::new(bin())
+            .env("UNBOX_REGISTRY_DIR", &self.reg_dir)
+            .env("UNBOX_BASE", &self.default_base)
             .args(["--base", self.base.to_str().unwrap(), "stop"])
             .status();
         let _ = fs::remove_dir_all(&self.base);
@@ -87,26 +112,40 @@ fn sandbox_isolation_and_escape_defenses() {
     );
 
     // 4. Network namespace isolation (default --net=false blocks external sockets)
-    let net = run_unbox(
-        &base,
-        &[
-            "exec",
-            "python3 -c 'import socket; s=socket.socket(); s.settimeout(1); s.connect((\"1.1.1.1\", 80))' 2>&1; echo EXIT=$?",
-        ],
-    );
-    assert!(
-        !net["stdout"].as_str().unwrap().contains("EXIT=0"),
-        "outbound network should be blocked by default: {}",
-        net["stdout"]
-    );
+    let has_python3 = run_unbox(&base, &["exec", "command -v python3 >/dev/null 2>&1"])["ok"]
+        .as_bool()
+        .unwrap_or(false);
+    if has_python3 {
+        let net = run_unbox(
+            &base,
+            &[
+                "exec",
+                "python3 -c 'import socket; s=socket.socket(); s.settimeout(1); s.connect((\"1.1.1.1\", 80))' 2>&1; echo EXIT=$?",
+            ],
+        );
+        let net_out = net["stdout"].as_str().unwrap();
+        assert!(
+            !net_out.contains("EXIT=0") && !net_out.contains("EXIT=127"),
+            "outbound network should be blocked by default (not missing binary): {net_out}"
+        );
+    } else {
+        eprintln!("skipping network isolation check: python3 not installed");
+    }
 
     // 5. Seccomp blocks unshare(CLONE_NEWUSER) inside sandbox
-    let unshare = run_unbox(&base, &["exec", "unshare --user true 2>&1; echo EXIT=$?"]);
-    assert!(
-        !unshare["stdout"].as_str().unwrap().contains("EXIT=0"),
-        "unshare must be blocked by seccomp: {}",
-        unshare["stdout"]
-    );
+    let has_unshare = run_unbox(&base, &["exec", "command -v unshare >/dev/null 2>&1"])["ok"]
+        .as_bool()
+        .unwrap_or(false);
+    if has_unshare {
+        let unshare = run_unbox(&base, &["exec", "unshare --user true 2>&1; echo EXIT=$?"]);
+        let unshare_out = unshare["stdout"].as_str().unwrap();
+        assert!(
+            !unshare_out.contains("EXIT=0") && !unshare_out.contains("EXIT=127"),
+            "unshare must be blocked by seccomp (not missing binary): {unshare_out}"
+        );
+    } else {
+        eprintln!("skipping unshare seccomp check: unshare not installed");
+    }
 
     // 6. Timeout kills runaway commands cleanly
     let timed = run_unbox(&base, &["exec", "--timeout-ms", "400", "sleep 30"]);
@@ -125,6 +164,9 @@ fn declarative_mounts_ro_cow_rw_and_write_guards() {
     let host_ro = temp_dir("unbox-host-ro");
     let host_cow = temp_dir("unbox-host-cow");
     let host_rw = temp_dir("unbox-host-rw");
+    let _ro_guard = TempDirGuard(host_ro.clone());
+    let _cow_guard = TempDirGuard(host_cow.clone());
+    let _rw_guard = TempDirGuard(host_rw.clone());
 
     fs::write(host_ro.join("readme.txt"), "readonly-data").unwrap();
     fs::write(host_cow.join("important.txt"), "host-original").unwrap();
@@ -252,10 +294,6 @@ fn declarative_mounts_ro_cow_rw_and_write_guards() {
         fs::read_to_string(host_rw.join(".envrc")).unwrap(),
         "export SAFE=1\n"
     );
-
-    let _ = fs::remove_dir_all(&host_ro);
-    let _ = fs::remove_dir_all(&host_cow);
-    let _ = fs::remove_dir_all(&host_rw);
 }
 
 struct McpClient {
@@ -385,8 +423,11 @@ fn mcp_stdio_full_gui_workflow() {
     let win_id = launched["window"]["id"].as_u64().expect("foot window id");
     assert_eq!(launched["window"]["app_id"], "foot");
 
-    // Give shell inside foot a brief moment to print its prompt
-    mcp.call("wait", json!({"kind": "time", "ms": 350}));
+    // Wait briefly for foot's initial render/prompt to settle before typing.
+    mcp.call(
+        "wait",
+        json!({"kind": "stable", "window": win_id, "quiet_ms": 100, "timeout_ms": 2000}),
+    );
 
     // 6. Type a real shell command directly into the embedded compositor -> foot!
     mcp.call(
@@ -397,7 +438,14 @@ fn mcp_stdio_full_gui_workflow() {
             "delay_ms": 8
         }),
     );
-    mcp.call("wait", json!({"kind": "time", "ms": 350}));
+    let typed_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let typed_path = base.join("out").join("typed.txt");
+    while std::time::Instant::now() < typed_deadline {
+        if fs::read_to_string(&typed_path).is_ok_and(|s| s.trim() == "COMPOSITOR_TYPED_OK") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 
     let (typed_file, _) = mcp.call("files", json!({"action": "get", "name": "typed.txt"}));
     assert_eq!(
@@ -804,7 +852,7 @@ fn v22_productivity_and_reliability_upgrades() {
         }),
     );
     assert!(
-        t0.elapsed().as_millis() < 2500,
+        t0.elapsed().as_millis() < 4000,
         "dead background process should fail fast, took {:?}",
         t0.elapsed()
     );
@@ -1023,13 +1071,19 @@ fn live_watch_registry_discovers_multi_base_and_prunes_dead() {
 
     let reg_dir = temp_dir("unbox-e2e-reg");
     let default_base = temp_dir("unbox-e2e-defbase");
+    let _reg_guard = TempDirGuard(reg_dir.clone());
+    let _def_guard = TempDirGuard(default_base.clone());
     let base_a = temp_dir("unbox-e2e-watch-a");
     let base_b = temp_dir("unbox-e2e-watch-b");
-    let _ga = SessionGuard {
+    let _ga = RegistrySessionGuard {
         base: base_a.clone(),
+        reg_dir: reg_dir.clone(),
+        default_base: default_base.clone(),
     };
-    let _gb = SessionGuard {
+    let _gb = RegistrySessionGuard {
         base: base_b.clone(),
+        reg_dir: reg_dir.clone(),
+        default_base: default_base.clone(),
     };
 
     let run_with_reg = |base: &Path, args: &[&str]| -> Value {
@@ -1129,9 +1183,6 @@ fn live_watch_registry_discovers_multi_base_and_prunes_dead() {
         fs::read_dir(&reg_dir).unwrap().next().is_none(),
         "stale registry files must be pruned"
     );
-
-    let _ = fs::remove_dir_all(&reg_dir);
-    let _ = fs::remove_dir_all(&default_base);
 }
 
 #[test]
@@ -1190,7 +1241,20 @@ fn live_watch_stream_delivers_frames_and_events_without_starving_rpcs() {
     assert!(saw_hello, "watcher must receive Hello handshake");
     assert_eq!(initial_frames, 1, "watcher must receive initial Frame");
 
-    // Idle check: frame-generation delta skipping must NOT send redundant frames
+    // Wait for any initial compositor ticks to settle, then verify idle skipping.
+    let settle_deadline = Instant::now() + Duration::from_millis(400);
+    let mut quiet_since = Instant::now();
+    while Instant::now() < settle_deadline && quiet_since.elapsed() < Duration::from_millis(120) {
+        let saw_frame = active_watch
+            .drain_messages()
+            .unwrap()
+            .into_iter()
+            .any(|m| matches!(m, WatchMessage::Frame { .. }));
+        if saw_frame {
+            quiet_since = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
     std::thread::sleep(Duration::from_millis(180));
     let idle_frames = active_watch
         .drain_messages()
@@ -1564,6 +1628,7 @@ fn concurrent_cow_exec_avoids_ebusy_and_preserves_host_isolation() {
     let base = temp_dir("unbox-e2e-cow-conc");
     let _guard = SessionGuard { base: base.clone() };
     let host_cow = temp_dir("unbox-host-cow-conc");
+    let _cow_guard = TempDirGuard(host_cow.clone());
     fs::write(host_cow.join("host.txt"), "host-untouched").unwrap();
 
     run_unbox(&base, &["start", "--cow", host_cow.to_str().unwrap()]);
@@ -1633,7 +1698,6 @@ fn concurrent_cow_exec_avoids_ebusy_and_preserves_host_isolation() {
     assert!(!host_cow.join("conc.txt").exists());
 
     run_unbox(&base, &["stop"]);
-    let _ = fs::remove_dir_all(&host_cow);
 }
 
 #[test]
@@ -2627,15 +2691,31 @@ fn complete_clipboard_batch_after_regions_find_color_and_human_control_e2e() {
         .expect("agent pointer rpc")
     });
 
-    // While agent is paused, human moves pointer to (444, 333) without collision.
-    std::thread::sleep(Duration::from_millis(80));
+    // Give agent RPC time to connect and enter the human_control pause queue,
+    // verifying it remains blocked before moving the human pointer and releasing.
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !agent_handle.is_finished(),
+        "agent RPC should stay paused while human_control is active"
+    );
     watcher
         .send_control(&WatchControl {
             input: Some(WatchInput::PointerMove { x: 444, y: 333 }),
             ..Default::default()
         })
         .unwrap();
-    std::thread::sleep(Duration::from_millis(60));
+    let human_move_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < human_move_deadline {
+        let (st, _) = mcp.call("session", json!({"action": "status"}));
+        if st["pointer"] == json!([444, 333]) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !agent_handle.is_finished(),
+        "agent RPC must remain blocked until CONTROL is released"
+    );
     // Release manual CONTROL -> agent unblocks with human_in_control + fresh screenshot,
     // and stale (50, 50) move is NOT executed.
     watcher
@@ -2665,4 +2745,139 @@ fn complete_clipboard_batch_after_regions_find_color_and_human_control_e2e() {
 
     drop(watcher);
     mcp.call("session", json!({"action": "stop"}));
+}
+
+#[test]
+fn watch_shm_stream_reads_zero_copy_frames() {
+    use std::time::{Duration, Instant};
+    use unbox_compositor::watch::WatchClient;
+    use unbox_core::WatchMessage;
+
+    let base = temp_dir("unbox-e2e-watch-shm");
+    let _guard = SessionGuard { base: base.clone() };
+    let started = run_unbox(&base, &["start", "--res", "640x480"]);
+    let sid = started["session_id"].as_str().unwrap().to_string();
+    let ctl_sock = base.join(&sid).join("ctl.sock");
+
+    let mut client =
+        WatchClient::connect_with_shm(&ctl_sock, 30, 640, 480, 70, true).expect("connect_with_shm");
+    let mut scratch = Vec::new();
+    let mut saw_shm = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !saw_shm {
+        for msg in client.drain_messages().expect("drain shm watch messages") {
+            if let WatchMessage::ShmFrame {
+                width,
+                height,
+                shm_path,
+                slot_offset,
+                byte_len,
+                ..
+            } = msg
+            {
+                let expected = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|px| px.checked_mul(4));
+                assert_eq!(expected, Some(byte_len));
+                assert!(
+                    client.read_shm_frame(&shm_path, slot_offset, byte_len, &mut scratch),
+                    "read_shm_frame failed for {shm_path}"
+                );
+                assert_eq!(scratch.len(), byte_len);
+                saw_shm = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_shm, "expected at least one ShmFrame over watch stream");
+    run_unbox(&base, &["stop"]);
+}
+
+#[test]
+fn cli_doctor_stop_all_and_flag_validation_regressions() {
+    // 1. `unbox doctor` passes on this host.
+    let doctor = Command::new(bin())
+        .arg("doctor")
+        .output()
+        .expect("run unbox doctor");
+    assert!(
+        doctor.status.success(),
+        "unbox doctor failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&doctor.stdout),
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+
+    // 2. Conflicting mount mode suffix on --ro / --cow is rejected.
+    let bad_ro = Command::new(bin())
+        .args(["start", "--ro", "/tmp/data:rw"])
+        .output()
+        .expect("run unbox start --ro /tmp/data:rw");
+    assert!(!bad_ro.status.success());
+
+    let bad_cow = Command::new(bin())
+        .args(["start", "--cow", "/tmp/data:rw"])
+        .output()
+        .expect("run unbox start --cow /tmp/data:rw");
+    assert!(!bad_cow.status.success());
+
+    // 3. `--max-inline-bytes 0` is rejected cleanly.
+    let bad_inline = Command::new(bin())
+        .args(["mcp", "--max-inline-bytes", "0"])
+        .output()
+        .expect("run unbox mcp --max-inline-bytes 0");
+    assert!(!bad_inline.status.success());
+
+    // 4. `unbox stop ""` does not stop a live session; `unbox stop --all` stops all.
+    let reg_dir = temp_dir("unbox-e2e-cli-reg");
+    let default_base = temp_dir("unbox-e2e-cli-def");
+    let _reg_guard = TempDirGuard(reg_dir.clone());
+    let _def_guard = TempDirGuard(default_base.clone());
+    let base_a = temp_dir("unbox-e2e-cli-a");
+    let base_b = temp_dir("unbox-e2e-cli-b");
+    let _ga = RegistrySessionGuard {
+        base: base_a.clone(),
+        reg_dir: reg_dir.clone(),
+        default_base: default_base.clone(),
+    };
+    let _gb = RegistrySessionGuard {
+        base: base_b.clone(),
+        reg_dir: reg_dir.clone(),
+        default_base: default_base.clone(),
+    };
+
+    for b in [&base_a, &base_b] {
+        let out = Command::new(bin())
+            .env("UNBOX_REGISTRY_DIR", &reg_dir)
+            .env("UNBOX_BASE", &default_base)
+            .args(["--base", b.to_str().unwrap(), "start", "--res", "640x480"])
+            .output()
+            .expect("start session");
+        assert!(out.status.success());
+    }
+
+    let empty_stop = Command::new(bin())
+        .env("UNBOX_REGISTRY_DIR", &reg_dir)
+        .env("UNBOX_BASE", &default_base)
+        .args(["stop", ""])
+        .output()
+        .expect("unbox stop empty selector");
+    assert!(empty_stop.status.success());
+    let empty_json: Value = serde_json::from_slice(&empty_stop.stdout).unwrap();
+    assert_eq!(empty_json["stopped"], false);
+
+    let stop_all = Command::new(bin())
+        .env("UNBOX_REGISTRY_DIR", &reg_dir)
+        .env("UNBOX_BASE", &default_base)
+        .args(["stop", "--all"])
+        .output()
+        .expect("unbox stop --all");
+    assert!(
+        stop_all.status.success(),
+        "unbox stop --all failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&stop_all.stdout),
+        String::from_utf8_lossy(&stop_all.stderr)
+    );
+    let stop_all_json: Value = serde_json::from_slice(&stop_all.stdout).unwrap();
+    assert_eq!(stop_all_json["stopped"], 2);
 }

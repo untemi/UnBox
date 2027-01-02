@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -152,6 +152,7 @@ enum WorkerEvent {
         reason: Option<String>,
         timeout_ms: Option<u64>,
     },
+    Notice(String),
     Disconnected,
 }
 
@@ -243,6 +244,9 @@ impl WatchMailbox {
             if let Some(old) = inner.latest_frame.take() {
                 store_spare_rgba(&mut inner.spare_rgba, old.rgba);
             }
+            // Drop any stale events (AgentEvent, PointerConstraint, HumanRequest)
+            // queued from the previous session so they cannot leak across switches.
+            inner.events.clear();
             if matches!(ev, WorkerEvent::Disconnected) {
                 inner.spare_rgba = Vec::new();
             }
@@ -335,20 +339,65 @@ struct WorkerConfig {
     follow: bool,
 }
 
+struct WorkerDone {
+    state: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl WorkerDone {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn mark_done(&self) {
+        let mut done = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let mut done = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        while !*done {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (guard, wait_res) = self
+                .cv
+                .wait_timeout(done, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if wait_res.timed_out() {
+                return *done;
+            }
+        }
+        true
+    }
+}
+
 fn spawn_watch_worker(
     cfg: WorkerConfig,
     ctx: egui::Context,
     mailbox: Arc<WatchMailbox>,
-) -> (WorkerHandle, JoinHandle<()>) {
+) -> (WorkerHandle, Arc<WorkerDone>, JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (wake_rx, wake_tx) = match make_nonblocking_pipe() {
         Some((r, w)) => (Some(r), Some(w)),
         None => (None, None),
     };
+    let done = Arc::new(WorkerDone::new());
+    let done_bg = Arc::clone(&done);
 
     let handle = thread::Builder::new()
         .name("unbox-watch-io".into())
-        .spawn(move || run_watch_worker(cfg, ctx, cmd_rx, wake_rx, mailbox))
+        .spawn(move || {
+            run_watch_worker(cfg, ctx, cmd_rx, wake_rx, mailbox);
+            done_bg.mark_done();
+        })
         .expect("spawn unbox-watch-io thread");
 
     (
@@ -356,6 +405,7 @@ fn spawn_watch_worker(
             tx: cmd_tx,
             wake_tx,
         },
+        done,
         handle,
     )
 }
@@ -444,13 +494,32 @@ fn run_watch_worker(
                             return;
                         }
                     }
-                    let _ = session::stop(&base);
+                    let stop_res = session::stop(&base);
+                    if let Err(ref err) = stop_res {
+                        let msg =
+                            format!("Failed to stop {}: {err}", short_session_label(&session_id));
+                        eprintln!("unbox watch: {msg}");
+                        if !emit_event(WorkerEvent::Notice(msg)) {
+                            return;
+                        }
+                        retry_after = Instant::now() + Duration::from_secs(2);
+                    }
                     sessions = session::discover_sessions(&cfg.extra_bases);
                     last_discovery = Instant::now();
                     if !emit_sessions(sessions.clone()) {
                         return;
                     }
-                    if was_active && let Some(next) = sessions.first() {
+                    if was_active
+                        && stop_res.is_ok()
+                        && let Some(next) = sessions.first()
+                    {
+                        desired_session_id = Some(next.state.session_id.clone());
+                        retry_after = Instant::now();
+                    } else if was_active
+                        && stop_res.is_err()
+                        && let Some(next) =
+                            sessions.iter().find(|s| s.state.session_id != session_id)
+                    {
                         desired_session_id = Some(next.state.session_id.clone());
                         retry_after = Instant::now();
                     }
@@ -798,14 +867,27 @@ fn run_watch_worker(
                         if desired_session_id.as_deref() == Some(session_id.as_str()) {
                             desired_session_id = None;
                         }
-                        let _ = session::stop(&base);
+                        let stop_res = session::stop(&base);
+                        if let Err(ref err) = stop_res {
+                            let msg = format!(
+                                "Failed to stop {}: {err}",
+                                short_session_label(&session_id)
+                            );
+                            eprintln!("unbox watch: {msg}");
+                            if !emit_event(WorkerEvent::Notice(msg)) {
+                                return;
+                            }
+                            retry_after = Instant::now() + Duration::from_secs(2);
+                        }
                         sessions = session::discover_sessions(&cfg.extra_bases);
                         last_discovery = Instant::now();
                         if !emit_sessions(sessions.clone()) {
                             return;
                         }
                         if desired_session_id.is_none()
-                            && let Some(next) = sessions.first()
+                            && let Some(next) = sessions
+                                .iter()
+                                .find(|s| stop_res.is_ok() || s.state.session_id != session_id)
                         {
                             desired_session_id = Some(next.state.session_id.clone());
                             retry_after = Instant::now();
@@ -843,8 +925,10 @@ fn decode_frame_message(
             byte_len,
             ..
         } => {
-            let expected = width as usize * height as usize * 4;
-            if byte_len == expected
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4));
+            if expected == Some(byte_len)
                 && client.read_shm_frame(&shm_path, slot_offset, byte_len, shm_scratch)
             {
                 let rgba = std::mem::take(shm_scratch);
@@ -909,6 +993,7 @@ enum ConnectionStatus {
 struct GuiWatchApp {
     cmd_tx: WorkerHandle,
     mailbox: Arc<WatchMailbox>,
+    worker_done: Arc<WorkerDone>,
     worker: Option<JoinHandle<()>>,
 
     sessions: Vec<RegisteredSession>,
@@ -936,6 +1021,9 @@ struct GuiWatchApp {
     control_buttons_down: u8,
     last_control_xy: Option<[i32; 2]>,
     last_locked_hover_pos: Option<Pos2>,
+    scroll_accum_x: f32,
+    scroll_accum_y: f32,
+    last_notice: Option<String>,
     prev_control_mods: (bool, bool, bool, bool),
     sent_control_mods: (bool, bool, bool, bool),
     control_keys_down: HashSet<String>,
@@ -961,7 +1049,7 @@ impl GuiWatchApp {
         };
         let now = Instant::now();
         let mailbox = Arc::new(WatchMailbox::new(now));
-        let (cmd_tx, worker) =
+        let (cmd_tx, worker_done, worker) =
             spawn_watch_worker(worker_cfg, cc.egui_ctx.clone(), Arc::clone(&mailbox));
 
         let mut kinetic = KineticOverlay::new();
@@ -970,6 +1058,7 @@ impl GuiWatchApp {
         Self {
             cmd_tx,
             mailbox,
+            worker_done,
             worker: Some(worker),
             sessions: Vec::new(),
             status: ConnectionStatus::Standby,
@@ -994,6 +1083,9 @@ impl GuiWatchApp {
             control_buttons_down: 0,
             last_control_xy: None,
             last_locked_hover_pos: None,
+            scroll_accum_x: 0.0,
+            scroll_accum_y: 0.0,
+            last_notice: None,
             prev_control_mods: (false, false, false, false),
             sent_control_mods: (false, false, false, false),
             control_keys_down: HashSet::new(),
@@ -1050,11 +1142,16 @@ impl GuiWatchApp {
             return;
         }
         self.disable_control();
+        self.pointer_constraint = None;
         self.human_request = None;
+        self.last_notice = None;
         self.picker_cursor = idx;
         self.paused = false;
         self.show_picker = false;
         self.texture = None;
+        self.kinetic = KineticOverlay::new();
+        self.scroll_accum_x = 0.0;
+        self.scroll_accum_y = 0.0;
         self.ticker.clear();
         self.frame_times.clear();
         self.status = ConnectionStatus::Connecting(target_id.clone());
@@ -1069,9 +1166,13 @@ impl GuiWatchApp {
         let base = reg.state.paths.base.clone();
         if self.active_session_id() == Some(session_id.as_str()) {
             self.disable_control();
+            self.pointer_constraint = None;
             self.human_request = None;
             self.status = ConnectionStatus::Standby;
             self.texture = None;
+            self.kinetic = KineticOverlay::new();
+            self.scroll_accum_x = 0.0;
+            self.scroll_accum_y = 0.0;
             self.ticker.clear();
             self.frame_times.clear();
             self.paused = false;
@@ -1104,6 +1205,8 @@ impl GuiWatchApp {
         self.control_buttons_down = 0;
         self.last_control_xy = None;
         self.last_locked_hover_pos = None;
+        self.scroll_accum_x = 0.0;
+        self.scroll_accum_y = 0.0;
         self.prev_control_mods = ctx.input(|i| modifiers_tuple(i.modifiers));
         self.sent_control_mods = (false, false, false, false);
         self.control_keys_down.clear();
@@ -1117,6 +1220,8 @@ impl GuiWatchApp {
             self.control_buttons_down = 0;
             self.last_control_xy = None;
             self.last_locked_hover_pos = None;
+            self.scroll_accum_x = 0.0;
+            self.scroll_accum_y = 0.0;
             self.prev_control_mods = (false, false, false, false);
             self.sent_control_mods = (false, false, false, false);
             self.control_keys_down.clear();
@@ -1202,6 +1307,11 @@ impl GuiWatchApp {
                     self.pointer = pointer;
                     self.camera.set_desktop_size(self.src_w, self.src_h);
                     if changed_session {
+                        self.pointer_constraint = None;
+                        self.human_request = None;
+                        self.last_notice = None;
+                        self.scroll_accum_x = 0.0;
+                        self.scroll_accum_y = 0.0;
                         self.kinetic.reset(pointer);
                         self.ticker.clear();
                         self.frame_times.clear();
@@ -1243,8 +1353,8 @@ impl GuiWatchApp {
                                 .on_drag_start(*x, *y, *to_x, *to_y, *button, now);
                             let bx = (*x).min(*to_x) as f32;
                             let by = (*y).min(*to_y) as f32;
-                            let bw = (*x - *to_x).unsigned_abs().max(40) as f32;
-                            let bh = (*y - *to_y).unsigned_abs().max(40) as f32;
+                            let bw = x.abs_diff(*to_x).max(40) as f32;
+                            let bh = y.abs_diff(*to_y).max(40) as f32;
                             self.camera.focus_region(bx, by, bw, bh, now);
                         }
                         AgentEventKind::DragEnd { to, button, .. } => {
@@ -1318,12 +1428,18 @@ impl GuiWatchApp {
                         self.human_request = None;
                     }
                 }
+                WorkerEvent::Notice(msg) => {
+                    self.last_notice = Some(msg);
+                }
                 WorkerEvent::Disconnected => {
                     self.disable_control();
                     self.pointer_constraint = None;
                     self.human_request = None;
                     self.status = ConnectionStatus::Standby;
                     self.texture = None;
+                    self.kinetic = KineticOverlay::new();
+                    self.scroll_accum_x = 0.0;
+                    self.scroll_accum_y = 0.0;
                     self.frame_times.clear();
                     self.paused = false;
                 }
@@ -1350,10 +1466,10 @@ impl GuiWatchApp {
                     now,
                 );
             }
-            if frame.width > 0
-                && frame.height > 0
-                && frame.rgba.len() == frame.width as usize * frame.height as usize * 4
-            {
+            let expected_len = (frame.width as usize)
+                .checked_mul(frame.height as usize)
+                .and_then(|px| px.checked_mul(4));
+            if frame.width > 0 && frame.height > 0 && expected_len == Some(frame.rgba.len()) {
                 if self.frame_times.len() >= 256 {
                     self.frame_times.pop_front();
                 }
@@ -1520,6 +1636,23 @@ impl GuiWatchApp {
                 if i.key_pressed(Key::Enter) && self.picker_cursor < self.sessions.len() {
                     self.select_session_by_idx(self.picker_cursor);
                 }
+                let num_keys = [
+                    Key::Num1,
+                    Key::Num2,
+                    Key::Num3,
+                    Key::Num4,
+                    Key::Num5,
+                    Key::Num6,
+                    Key::Num7,
+                    Key::Num8,
+                    Key::Num9,
+                ];
+                for (idx, key) in num_keys.into_iter().enumerate() {
+                    if i.key_pressed(key) && idx < self.sessions.len() {
+                        self.select_session_by_idx(idx);
+                    }
+                }
+                return;
             }
 
             if i.key_pressed(Key::F) {
@@ -1633,14 +1766,16 @@ impl GuiWatchApp {
                         ),
                         ConnectionStatus::Standby => ("STANDBY", TEXT_DIM, false),
                     };
+                    let status_interactive =
+                        chrome_interactive && matches!(self.status, ConnectionStatus::Connected(_));
                     let status_resp = status_pill(
                         ui,
                         status_lbl,
                         status_col,
                         pulse_on,
-                        chrome_interactive,
+                        status_interactive,
                     );
-                    if chrome_interactive
+                    if status_interactive
                         && status_resp
                             .on_hover_text("Click or press [p] / [Space] to pause/resume")
                             .clicked()
@@ -2078,12 +2213,15 @@ impl GuiWatchApp {
 
                 match &self.status {
                     ConnectionStatus::Standby => {
+                        let subline = self.last_notice.as_deref().unwrap_or(
+                            "Run `unbox start` or launch an MCP agent. Press [q] to quit.",
+                        );
                         paint_standby_screen(
                             &painter,
                             avail,
                             self.started_at,
                             "Waiting for an UnBox session to start...",
-                            "Run `unbox start` or launch an MCP agent. Press [q] to quit.",
+                            subline,
                         );
                     }
                     ConnectionStatus::Connecting(_) => {
@@ -2260,11 +2398,18 @@ impl GuiWatchApp {
         enum PtrEv {
             Moved(Pos2),
             RawDelta(egui::Vec2),
-            Button { pos: Pos2, code: u32, pressed: bool },
-            Wheel(egui::Vec2),
+            Button {
+                pos: Pos2,
+                code: u32,
+                pressed: bool,
+            },
+            Wheel {
+                unit: egui::MouseWheelUnit,
+                delta: egui::Vec2,
+            },
         }
 
-        let events: Vec<PtrEv> = ui.ctx().input(|i| {
+        let (events, pointer_pos): (Vec<PtrEv>, Option<Pos2>) = ui.ctx().input(|i| {
             let mut out = Vec::with_capacity(i.events.len());
             for ev in &i.events {
                 match ev {
@@ -2289,16 +2434,22 @@ impl GuiWatchApp {
                             pressed: *pressed,
                         });
                     }
-                    egui::Event::MouseWheel { delta, .. } => out.push(PtrEv::Wheel(*delta)),
+                    egui::Event::MouseWheel { unit, delta, .. } => out.push(PtrEv::Wheel {
+                        unit: *unit,
+                        delta: *delta,
+                    }),
                     _ => {}
                 }
             }
-            out
+            (
+                out,
+                i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()),
+            )
         });
 
         let mut raw_delta = egui::Vec2::ZERO;
         let has_raw_delta = events.iter().any(|ev| matches!(ev, PtrEv::RawDelta(_)));
-        let mut scroll_delta = egui::Vec2::ZERO;
+        let allow_wheel = is_locked || pointer_pos.is_some_and(|p| fit_rect.contains(p));
 
         for ev in events {
             match ev {
@@ -2372,8 +2523,12 @@ impl GuiWatchApp {
                             pressed,
                         }));
                 }
-                PtrEv::Wheel(d) => {
-                    scroll_delta += d;
+                PtrEv::Wheel { unit, delta } => {
+                    if allow_wheel {
+                        let (sx, sy) = scroll_event_to_steps(unit, delta);
+                        self.scroll_accum_x += sx;
+                        self.scroll_accum_y += sy;
+                    }
                 }
             }
         }
@@ -2387,9 +2542,11 @@ impl GuiWatchApp {
                 }));
         }
 
-        let sdx = (scroll_delta.x / 20.0).round() as i32;
-        let sdy = -(scroll_delta.y / 20.0).round() as i32;
+        let sdx = self.scroll_accum_x.trunc() as i32;
+        let sdy = self.scroll_accum_y.trunc() as i32;
         if sdx != 0 || sdy != 0 {
+            self.scroll_accum_x -= sdx as f32;
+            self.scroll_accum_y -= sdy as f32;
             let _ = self
                 .cmd_tx
                 .send(WorkerCmd::SendInput(WatchInput::PointerScroll {
@@ -2409,7 +2566,9 @@ impl GuiWatchApp {
         let mut stop_idx: Option<usize> = None;
         let mut close_requested = false;
 
-        let modal_w = (ctx.content_rect().width() - 80.0).clamp(480.0, 960.0);
+        let avail_w = ctx.content_rect().width();
+        let max_modal_w = (avail_w - 40.0).max(120.0);
+        let modal_w = (avail_w - 80.0).clamp(480.0, 960.0).min(max_modal_w);
         let modal_frame = Frame::NONE
             .fill(BG_MODAL)
             .corner_radius(RETRO_RADIUS)
@@ -2468,8 +2627,14 @@ impl GuiWatchApp {
                                 let mut row_stopped = false;
                                 let (rect, resp) = ui
                                     .horizontal(|ui| {
-                                        let stop_w = 56.0;
-                                        let row_w = (desired.x - stop_w - 6.0).max(120.0);
+                                        let stop_galley = ui.painter().layout_no_wrap(
+                                            "STOP".to_string(),
+                                            FontId::monospace(RETRO_FONT_PX),
+                                            ACCENT_RED,
+                                        );
+                                        let stop_w = stop_galley.size().x + 16.0;
+                                        let spacing = ui.spacing().item_spacing.x;
+                                        let row_w = (desired.x - stop_w - spacing).max(60.0);
                                         let (rect, resp) = ui.allocate_exact_size(
                                             vec2(row_w, desired.y),
                                             Sense::click(),
@@ -2634,9 +2799,17 @@ impl eframe::App for GuiWatchApp {
     }
 
     fn on_exit(&mut self) {
+        self.shutdown_worker();
+    }
+}
+
+impl GuiWatchApp {
+    fn shutdown_worker(&mut self) {
         self.mailbox.close();
         let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
-        if let Some(handle) = self.worker.take() {
+        if let Some(handle) = self.worker.take()
+            && self.worker_done.wait_timeout(Duration::from_millis(250))
+        {
             let _ = handle.join();
         }
     }
@@ -2644,12 +2817,17 @@ impl eframe::App for GuiWatchApp {
 
 impl Drop for GuiWatchApp {
     fn drop(&mut self) {
-        self.mailbox.close();
-        let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        self.shutdown_worker();
     }
+}
+
+fn scroll_event_to_steps(unit: egui::MouseWheelUnit, delta: egui::Vec2) -> (f32, f32) {
+    let scale = match unit {
+        egui::MouseWheelUnit::Line => 1.0,
+        egui::MouseWheelUnit::Page => 3.0,
+        egui::MouseWheelUnit::Point => 1.0 / 20.0,
+    };
+    (delta.x * scale, -delta.y * scale)
 }
 
 fn modifiers_tuple(m: egui::Modifiers) -> (bool, bool, bool, bool) {
@@ -3220,5 +3398,150 @@ mod tests {
             &key_ev(Key::Escape, true, false, ctrl_alt),
             ctrl_alt
         ));
+    }
+
+    #[test]
+    fn scroll_event_to_steps_preserves_line_notches_and_scales_points() {
+        let (dx, dy) = scroll_event_to_steps(egui::MouseWheelUnit::Line, vec2(0.0, 1.0));
+        assert_eq!((dx, dy), (0.0, -1.0));
+
+        let (dx, dy) = scroll_event_to_steps(egui::MouseWheelUnit::Line, vec2(2.0, -3.0));
+        assert_eq!((dx, dy), (2.0, 3.0));
+
+        let (dx, dy) = scroll_event_to_steps(egui::MouseWheelUnit::Page, vec2(0.0, 1.0));
+        assert_eq!((dx, dy), (0.0, -3.0));
+
+        // Fractional Point deltas accumulate cleanly to a whole scroll step.
+        let mut accum_y = 0.0f32;
+        for _ in 0..4 {
+            let (_, sy) = scroll_event_to_steps(egui::MouseWheelUnit::Point, vec2(0.0, -5.0));
+            accum_y += sy;
+        }
+        assert_eq!(accum_y.trunc() as i32, 1);
+    }
+
+    #[test]
+    fn watch_mailbox_clears_stale_events_on_connecting_switch() {
+        let t0 = Instant::now();
+        let mailbox = WatchMailbox::new(t0);
+
+        let _ = mailbox.push_event(WorkerEvent::PointerConstraint(Some("locked".into())));
+        let _ = mailbox.push_event(WorkerEvent::HumanRequest {
+            active: true,
+            reason: Some("old session".into()),
+            timeout_ms: Some(1000),
+        });
+        let _ = mailbox.push_event(WorkerEvent::AgentEvent {
+            event: AgentEvent {
+                seq: 1,
+                ts_ms: 10,
+                event: AgentEventKind::Key {
+                    action: "tap".into(),
+                    label: "a".into(),
+                },
+            },
+            pointer: [1, 2],
+            windows: 1,
+        });
+        let _ = mailbox.push_frame(make_frame(Vec::new(), 5));
+
+        let _ = mailbox.push_event(WorkerEvent::Connecting {
+            session_id: "s-new".into(),
+        });
+        let batch = mailbox.drain(t0 + Duration::from_millis(10), false);
+        assert!(batch.frame.is_none());
+        assert_eq!(batch.events.len(), 1);
+        assert!(matches!(
+            batch.events.front(),
+            Some(WorkerEvent::Connecting { session_id }) if session_id == "s-new"
+        ));
+    }
+
+    #[test]
+    fn handle_shortcuts_blocks_viewer_toggles_while_picker_open() {
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let mailbox = Arc::new(WatchMailbox::new(now));
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let done = Arc::new(WorkerDone::new());
+        done.mark_done();
+
+        let mut app = GuiWatchApp {
+            cmd_tx: WorkerHandle {
+                tx: cmd_tx,
+                wake_tx: None,
+            },
+            mailbox,
+            worker_done: done,
+            worker: None,
+            sessions: Vec::new(),
+            status: ConnectionStatus::Connected("s-1".into()),
+            src_w: 800,
+            src_h: 600,
+            renderer: "pixman".into(),
+            windows: 1,
+            pointer: [0, 0],
+            texture: None,
+            camera: SkydiveCamera::new(800, 600, false),
+            kinetic: KineticOverlay::new(),
+            ticker: ActionTicker::default(),
+            frame_times: VecDeque::new(),
+            follow_enabled: false,
+            trails_enabled: true,
+            hud_enabled: true,
+            paused: false,
+            control_enabled: false,
+            control_skip_pointer_frame: false,
+            cursor_grabbed: false,
+            pointer_constraint: None,
+            control_buttons_down: 0,
+            last_control_xy: None,
+            last_locked_hover_pos: None,
+            scroll_accum_x: 0.0,
+            scroll_accum_y: 0.0,
+            last_notice: None,
+            prev_control_mods: (false, false, false, false),
+            sent_control_mods: (false, false, false, false),
+            control_keys_down: HashSet::new(),
+            human_request: None,
+            show_picker: true,
+            picker_cursor: 0,
+            started_at: now,
+            last_tick: now,
+            last_title: String::new(),
+        };
+
+        let press = |key| egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        for k in [Key::F, Key::C, Key::O, Key::P, Key::Space] {
+            let mut out = ctx.run_ui(press(k), |_| {
+                app.handle_shortcuts(&ctx, now);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(app.show_picker);
+        assert!(
+            !app.follow_enabled,
+            "f must not toggle follow behind picker"
+        );
+        assert!(app.trails_enabled, "c must not toggle trails behind picker");
+        assert!(app.hud_enabled, "o must not toggle hud behind picker");
+        assert!(!app.paused, "p/Space must not toggle pause behind picker");
+
+        let mut out = ctx.run_ui(press(Key::Escape), |_| {
+            app.handle_shortcuts(&ctx, now);
+        });
+        out.textures_delta.clear();
+        assert!(!app.show_picker, "Escape must close picker");
     }
 }

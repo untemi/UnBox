@@ -11,10 +11,10 @@ concurrent isolated sessions over one shared MCP process).
 ## Transport & Media
 
 - One JSON object per line on stdin/stdout (max 16 MiB), protocol `2025-06-18`.
-- Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
+- Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `prompts/list`, `logging/setLevel` (other `notifications/*` without `id` are ignored silently; `tools/call` caps concurrency at 32 in-flight calls).
 - Success returns one JSON text block plus an optional base64 `image` block (on screenshots and `after` captures).
 - Optional host CLI flags control inline image size while still saving captures to `path` / `shot_path` at their requested scale (`0.5x` for `after: "thumbnail"`; `1:1` for `after: "full"`, `after: "region_crop"`, and `screenshot`):
-  - `--max-inline-bytes <BYTES>`: re-encodes oversized inline previews to compact lossy WebP (with progressive JPEG fallback), setting `inline_preview: true`, `inline_bytes`, and `inline_format`.
+  - `--max-inline-bytes <BYTES>`: positive byte cap that re-encodes oversized inline previews to compact lossy WebP (with progressive JPEG fallback), setting `inline_preview: true`, `inline_bytes`, and `inline_format`.
   - `--no-inline-images`: omits inline `image` blocks and sets `inline_omitted: true`.
 - Errors return `isError: true` with a prefixed code (`invalid_args:`, `no_session:`, `window_not_found:`, `timed_out:`, `no_change:`, `assertion_failed:`, `human_in_control:`, `sandbox_error:`, `protocol_error:`, `not_found:`, `io_error:`). On `timed_out:`, `no_change:`, and `human_in_control:` errors with `after` set (or automatically on `human_in_control:`), the settled capture is saved (`(shot: <path>)`) and attached.
 
@@ -137,7 +137,8 @@ concurrent isolated sessions over one shared MCP process).
   - `file_exists`: `{kind: "file_exists", name, dir?: "out"|"in"|"shots", min_bytes?, negate?}`
 - **Behavior:**
   - Individual `click`/`type` steps support per-step `pace` and `wait_ms`. Top-level `after` + `grid` attach a settled JPEG capture on completion AND automatically attach a failure capture (`shot_path` + image) on mid-batch failure when the failing step did not already attach one. Appending a trailing `screenshot` step also fuses final capture while skipping image encoding for intermediate unsaved screenshots.
-  - Exact `"${var}"` preserves native JSON types; stringified JSON object `args` are auto-parsed.
+  - Exact `"${var}"` preserves native JSON types; stringified JSON object `args` are auto-parsed; expanded batch payloads are capped at 16 MiB.
+  - `clipboard` steps with `action: "write"` and `file` resolve against the active session's `in`/`out`/`shots` directory.
   - With `compact: true`, `steps` omits routine `click`/`type`/`wait`/`screenshot` payloads while keeping `trace` (with labels), `last_screenshot`, data-bearing `exec`/`clipboard`/`windows`/sampled steps, non-shot `changed` diffs, and errors under `continue_on_error`.
   - Pre-execution validation fails fast with `validation_error_step`, `completed_steps: 0`, exact expanded step counts when > 500, and a repeat-block hint on nested `tool: "batch"`. If a batch aborts early on step error or human takeover after pressing `down` keys/buttons, UnBox automatically releases those held inputs.
 

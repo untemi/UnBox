@@ -23,7 +23,7 @@ egui = { version = "0.38", default-features = false }
 gamut-core = "4.0.0"
 gamut-jpeg = "1.0.0"
 gamut-webp = "1.0.0"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 landlock = "0.4"
 libc = "0.2"
 nix = { version = "0.31", features = ["sched"] }

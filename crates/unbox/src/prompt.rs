@@ -11,6 +11,8 @@
 //! to prevent accidental keypress/clickjacking approval, and fails closed on
 //! timeout or window close.
 
+use std::collections::HashMap;
+use std::io::Read as _;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,14 +68,201 @@ fn decision_for_action(action: PromptAction, armed: bool) -> Option<AccessPrompt
     }
 }
 
-fn decision_for_evdev_key(evdev: u32, has_rw: bool, armed: bool) -> Option<AccessPromptDecision> {
-    match evdev {
-        1 | 49 => Some(AccessPromptDecision::Deny), // KEY_ESC | KEY_N
-        16 => Some(AccessPromptDecision::Cancel),   // KEY_Q
-        28 | 96 | 21 => armed.then_some(AccessPromptDecision::Allow), // KEY_ENTER | KEY_KPENTER | KEY_Y
-        46 => (has_rw && armed).then_some(AccessPromptDecision::AllowCow), // KEY_C
+fn decision_for_keysym(sym: &str, has_rw: bool, armed: bool) -> Option<AccessPromptDecision> {
+    match sym {
+        "Escape" | "n" | "N" => Some(AccessPromptDecision::Deny),
+        "q" | "Q" => Some(AccessPromptDecision::Cancel),
+        // Never allow bare Enter/Return to approve direct RW host access.
+        "Return" | "KP_Enter" => (!has_rw && armed).then_some(AccessPromptDecision::Allow),
+        "y" | "Y" => armed.then_some(AccessPromptDecision::Allow),
+        "c" | "C" => (has_rw && armed).then_some(AccessPromptDecision::AllowCow),
         _ => None,
     }
+}
+
+/// Minimal XKB v1 text keymap parser for Wayland `wl_keyboard::Event::Keymap`.
+///
+/// Maps `(xkb_keycode, group)` to the base keysym name so non-QWERTY layouts
+/// (QWERTZ, AZERTY, Dvorak, Colemak, multi-group layouts) decode the actual
+/// logical keysym rather than assuming hardcoded QWERTY evdev scancodes.
+#[derive(Debug, Default)]
+struct XkbKeymap {
+    /// `(keycode, group)` where `keycode = evdev + 8` and `group` is 0-indexed.
+    symbols: HashMap<(u32, u32), String>,
+}
+
+impl XkbKeymap {
+    fn parse(text: &str) -> Self {
+        let mut keycodes: HashMap<String, u32> = HashMap::new();
+        let mut aliases: Vec<(String, String)> = Vec::new();
+
+        if let Some(kc_body) = extract_xkb_section(text, "xkb_keycodes") {
+            for raw_stmt in kc_body.split(';') {
+                let stmt = raw_stmt.trim();
+                if stmt.is_empty() || stmt.starts_with("//") {
+                    continue;
+                }
+                if let Some(rest) = stmt.strip_prefix("alias")
+                    && rest.starts_with(char::is_whitespace)
+                    && let Some((lhs, rhs)) = rest.split_once('=')
+                    && let (Some(a), Some(b)) = (extract_angle_name(lhs), extract_angle_name(rhs))
+                {
+                    aliases.push((a.to_string(), b.to_string()));
+                } else if let Some((lhs, rhs)) = stmt.split_once('=')
+                    && let Some(name) = extract_angle_name(lhs)
+                    && let Ok(code) = rhs.trim().parse::<u32>()
+                {
+                    keycodes.insert(name.to_string(), code);
+                }
+            }
+        }
+        for (alias, target) in aliases {
+            if let Some(&code) = keycodes.get(&target) {
+                keycodes.entry(alias).or_insert(code);
+            }
+        }
+
+        let mut symbols: HashMap<(u32, u32), String> = HashMap::new();
+        if let Some(sym_body) = extract_xkb_section(text, "xkb_symbols") {
+            for raw_stmt in sym_body.split(';') {
+                let mut stmt = raw_stmt.trim();
+                for prefix in ["override", "replace", "augment"] {
+                    if let Some(rest) = stmt.strip_prefix(prefix)
+                        && rest.starts_with(char::is_whitespace)
+                    {
+                        stmt = rest.trim_start();
+                    }
+                }
+                let Some(rest) = stmt.strip_prefix("key") else {
+                    continue;
+                };
+                if !rest.starts_with(char::is_whitespace) {
+                    continue;
+                }
+                let Some(brace_idx) = rest.find('{') else {
+                    continue;
+                };
+                let Some(end_brace) = rest.rfind('}') else {
+                    continue;
+                };
+                if end_brace <= brace_idx {
+                    continue;
+                }
+                let Some(name) = extract_angle_name(&rest[..brace_idx]) else {
+                    continue;
+                };
+                let Some(&code) = keycodes.get(name) else {
+                    continue;
+                };
+                let body = &rest[brace_idx + 1..end_brace];
+                parse_xkb_key_body(body, code, &mut symbols);
+            }
+        }
+
+        Self { symbols }
+    }
+
+    fn keysym_for_evdev(&self, evdev: u32, active_group: u32) -> Option<&str> {
+        let kc = evdev.checked_add(8)?;
+        self.symbols
+            .get(&(kc, active_group))
+            .or_else(|| self.symbols.get(&(kc, 0)))
+            .map(String::as_str)
+    }
+}
+
+fn extract_xkb_section<'a>(text: &'a str, header: &str) -> Option<&'a str> {
+    let start = text.find(header)?;
+    let after = &text[start + header.len()..];
+    let open = after.find('{')?;
+    let mut depth = 0usize;
+    let body_start = open + 1;
+    for (idx, ch) in after[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&after[body_start..open + idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_angle_name(s: &str) -> Option<&str> {
+    let open = s.find('<')?;
+    let close = s[open + 1..].find('>')?;
+    let name = s[open + 1..open + 1 + close].trim();
+    (!name.is_empty()).then_some(name)
+}
+
+fn parse_xkb_key_body(body: &str, keycode: u32, out: &mut HashMap<(u32, u32), String>) {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut group_idx_fallback = 0u32;
+
+    while i < bytes.len() {
+        // Find next '[' starting a symbol list (skipping `[GroupN]` brackets).
+        if bytes[i] == b'[' {
+            let before = body[..i].trim_end();
+            let close_rel = body[i + 1..].find(']');
+            let Some(close_rel) = close_rel else {
+                break;
+            };
+            let inside = body[i + 1..i + 1 + close_rel].trim();
+            let next_i = i + 1 + close_rel + 1;
+
+            // Skip `[GroupN]` itself (part of `symbols[GroupN]= [...]` or `actions[GroupN]= [...]`).
+            if inside.starts_with("Group") {
+                i = next_i;
+                continue;
+            }
+
+            let group = if let Some(lhs) = before.strip_suffix('=') {
+                let lhs = lhs.trim_end();
+                // Extract the attribute name right before `=`.
+                let attr = lhs
+                    .rsplit([',', '\n', '{'])
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or("");
+                if let Some(rest) = attr.strip_prefix("symbols") {
+                    parse_group_index(rest).unwrap_or(0)
+                } else {
+                    // Ignore `actions[GroupN]= [...]`, `vmods=...`, etc.
+                    i = next_i;
+                    continue;
+                }
+            } else {
+                // Shorthand `key <X> { [ sym0, sym1 ] }` (or multi-group `[ g1 ], [ g2 ]`).
+                let g = group_idx_fallback;
+                group_idx_fallback += 1;
+                g
+            };
+
+            if let Some(first_sym) = inside.split(',').next().map(str::trim)
+                && !first_sym.is_empty()
+                && first_sym != "NoSymbol"
+            {
+                out.insert((keycode, group), first_sym.to_string());
+            }
+            i = next_i;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn parse_group_index(rest: &str) -> Option<u32> {
+    let open = rest.find('[')?;
+    let close = rest[open + 1..].find(']')?;
+    let inner = rest[open + 1..open + 1 + close].trim();
+    let num_str = inner.strip_prefix("Group").unwrap_or(inner).trim();
+    let group_one_based = num_str.parse::<u32>().ok()?;
+    group_one_based.checked_sub(1)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -157,6 +346,8 @@ fn run_wayland_layer_prompt(spec: &AccessPromptSpec) -> Result<AccessPromptResul
         pool,
         layer,
         keyboard: None,
+        keymap: None,
+        active_group: 0,
         pointer: None,
         spec: spec.clone(),
         win_w,
@@ -165,6 +356,7 @@ fn run_wayland_layer_prompt(spec: &AccessPromptSpec) -> Result<AccessPromptResul
         cursor_pos: (-1, -1),
         hitboxes: Vec::new(),
         opened_at: now,
+        first_presented_at: None,
         last_render: now - Duration::from_secs(1),
         configured: false,
         needs_redraw: true,
@@ -240,6 +432,8 @@ struct LayerPromptApp {
     pool: SlotPool,
     layer: LayerSurface,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    keymap: Option<XkbKeymap>,
+    active_group: u32,
     pointer: Option<ThemedPointer>,
     spec: AccessPromptSpec,
     win_w: u32,
@@ -248,6 +442,7 @@ struct LayerPromptApp {
     cursor_pos: (i32, i32),
     hitboxes: Vec<PromptHitBox>,
     opened_at: Instant,
+    first_presented_at: Option<Instant>,
     last_render: Instant,
     configured: bool,
     needs_redraw: bool,
@@ -257,7 +452,8 @@ struct LayerPromptApp {
 
 impl LayerPromptApp {
     fn is_armed(&self) -> bool {
-        self.opened_at.elapsed() >= Duration::from_millis(ARMING_MS)
+        self.first_presented_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(ARMING_MS))
     }
 
     fn has_rw(&self) -> bool {
@@ -325,6 +521,7 @@ impl LayerPromptApp {
             wl_surface.frame(qh, wl_surface.clone());
             self.frame_pending = true;
             self.layer.commit();
+            self.first_presented_at.get_or_insert_with(Instant::now);
         }
         self.last_render = Instant::now();
         self.needs_redraw = false;
@@ -492,14 +689,45 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LayerPromptApp {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let wl_keyboard::Event::Key {
-            key,
-            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
-            ..
-        } = event
-            && let Some(decision) = decision_for_evdev_key(key, state.has_rw(), state.is_armed())
-        {
-            state.choose(decision);
+        match event {
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                let cap = u64::from(size).min(512 * 1024);
+                let mut raw = Vec::new();
+                let file = std::fs::File::from(fd);
+                if file.take(cap).read_to_end(&mut raw).is_ok() {
+                    while raw.last() == Some(&0) {
+                        raw.pop();
+                    }
+                    let text = String::from_utf8_lossy(&raw);
+                    state.keymap = Some(XkbKeymap::parse(&text));
+                }
+            }
+            wl_keyboard::Event::Modifiers { group, .. } => {
+                state.active_group = group;
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                let decision = if let Some(ref km) = state.keymap {
+                    km.keysym_for_evdev(key, state.active_group)
+                        .and_then(|sym| decision_for_keysym(sym, state.has_rw(), state.is_armed()))
+                } else if key == 1 {
+                    // Fail-safe without keymap: only Escape denies; never guess letter scancodes.
+                    Some(AccessPromptDecision::Deny)
+                } else {
+                    None
+                };
+                if let Some(decision) = decision {
+                    state.choose(decision);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -591,6 +819,7 @@ struct PromptApp {
     cursor_pos: (i32, i32),
     hitboxes: Vec<PromptHitBox>,
     opened_at: Instant,
+    first_presented_at: Option<Instant>,
     last_render: Instant,
     decision: Option<AccessPromptDecision>,
 }
@@ -609,13 +838,15 @@ impl PromptApp {
             cursor_pos: (-1, -1),
             hitboxes: Vec::new(),
             opened_at: now,
+            first_presented_at: None,
             last_render: now - Duration::from_secs(1),
             decision: None,
         }
     }
 
     fn is_armed(&self) -> bool {
-        self.opened_at.elapsed() >= Duration::from_millis(ARMING_MS)
+        self.first_presented_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(ARMING_MS))
     }
 
     fn has_rw(&self) -> bool {
@@ -667,7 +898,9 @@ impl PromptApp {
             elapsed_ms,
             total_ms,
         );
-        let _ = buffer.present();
+        if buffer.present().is_ok() {
+            self.first_presented_at.get_or_insert_with(Instant::now);
+        }
         self.last_render = Instant::now();
         self.hitboxes = hitboxes;
     }
@@ -766,7 +999,7 @@ impl ApplicationHandler for PromptApp {
                         self.choose(AccessPromptDecision::Deny, event_loop);
                     }
                     Key::Named(NamedKey::Enter) => {
-                        if self.is_armed() {
+                        if self.is_armed() && !self.has_rw() {
                             self.choose(AccessPromptDecision::Allow, event_loop);
                         }
                     }
@@ -850,11 +1083,16 @@ fn compute_card_height(spec: &AccessPromptSpec) -> u32 {
     let mounts_h = if spec.mounts.is_empty() {
         0
     } else {
-        26 + (spec.mounts.len() as u32) * 44
+        let rows_h: u32 = spec
+            .mounts
+            .iter()
+            .map(|m| if m.target != m.source { 56 } else { 44 })
+            .sum();
+        26 + rows_h
     };
     let reason_h = 30 + reason_lines * 18 + 14;
     // header (52) + padding (18) + capabilities + reason + footer buttons (72) + progress (6)
-    (52 + 18 + net_h + type_file_h + mounts_h + 14 + reason_h + 76).clamp(280, 680)
+    (52 + 18 + net_h + type_file_h + mounts_h + 14 + reason_h + 76).clamp(280, 760)
 }
 
 fn draw_prompt_card(
@@ -1023,11 +1261,20 @@ fn draw_prompt_card(
                     [239, 68, 68],
                 ),
             };
-            canvas.fill_rounded_rect(pad, y, inner_w, 38, 6, [22, 27, 40], 255);
-            canvas.stroke_rect(pad, y, inner_w, 38, border_rgb, 140);
-            canvas.fill_rounded_rect(pad + 8, y + 8, 48, 22, 4, badge_bg, 255);
+            let remapped = m.target != m.source;
+            let row_h = if remapped { 50 } else { 38 };
+            canvas.fill_rounded_rect(pad, y, inner_w, row_h, 6, [22, 27, 40], 255);
+            canvas.stroke_rect(pad, y, inner_w, row_h, border_rgb, 140);
+            canvas.fill_rounded_rect(pad + 8, y + (row_h - 22) / 2, 48, 22, 4, badge_bg, 255);
             let bw = PixelCanvas::text_width(badge, 2);
-            canvas.draw_text(pad + 8 + (48 - bw) / 2, y + 12, badge, 2, badge_fg, w);
+            canvas.draw_text(
+                pad + 8 + (48 - bw) / 2,
+                y + (row_h - 22) / 2 + 4,
+                badge,
+                2,
+                badge_fg,
+                w,
+            );
 
             let display_path = truncate_path_mid(&m.source.display().to_string(), 42);
             canvas.draw_text(
@@ -1038,8 +1285,18 @@ fn draw_prompt_card(
                 [241, 245, 249],
                 w - pad - 8,
             );
-            canvas.draw_text(pad + 66, y + 25, note, 1, [148, 163, 184], w - pad - 8);
-            y += 44;
+            if remapped {
+                let tgt = format!(
+                    "-> {}",
+                    truncate_path_mid(&m.target.display().to_string(), 62)
+                );
+                canvas.draw_text(pad + 66, y + 24, &tgt, 1, [251, 191, 36], w - pad - 8);
+                canvas.draw_text(pad + 66, y + 36, note, 1, [148, 163, 184], w - pad - 8);
+                y += 56;
+            } else {
+                canvas.draw_text(pad + 66, y + 25, note, 1, [148, 163, 184], w - pad - 8);
+                y += 44;
+            }
         }
     }
 
@@ -1580,44 +1837,119 @@ mod tests {
     }
 
     #[test]
-    fn layer_evdev_keys_map_actions_and_respect_arming_guard() {
-        // Esc (1), N (49), and Q (16) work immediately even before arming.
+    fn xkb_keymap_decodes_non_qwerty_layouts_and_blocks_enter_on_rw() {
+        // QWERTZ layout: evdev 21 (<AD06>, keycode 29) is 'z', evdev 44 (<AB01>, keycode 52) is 'y'.
+        let qwertz = r#"
+xkb_keymap {
+xkb_keycodes "evdev" {
+    <ESC> = 9;
+    <AD01> = 24;
+    <AD06> = 29;
+    <RTRN> = 36;
+    <AB01> = 52;
+    <AB03> = 54;
+    <AB06> = 57;
+    <KPEN> = 104;
+};
+xkb_symbols "pc+de" {
+    key <ESC>  { [ Escape ] };
+    key <RTRN> { [ Return ] };
+    key <KPEN> { [ KP_Enter ] };
+    key <AD01> { [ q, Q ] };
+    key <AD06> {
+        type= "ALPHABETIC",
+        symbols[Group1]= [ z, Z ],
+        symbols[Group2]= [ f, F ]
+    };
+    key <AB01> { [ y, Y ] };
+    key <AB03> { [ c, C ] };
+    key <AB06> { [ n, N ] };
+};
+};
+"#;
+        let km = XkbKeymap::parse(qwertz);
+
+        // On QWERTZ, evdev 21 ('z' in group 0, 'f' in group 1) must NOT approve.
+        assert_eq!(km.keysym_for_evdev(21, 0), Some("z"));
+        assert_eq!(km.keysym_for_evdev(21, 1), Some("f"));
         assert_eq!(
-            decision_for_evdev_key(1, true, false),
+            decision_for_keysym(km.keysym_for_evdev(21, 0).unwrap(), true, true),
+            None
+        );
+        // Evdev 44 ('y') approves when armed, blocked when unarmed.
+        assert_eq!(km.keysym_for_evdev(44, 0), Some("y"));
+        assert_eq!(
+            decision_for_keysym(km.keysym_for_evdev(44, 0).unwrap(), true, false),
+            None
+        );
+        assert_eq!(
+            decision_for_keysym(km.keysym_for_evdev(44, 0).unwrap(), true, true),
+            Some(AccessPromptDecision::Allow)
+        );
+
+        // Escape, n, q work immediately even before arming.
+        assert_eq!(
+            decision_for_keysym(km.keysym_for_evdev(1, 0).unwrap(), true, false),
             Some(AccessPromptDecision::Deny)
         );
         assert_eq!(
-            decision_for_evdev_key(49, false, false),
+            decision_for_keysym(km.keysym_for_evdev(49, 0).unwrap(), false, false),
             Some(AccessPromptDecision::Deny)
         );
         assert_eq!(
-            decision_for_evdev_key(16, true, false),
+            decision_for_keysym(km.keysym_for_evdev(16, 0).unwrap(), true, false),
             Some(AccessPromptDecision::Cancel)
         );
 
-        // Allow (Enter=28, KP_Enter=96, Y=21) and Safe COW (C=46) are blocked while unarmed.
-        assert_eq!(decision_for_evdev_key(28, true, false), None);
-        assert_eq!(decision_for_evdev_key(96, true, false), None);
-        assert_eq!(decision_for_evdev_key(21, true, false), None);
-        assert_eq!(decision_for_evdev_key(46, true, false), None);
+        // Bare Enter / KP_Enter approves RO/COW when armed, but NEVER approves RW.
+        assert_eq!(
+            decision_for_keysym(km.keysym_for_evdev(28, 0).unwrap(), false, true),
+            Some(AccessPromptDecision::Allow)
+        );
+        assert_eq!(
+            decision_for_keysym(km.keysym_for_evdev(96, 0).unwrap(), false, true),
+            Some(AccessPromptDecision::Allow)
+        );
+        assert_eq!(
+            decision_for_keysym(km.keysym_for_evdev(28, 0).unwrap(), true, true),
+            None
+        );
+        assert_eq!(
+            decision_for_keysym(km.keysym_for_evdev(96, 0).unwrap(), true, true),
+            None
+        );
 
-        // Once armed, Enter/KP_Enter/Y allow; C downgrades to COW only when RW is requested.
+        // 'c' downgrades to COW only when RW is requested and armed.
         assert_eq!(
-            decision_for_evdev_key(28, false, true),
-            Some(AccessPromptDecision::Allow)
+            decision_for_keysym(km.keysym_for_evdev(46, 0).unwrap(), false, true),
+            None
         );
         assert_eq!(
-            decision_for_evdev_key(96, false, true),
-            Some(AccessPromptDecision::Allow)
-        );
-        assert_eq!(
-            decision_for_evdev_key(21, false, true),
-            Some(AccessPromptDecision::Allow)
-        );
-        assert_eq!(decision_for_evdev_key(46, false, true), None);
-        assert_eq!(
-            decision_for_evdev_key(46, true, true),
+            decision_for_keysym(km.keysym_for_evdev(46, 0).unwrap(), true, true),
             Some(AccessPromptDecision::AllowCow)
         );
+    }
+
+    #[test]
+    fn prompt_card_handles_remapped_target_height_and_arming_state() {
+        let mut mount = MountSpec::new("/tmp/source-dir", MountMode::Ro).unwrap();
+        mount.target = std::path::PathBuf::from("/tmp/remapped-target");
+        let spec = AccessPromptSpec {
+            request_id: "deadbeef".into(),
+            session_id: "s-123456".into(),
+            reason: "Remapped target test".into(),
+            net: false,
+            mounts: vec![mount],
+            type_file: None,
+            timeout_secs: 60,
+        };
+        let app = PromptApp::new(spec.clone());
+        // Must not be armed before first frame is presented.
+        assert!(!app.is_armed());
+        let h = compute_card_height(&spec);
+        let mut buf = vec![0u32; (CARD_W * h) as usize];
+        let mut canvas = PixelCanvas::new(&mut buf, CARD_W, h);
+        let hits = draw_prompt_card(&mut canvas, &spec, (0, 0), false, 60, 0, 60_000);
+        assert!(hits.iter().any(|b| b.action == PromptAction::Allow));
     }
 }

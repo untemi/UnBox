@@ -10,13 +10,16 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use rustix::mount::{MountFlags, mount, mount_bind, mount_bind_recursive};
-use unbox_core::{Error, MountSpec, Result};
+use rustix::mount::{MountFlags, UnmountFlags, mount, mount_bind, mount_bind_recursive, unmount};
+use unbox_core::{Error, MountMode, MountSpec, Result};
 
-use crate::ns::{apply_software_renderer_env, remount_ro};
+use crate::ns::{
+    apply_software_renderer_env, mask_sys_cgroups, remount_ro, remount_ro_fd, remount_ro_recursive,
+};
 
 const SYSTEM_FLATPAK_ROOT: &str = "/var/lib/flatpak";
 
@@ -86,6 +89,30 @@ const NON_FLATPAK_COMMANDS: &[&str] = &[
     "wrapper.sh",
     "zsh",
 ];
+
+fn is_safe_ref_component(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0'])
+}
+
+fn is_safe_rel_subpath(s: &str) -> bool {
+    if s.is_empty() || s.contains('\0') || s.starts_with('/') {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in Path::new(s).components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
+fn canonical_inside_root(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let canon_root = fs::canonicalize(root).ok()?;
+    let canon = fs::canonicalize(candidate).ok()?;
+    canon.starts_with(&canon_root).then_some(canon)
+}
 
 #[derive(Debug, Clone)]
 pub struct FlatpakLaunch {
@@ -162,7 +189,7 @@ impl KeyFile {
                 continue;
             };
             let name = name.trim();
-            if name.is_empty() {
+            if !is_safe_ref_component(name) {
                 continue;
             }
             let get = |key: &str| -> Option<&str> {
@@ -172,19 +199,29 @@ impl KeyFile {
                     .find(|(k, _)| k == key)
                     .map(|(_, v)| v.as_str())
             };
-            let Some(directory) = get("directory").filter(|d| !d.is_empty()) else {
+            let Some(raw_directory) = get("directory").map(str::trim) else {
                 continue;
             };
+            let directory = raw_directory.trim_end_matches('/');
+            if !is_safe_rel_subpath(directory) {
+                continue;
+            }
             let subdirectories = get("subdirectories").is_some_and(|v| v == "true");
             let mut versions: Vec<String> = Vec::new();
             if let Some(vs) = get("versions") {
-                for v in vs.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                for v in vs
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| is_safe_ref_component(s))
+                {
                     if !versions.iter().any(|x| x == v) {
                         versions.push(v.to_string());
                     }
                 }
             }
-            if let Some(v) = get("version").map(str::trim).filter(|s| !s.is_empty())
+            if let Some(v) = get("version")
+                .map(str::trim)
+                .filter(|s| is_safe_ref_component(s))
                 && !versions.iter().any(|x| x == v)
             {
                 versions.push(v.to_string());
@@ -192,8 +229,8 @@ impl KeyFile {
             let merge_dirs: Vec<String> = get("merge-dirs")
                 .map(|s| {
                     s.split(';')
-                        .map(str::trim)
-                        .filter(|d| !d.is_empty())
+                        .map(|d| d.trim().trim_end_matches('/'))
+                        .filter(|d| is_safe_rel_subpath(d))
                         .map(str::to_string)
                         .collect()
                 })
@@ -201,8 +238,8 @@ impl KeyFile {
             let add_ld_path: Vec<String> = get("add-ld-path")
                 .map(|s| {
                     s.split(':')
-                        .map(str::trim)
-                        .filter(|d| !d.is_empty())
+                        .map(|d| d.trim().trim_end_matches('/'))
+                        .filter(|d| is_safe_rel_subpath(d))
                         .map(str::to_string)
                         .collect()
                 })
@@ -211,7 +248,7 @@ impl KeyFile {
 
             out.push(ExtensionSpec {
                 name: name.to_string(),
-                directory: directory.trim_matches('/').to_string(),
+                directory: directory.to_string(),
                 subdirectories,
                 versions,
                 merge_dirs,
@@ -235,6 +272,11 @@ pub struct ExtensionSpec {
 }
 
 /// Collect available Flatpak installation roots without touching unmounted host `$HOME`.
+///
+/// Only the system Flatpak root (`/var/lib/flatpak`) and read-only (`--ro`)
+/// user mounts with a genuine Flatpak layout (`app/`, `runtime/`, `repo/`) are
+/// accepted. Writable (`--rw`) and copy-on-write (`--cow`) mounts are never
+/// auto-trusted as Flatpak installations.
 pub fn discover_roots(mounts: &[MountSpec]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let sys = PathBuf::from(SYSTEM_FLATPAK_ROOT);
@@ -242,11 +284,18 @@ pub fn discover_roots(mounts: &[MountSpec]) -> Vec<PathBuf> {
         roots.push(sys);
     }
     for m in mounts {
-        if m.source.join("app").is_dir()
-            && m.source.join("runtime").is_dir()
-            && !roots.contains(&m.source)
+        if m.mode != MountMode::Ro {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&m.source) else {
+            continue;
+        };
+        if canon.join("app").is_dir()
+            && canon.join("runtime").is_dir()
+            && canon.join("repo").is_dir()
+            && !roots.contains(&canon)
         {
-            roots.push(m.source.clone());
+            roots.push(canon);
         }
     }
     roots
@@ -301,7 +350,7 @@ fn scan_leading_tokens(input: &str) -> Vec<ShellToken> {
             }
         }
 
-        let mut val = String::new();
+        let mut val_bytes: Vec<u8> = Vec::new();
         while i < len {
             let b = bytes[i];
             if matches!(
@@ -313,7 +362,7 @@ fn scan_leading_tokens(input: &str) -> Vec<ShellToken> {
             if b == b'\'' {
                 i += 1;
                 while i < len && bytes[i] != b'\'' {
-                    val.push(bytes[i] as char);
+                    val_bytes.push(bytes[i]);
                     i += 1;
                 }
                 if i < len {
@@ -325,7 +374,7 @@ fn scan_leading_tokens(input: &str) -> Vec<ShellToken> {
                     if bytes[i] == b'\\' && i + 1 < len {
                         i += 1;
                     }
-                    val.push(bytes[i] as char);
+                    val_bytes.push(bytes[i]);
                     i += 1;
                 }
                 if i < len {
@@ -333,13 +382,15 @@ fn scan_leading_tokens(input: &str) -> Vec<ShellToken> {
                 }
             } else if b == b'\\' && i + 1 < len {
                 i += 1;
-                val.push(bytes[i] as char);
+                val_bytes.push(bytes[i]);
                 i += 1;
             } else {
-                val.push(b as char);
+                val_bytes.push(b);
                 i += 1;
             }
         }
+        let val = String::from_utf8(val_bytes)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
         tokens.push(ShellToken { value: val, end: i });
     }
     tokens
@@ -689,19 +740,22 @@ fn parse_app_ref(raw: &str) -> Option<(String, Option<String>, Option<String>)> 
     let trimmed = raw.strip_prefix("app/").unwrap_or(raw);
     let mut parts = trimmed.split('/');
     let id = parts.next()?.trim();
-    if id.is_empty() {
+    if !is_safe_ref_component(id) {
         return None;
     }
-    let arch = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let branch = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let arch = match parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(a) if is_safe_ref_component(a) => Some(a.to_string()),
+        Some(_) => return None,
+        None => None,
+    };
+    let branch = match parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) if is_safe_ref_component(b) => Some(b.to_string()),
+        Some(_) => return None,
+        None => None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
     Some((id.to_string(), arch, branch))
 }
 
@@ -719,10 +773,18 @@ fn find_installed_app(
     arch: Option<&str>,
     branch: Option<&str>,
 ) -> Option<InstalledApp> {
-    if app_id.is_empty() || app_id.contains('/') || app_id == "." || app_id == ".." {
+    if !is_safe_ref_component(app_id) {
         return None;
     }
     let wanted_arch = arch.unwrap_or(native_arch());
+    if !is_safe_ref_component(wanted_arch) {
+        return None;
+    }
+    if let Some(b) = branch
+        && !is_safe_ref_component(b)
+    {
+        return None;
+    }
     for root in roots {
         let app_base = root.join("app").join(app_id);
         if !app_base.is_dir() {
@@ -751,11 +813,15 @@ fn find_installed_app(
             }
         };
 
-        let Ok(canon_active) = fs::canonicalize(&active_dir) else {
+        let Some(canon_active) = canonical_inside_root(root, &active_dir) else {
             continue;
         };
-        let files_dir = canon_active.join("files");
-        let meta_path = canon_active.join("metadata");
+        let Some(files_dir) = canonical_inside_root(root, &canon_active.join("files")) else {
+            continue;
+        };
+        let Some(meta_path) = canonical_inside_root(root, &canon_active.join("metadata")) else {
+            continue;
+        };
         if !files_dir.is_dir() || !meta_path.is_file() {
             continue;
         }
@@ -767,6 +833,9 @@ fn find_installed_app(
         // Extract arch and branch from canonical path `.../<app_id>/<arch>/<branch>/<commit>`.
         let (resolved_arch, resolved_branch) = extract_arch_branch(&canon_active)
             .unwrap_or_else(|| (wanted_arch.to_string(), "stable".to_string()));
+        if !is_safe_ref_component(&resolved_arch) || !is_safe_ref_component(&resolved_branch) {
+            continue;
+        }
         if let Some(req_arch) = arch
             && resolved_arch != req_arch
         {
@@ -892,7 +961,11 @@ fn parse_runtime_ref(raw: &str) -> Option<(String, String, String)> {
     let id = parts.next()?.trim();
     let arch = parts.next()?.trim();
     let branch = parts.next()?.trim();
-    if id.is_empty() || arch.is_empty() || branch.is_empty() {
+    if parts.next().is_some()
+        || !is_safe_ref_component(id)
+        || !is_safe_ref_component(arch)
+        || !is_safe_ref_component(branch)
+    {
         return None;
     }
     Some((id.to_string(), arch.to_string(), branch.to_string()))
@@ -904,6 +977,12 @@ fn find_installed_runtime(
     arch: &str,
     branch: &str,
 ) -> Option<(PathBuf, KeyFile)> {
+    if !is_safe_ref_component(rt_id)
+        || !is_safe_ref_component(arch)
+        || !is_safe_ref_component(branch)
+    {
+        return None;
+    }
     for root in roots {
         let active = root
             .join("runtime")
@@ -911,11 +990,15 @@ fn find_installed_runtime(
             .join(arch)
             .join(branch)
             .join("active");
-        let Ok(canon) = fs::canonicalize(&active) else {
+        let Some(canon) = canonical_inside_root(root, &active) else {
             continue;
         };
-        let files = canon.join("files");
-        let meta_path = canon.join("metadata");
+        let Some(files) = canonical_inside_root(root, &canon.join("files")) else {
+            continue;
+        };
+        let Some(meta_path) = canonical_inside_root(root, &canon.join("metadata")) else {
+            continue;
+        };
         if !files.is_dir() || !meta_path.is_file() {
             continue;
         }
@@ -955,7 +1038,7 @@ pub fn mount_rootfs(
     })?;
     mount_bind(&launch.runtime_files, &usr)
         .map_err(|err| Error::Sandbox(format!("bind flatpak runtime /usr failed: {err}")))?;
-    let _ = remount_ro(&usr);
+    remount_ro(&usr)?;
 
     for (link_name, target) in [
         ("bin", "usr/bin"),
@@ -974,14 +1057,14 @@ pub fn mount_rootfs(
     })?;
     mount_bind(&launch.app_files, &app)
         .map_err(|err| Error::Sandbox(format!("bind flatpak /app failed: {err}")))?;
-    let _ = remount_ro(&app);
+    remount_ro(&app)?;
 
     if launch.app_files.join("lib").is_dir() {
         env_info.ld_paths.push("/app/lib".to_string());
     }
 
     // 3. Mount declared runtime and app extensions (GL, codecs, locales, themes, etc.).
-    let mut runtime_entries_cache: Option<Vec<(String, PathBuf)>> = None;
+    let mut runtime_entries_cache: Option<Vec<(String, PathBuf, PathBuf)>> = None;
     mount_extensions(
         &usr,
         "/usr",
@@ -1003,14 +1086,18 @@ pub fn mount_rootfs(
         &mut env_info.ld_paths,
     );
 
-    // 4. Mount /sys (recursive bind from host so Mesa/DRM/Vulkan can query PCI/DRM nodes).
+    // 4. Mount /sys (recursive bind from host so Mesa/DRM/Vulkan can query PCI/DRM nodes),
+    // mask /sys/fs/cgroup with an empty RO tmpfs, and best-effort remount RO recursively.
     if Path::new("/sys").is_dir() {
         let sys = newroot.join("sys");
         fs::create_dir_all(&sys).map_err(|source| Error::Io {
             path: sys.clone(),
             source,
         })?;
-        let _ = mount_bind_recursive("/sys", &sys);
+        if mount_bind_recursive("/sys", &sys).is_ok() {
+            mask_sys_cgroups(&sys);
+            let _ = remount_ro_recursive(&sys);
+        }
     }
 
     // 5. Build /etc on a small tmpfs backed by runtime /usr/etc plus minimal identity files.
@@ -1061,6 +1148,9 @@ pub fn mount_rootfs(
 
 /// Bind host fonts and icon themes read-only under `/run/host` (called after
 /// `newroot/run` tmpfs is created).
+///
+/// Fails closed: because `/run` is Landlock read-write, any host asset whose
+/// read-only remount fails is immediately detached rather than left writable.
 pub fn mount_host_assets(newroot_run: &Path) {
     let host_dir = newroot_run.join("host");
     if fs::create_dir_all(&host_dir).is_err() {
@@ -1068,14 +1158,20 @@ pub fn mount_host_assets(newroot_run: &Path) {
     }
     if Path::new("/usr/share/fonts").is_dir() {
         let dst = host_dir.join("fonts");
-        if fs::create_dir_all(&dst).is_ok() && mount_bind("/usr/share/fonts", &dst).is_ok() {
-            let _ = remount_ro(&dst);
+        if fs::create_dir_all(&dst).is_ok()
+            && mount_bind("/usr/share/fonts", &dst).is_ok()
+            && remount_ro(&dst).is_err()
+        {
+            let _ = unmount(&dst, UnmountFlags::DETACH);
         }
     }
     if Path::new("/usr/share/icons").is_dir() {
         let dst = host_dir.join("share/icons");
-        if fs::create_dir_all(&dst).is_ok() && mount_bind("/usr/share/icons", &dst).is_ok() {
-            let _ = remount_ro(&dst);
+        if fs::create_dir_all(&dst).is_ok()
+            && mount_bind("/usr/share/icons", &dst).is_ok()
+            && remount_ro(&dst).is_err()
+        {
+            let _ = unmount(&dst, UnmountFlags::DETACH);
         }
     }
 }
@@ -1088,16 +1184,30 @@ fn mount_extensions(
     arch: &str,
     default_branch: &str,
     roots: &[PathBuf],
-    runtime_entries_cache: &mut Option<Vec<(String, PathBuf)>>,
+    runtime_entries_cache: &mut Option<Vec<(String, PathBuf, PathBuf)>>,
     ld_paths: &mut Vec<String>,
 ) {
     let nvidia_active = Path::new("/sys/module/nvidia").is_dir();
 
     for ext in extensions {
-        let target = base_host_path.join(&ext.directory);
-        if !target.is_dir() {
+        if !is_safe_ref_component(&ext.name) || !is_safe_rel_subpath(&ext.directory) {
             continue;
         }
+        // Open the extension mountpoint strictly beneath `base_host_path`
+        // without following any symlinks out of `newroot`.
+        let Ok(target_fd) =
+            unbox_sys::open_under_no_follow(base_host_path, Path::new(&ext.directory))
+        else {
+            continue;
+        };
+        let target = base_host_path.join(&ext.directory);
+        let Ok(tmeta) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if !tmeta.is_dir() {
+            continue;
+        }
+        let target_proc = PathBuf::from(format!("/proc/self/fd/{}", target_fd.as_raw_fd()));
         let versions: Vec<&str> = if ext.versions.is_empty() {
             vec![default_branch]
         } else {
@@ -1106,10 +1216,22 @@ fn mount_extensions(
 
         if !ext.subdirectories {
             if let Some(files) = find_extension_files(roots, &ext.name, arch, &versions)
-                && mount_bind(&files, &target).is_ok()
+                && mount_bind(&files, &target_proc).is_ok()
             {
-                let _ = remount_ro(&target);
+                let ro_ok =
+                    unbox_sys::open_under_no_follow(base_host_path, Path::new(&ext.directory))
+                        .ok()
+                        .is_some_and(|mounted_fd| {
+                            remount_ro_fd(mounted_fd.as_raw_fd(), &target, false).is_ok()
+                        });
+                if !ro_ok {
+                    let _ = unmount(&target, UnmountFlags::DETACH);
+                    continue;
+                }
                 for p in &ext.add_ld_path {
+                    if !is_safe_rel_subpath(p) {
+                        continue;
+                    }
                     let cand = target.join(p);
                     if cand.is_dir() {
                         push_unique(
@@ -1134,33 +1256,38 @@ fn mount_extensions(
                 };
                 for entry in entries.flatten() {
                     let dir_name = entry.file_name().to_string_lossy().into_owned();
-                    cached.push((dir_name, entry.path()));
+                    cached.push((dir_name, entry.path(), root.clone()));
                 }
             }
             cached
         });
 
-        for (dir_name, entry_path) in runtime_entries.iter() {
+        for (dir_name, entry_path, entry_root) in runtime_entries.iter() {
             let Some(subname) = dir_name.strip_prefix(&prefix) else {
                 continue;
             };
-            if subname.is_empty() || subname.contains('/') {
+            if !is_safe_ref_component(subname) {
                 continue;
             }
             if ext.active_gl_only && subname.starts_with("nvidia-") && !nvidia_active {
                 continue;
             }
             for ver in &versions {
+                if !is_safe_ref_component(ver) {
+                    continue;
+                }
                 let active = entry_path.join(arch).join(ver).join("active");
-                let Ok(canon) = fs::canonicalize(&active) else {
+                let Some(canon) = canonical_inside_root(entry_root, &active) else {
                     continue;
                 };
-                let files = canon.join("files");
+                let Some(files) = canonical_inside_root(entry_root, &canon.join("files")) else {
+                    continue;
+                };
                 if !files.is_dir() {
                     continue;
                 }
-                let priority = fs::read_to_string(canon.join("metadata"))
-                    .ok()
+                let priority = canonical_inside_root(entry_root, &canon.join("metadata"))
+                    .and_then(|mp| fs::read_to_string(mp).ok())
                     .and_then(|t| {
                         KeyFile::parse(&t)
                             .get("ExtensionOf", "priority")
@@ -1187,7 +1314,7 @@ fn mount_extensions(
         // child mountpoints and merge-dirs symlinks.
         if mount(
             "tmpfs",
-            &target,
+            &target_proc,
             "tmpfs",
             MountFlags::NOSUID | MountFlags::NODEV,
             Some(c"mode=0755,size=4m"),
@@ -1210,15 +1337,35 @@ fn mount_extensions(
                 }
                 alt
             };
+            if !is_safe_ref_component(&mount_name) {
+                continue;
+            }
+            let Ok(sub_fd) =
+                unbox_sys::ensure_dir_no_follow(&target, Path::new(&mount_name), false)
+            else {
+                continue;
+            };
+            let sub_proc = PathBuf::from(format!("/proc/self/fd/{}", sub_fd.as_raw_fd()));
             let sub_dst = target.join(&mount_name);
-            if fs::create_dir_all(&sub_dst).is_ok() && mount_bind(&files, &sub_dst).is_ok() {
-                let _ = remount_ro(&sub_dst);
-                mounted_subs.push((mount_name, files));
+            if mount_bind(&files, &sub_proc).is_ok() {
+                let ro_ok = unbox_sys::open_under_no_follow(&target, Path::new(&mount_name))
+                    .ok()
+                    .is_some_and(|mounted_fd| {
+                        remount_ro_fd(mounted_fd.as_raw_fd(), &sub_dst, false).is_ok()
+                    });
+                if ro_ok {
+                    mounted_subs.push((mount_name, files));
+                } else {
+                    let _ = unmount(&sub_dst, UnmountFlags::DETACH);
+                }
             }
         }
 
         for (mount_name, files) in &mounted_subs {
             for p in &ext.add_ld_path {
+                if !is_safe_rel_subpath(p) {
+                    continue;
+                }
                 if files.join(p).is_dir() {
                     push_unique(
                         ld_paths,
@@ -1235,33 +1382,38 @@ fn mount_extensions(
 
         // Populate merge-dirs with symlinks pointing to absolute container paths.
         for mdir in &ext.merge_dirs {
-            let mdir = mdir.trim_matches('/');
-            if mdir.is_empty() {
+            let mdir = mdir.trim_end_matches('/');
+            if !is_safe_rel_subpath(mdir) {
                 continue;
             }
             let merged_dst = target.join(mdir);
             let mut created_dir = false;
             for (mount_name, files) in &mounted_subs {
-                let src_dir = resolve_inside(files, mdir);
+                let Some(src_dir) = resolve_inside(files, mdir) else {
+                    continue;
+                };
                 let Ok(entries) = fs::read_dir(&src_dir) else {
                     continue;
                 };
                 if !created_dir {
-                    if fs::create_dir_all(&merged_dst).is_err() {
+                    if unbox_sys::ensure_dir_no_follow(&target, Path::new(mdir), false).is_err() {
                         break;
                     }
                     created_dir = true;
                 }
                 for entry in entries.flatten() {
                     let fname = entry.file_name();
+                    let fname_str = fname.to_string_lossy();
+                    if !is_safe_ref_component(&fname_str) {
+                        continue;
+                    }
                     let link_path = merged_dst.join(&fname);
                     if link_path.symlink_metadata().is_ok() {
                         continue;
                     }
                     let container_target = format!(
-                        "{base_container_path}/{}/{mount_name}/{mdir}/{}",
-                        ext.directory,
-                        fname.to_string_lossy()
+                        "{base_container_path}/{}/{mount_name}/{mdir}/{fname_str}",
+                        ext.directory
                     );
                     let _ = symlink(container_target, &link_path);
                 }
@@ -1271,11 +1423,15 @@ fn mount_extensions(
 }
 
 /// Resolve `rel` inside `root` even if intermediate components are relative
-/// symlinks (such as `glvnd -> share/glvnd` inside GL extensions).
-fn resolve_inside(root: &Path, rel: &str) -> PathBuf {
+/// symlinks (such as `glvnd -> share/glvnd` inside GL extensions), while
+/// ensuring the canonical destination never escapes `root`.
+fn resolve_inside(root: &Path, rel: &str) -> Option<PathBuf> {
+    if !is_safe_rel_subpath(rel) {
+        return None;
+    }
     let candidate = root.join(rel);
     if candidate.is_dir() {
-        return candidate;
+        return canonical_inside_root(root, &candidate);
     }
     // Walk component-by-component following relative symlinks within `root`.
     let mut cur = root.to_path_buf();
@@ -1288,7 +1444,7 @@ fn resolve_inside(root: &Path, rel: &str) -> PathBuf {
             cur = parent.join(link_target);
         }
     }
-    cur
+    canonical_inside_root(root, &cur)
 }
 
 fn find_extension_files(
@@ -1297,19 +1453,25 @@ fn find_extension_files(
     arch: &str,
     versions: &[&str],
 ) -> Option<PathBuf> {
+    if !is_safe_ref_component(ext_name) || !is_safe_ref_component(arch) {
+        return None;
+    }
     for root in roots {
         for ver in versions {
+            if !is_safe_ref_component(ver) {
+                continue;
+            }
             let active = root
                 .join("runtime")
                 .join(ext_name)
                 .join(arch)
                 .join(ver)
                 .join("active");
-            if let Ok(canon) = fs::canonicalize(&active) {
-                let files = canon.join("files");
-                if files.is_dir() {
-                    return Some(files);
-                }
+            if let Some(canon) = canonical_inside_root(root, &active)
+                && let Some(files) = canonical_inside_root(root, &canon.join("files"))
+                && files.is_dir()
+            {
+                return Some(files);
             }
         }
     }
@@ -1380,7 +1542,14 @@ fn setup_flatpak_etc(
     if Path::new("/etc/localtime").exists() {
         let lt = etc.join("localtime");
         if File::create(&lt).is_ok() && mount_bind("/etc/localtime", &lt).is_ok() {
-            let _ = remount_ro(&lt);
+            if remount_ro(&lt).is_err() {
+                let _ = unmount(&lt, UnmountFlags::DETACH);
+                let _ = fs::remove_file(&lt);
+                let _ = symlink("/usr/share/zoneinfo/UTC", &lt);
+            }
+        } else {
+            let _ = fs::remove_file(&lt);
+            let _ = symlink("/usr/share/zoneinfo/UTC", &lt);
         }
     } else {
         let _ = symlink("/usr/share/zoneinfo/UTC", etc.join("localtime"));
@@ -1747,5 +1916,106 @@ mod tests {
         assert!(!home.join("../escape").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_branch_arch_traversal_symlink_escape_and_rw_roots() {
+        let root = temp_flatpak_root("sec");
+        let outside = std::env::temp_dir().join(format!(
+            "unbox-flatpak-outside-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(outside.join("active/files")).unwrap();
+        fs::write(
+            outside.join("active/metadata"),
+            "[Application]\nname=org.example.Demo\nruntime=org.example.Runtime/x86_64/1.0\ncommand=/bin/sh\n",
+        )
+        .unwrap();
+
+        let roots = vec![root.clone()];
+
+        // Absolute --branch / --arch traversal must fail closed.
+        let abs_cmd = format!(
+            "flatpak run --branch={} org.example.Demo",
+            outside.display()
+        );
+        assert!(matches!(
+            resolve_command_checked_in_roots(&abs_cmd, &roots),
+            ResolveOutcome::Error(_)
+        ));
+        assert!(matches!(
+            resolve_command_checked_in_roots(
+                "flatpak run --branch=../../outside org.example.Demo",
+                &roots
+            ),
+            ResolveOutcome::Error(_)
+        ));
+        assert!(matches!(
+            resolve_command_checked_in_roots(
+                "flatpak run --arch=../../outside org.example.Demo",
+                &roots
+            ),
+            ResolveOutcome::Error(_)
+        ));
+
+        // Symlinked active/files pointing outside the Flatpak root must be rejected.
+        let escaped_commit = root.join("app/org.example.Escaped/x86_64/stable/commit1");
+        fs::create_dir_all(&escaped_commit).unwrap();
+        symlink(&outside, escaped_commit.join("files")).unwrap();
+        fs::write(
+            escaped_commit.join("metadata"),
+            "[Application]\nname=org.example.Escaped\nruntime=org.example.Runtime/x86_64/1.0\ncommand=/bin/sh\n",
+        )
+        .unwrap();
+        symlink(
+            "commit1",
+            root.join("app/org.example.Escaped/x86_64/stable/active"),
+        )
+        .unwrap();
+        assert!(resolve_command_in_roots("flatpak run org.example.Escaped", &roots).is_none());
+
+        // Extension metadata with traversal or absolute paths must be filtered out.
+        let bad_kf = KeyFile::parse(
+            "[Extension ../../evil]\ndirectory=lib/ok\n\n\
+             [Extension org.example.BadDir]\ndirectory=../../../etc\n\n\
+             [Extension org.example.AbsDir]\ndirectory=/etc/evil\n\n\
+             [Extension org.example.Good]\ndirectory=lib/ext\nmerge-dirs=../escape;/abs;good/dir\nversions=../1;2.0\n",
+        );
+        let exts = bad_kf.extensions();
+        assert_eq!(exts.len(), 1);
+        assert_eq!(exts[0].name, "org.example.Good");
+        assert_eq!(exts[0].merge_dirs, vec!["good/dir"]);
+        assert_eq!(exts[0].versions, vec!["2.0"]);
+
+        // discover_roots must ignore --rw and --cow mounts even if they have app/runtime/repo.
+        fs::create_dir_all(root.join("repo")).unwrap();
+        let rw_mount = MountSpec::new(&root, MountMode::Rw).unwrap();
+        let cow_mount = MountSpec::new(&root, MountMode::Cow).unwrap();
+        let ro_mount = MountSpec::new(&root, MountMode::Ro).unwrap();
+        let canon_root = fs::canonicalize(&root).unwrap();
+        assert!(!discover_roots(&[rw_mount]).contains(&canon_root));
+        assert!(!discover_roots(&[cow_mount]).contains(&canon_root));
+        assert!(discover_roots(&[ro_mount]).contains(&canon_root));
+
+        // UTF-8 tokens in scan_leading_tokens must not be corrupted to Latin-1.
+        let utf8 = resolve_command_in_roots(
+            "GREET=héllo_世界 flatpak run --env=NAME=日本語 org.example.Demo",
+            &roots,
+        )
+        .expect("utf8 command should resolve");
+        assert_eq!(
+            utf8.extra_env,
+            vec![
+                ("GREET".to_string(), "héllo_世界".to_string()),
+                ("NAME".to_string(), "日本語".to_string()),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

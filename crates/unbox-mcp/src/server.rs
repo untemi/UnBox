@@ -1,5 +1,6 @@
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -47,11 +48,40 @@ pub enum InlineImagePolicy {
     MaxBytes(usize),
 }
 
+const MAX_CONCURRENT_TOOL_CALLS: usize = 32;
+
+fn try_acquire_call_slot(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+struct ActiveCallGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct ServerState {
     sessions: SessionManager,
     default_resolution: Resolution,
     default_policy: SandboxPolicy,
     inline_images: InlineImagePolicy,
+    active_calls: Arc<AtomicUsize>,
 }
 
 pub struct Server {
@@ -84,6 +114,7 @@ impl Server {
                 default_resolution,
                 default_policy,
                 inline_images,
+                active_calls: Arc::new(AtomicUsize::new(0)),
             }),
         }
     }
@@ -99,28 +130,42 @@ impl Server {
         loop {
             workers.retain(|h| !h.is_finished());
 
-            let mut line = String::new();
+            let mut raw_line = Vec::new();
             let n = input
                 .by_ref()
                 .take(MAX_REQUEST as u64 + 1)
-                .read_line(&mut line)?;
+                .read_until(b'\n', &mut raw_line)?;
             if n == 0 {
                 break;
             }
-            if n > MAX_REQUEST {
-                while !line.ends_with('\n') {
-                    let mut b = [0u8; 1];
-                    if input.read(&mut b)? == 0 || b[0] == b'\n' {
-                        break;
+            let too_large = n > MAX_REQUEST && !(n == MAX_REQUEST + 1 && raw_line.ends_with(b"\n"));
+            if too_large {
+                if !raw_line.ends_with(b"\n") {
+                    let mut drain = [0u8; 4096];
+                    loop {
+                        let m = input.read(&mut drain)?;
+                        if m == 0 || drain[..m].contains(&b'\n') {
+                            break;
+                        }
                     }
                 }
                 write_response_locked(&out, &Response::err(None, -32600, "request too large"))?;
                 continue;
             }
+            let line = match std::str::from_utf8(&raw_line) {
+                Ok(s) => s,
+                Err(err) => {
+                    write_response_locked(
+                        &out,
+                        &Response::err(None, -32700, format!("parse error: invalid UTF-8: {err}")),
+                    )?;
+                    continue;
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
-            let value: Value = match serde_json::from_str(&line) {
+            let value: Value = match serde_json::from_str(line) {
                 Ok(v) => v,
                 Err(err) => {
                     write_response_locked(
@@ -143,35 +188,83 @@ impl Server {
                 )?;
                 continue;
             }
+            let fallback_id = value.get("id").cloned();
+            if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                write_response_locked(
+                    &out,
+                    &Response::err(
+                        fallback_id,
+                        -32600,
+                        "invalid request: jsonrpc must be \"2.0\"",
+                    ),
+                )?;
+                continue;
+            }
+            if let Some(id_val) = value.get("id") {
+                if id_val.is_null() {
+                    write_response_locked(
+                        &out,
+                        &Response::err(None, -32600, "invalid request: id must not be null"),
+                    )?;
+                    continue;
+                }
+                if !id_val.is_string() && !id_val.is_number() {
+                    write_response_locked(
+                        &out,
+                        &Response::err(
+                            None,
+                            -32600,
+                            "invalid request: id must be a string or number",
+                        ),
+                    )?;
+                    continue;
+                }
+            }
             let request: Request = match serde_json::from_value(value) {
                 Ok(r) => r,
                 Err(err) => {
                     write_response_locked(
                         &out,
-                        &Response::err(None, -32600, format!("invalid request: {err}")),
+                        &Response::err(fallback_id, -32600, format!("invalid request: {err}")),
                     )?;
                     continue;
                 }
             };
-            if request.id.is_none() || request.method.starts_with("notifications/") {
+            if request.id.is_none() {
                 continue;
             }
-            // Dispatch tool calls on worker threads so concurrent agents
+            // Dispatch tool calls on bounded worker threads so concurrent agents
             // sharing one MCP server never head-of-line block each other
             // (per-session ops serialize cleanly via each slot's op_lock).
             if request.method == "tools/call" {
                 let req_id = request.id.clone();
+                if !try_acquire_call_slot(&self.state.active_calls, MAX_CONCURRENT_TOOL_CALLS) {
+                    write_response_locked(
+                        &out,
+                        &Response::err(
+                            req_id,
+                            -32000,
+                            format!(
+                                "server busy: max {MAX_CONCURRENT_TOOL_CALLS} concurrent tool calls"
+                            ),
+                        ),
+                    )?;
+                    continue;
+                }
                 let state = Arc::clone(&self.state);
                 let out_clone = Arc::clone(&out);
+                let active_counter = Arc::clone(&self.state.active_calls);
                 match thread::Builder::new()
                     .name("unbox-mcp-call".into())
                     .spawn(move || {
+                        let _guard = ActiveCallGuard(active_counter);
                         if let Some(resp) = handle_request_inner(&state, request) {
                             let _ = write_response_locked(&out_clone, &resp);
                         }
                     }) {
                     Ok(handle) => workers.push(handle),
                     Err(err) => {
+                        self.state.active_calls.fetch_sub(1, Ordering::AcqRel);
                         write_response_locked(
                             &out,
                             &Response::err(req_id, -32603, format!("worker spawn failed: {err}")),
@@ -196,11 +289,10 @@ impl Server {
 
 fn handle_request_inner(state: &ServerState, req: Request) -> Option<Response> {
     let id = req.id;
-    // Per JSON-RPC 2.0 and MCP, notifications (no id, or notifications/*)
-    // must never receive a response.
-    if id.is_none() || req.method.starts_with("notifications/") {
-        return None;
-    }
+    // Per JSON-RPC 2.0 and MCP, notifications (no id) must never receive a
+    // response. Messages with an explicit id are requests even if their method
+    // begins with "notifications/".
+    id.as_ref()?;
     match req.method.as_str() {
         "initialize" => {
             let requested = req
@@ -592,5 +684,37 @@ mod tests {
         .expect("unlimited error image should pass through");
         assert_eq!(orig_mime, "image/png");
         assert_eq!(orig_b64, png_b64);
+    }
+
+    #[test]
+    fn notifications_with_id_return_method_not_found_and_conformance() {
+        let srv = Server::new(
+            PathBuf::from("/tmp/unbox-test-none"),
+            Resolution::DEFAULT,
+            SandboxPolicy::default(),
+        );
+        let resp = srv
+            .handle_request(Request {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(42)),
+                method: "notifications/unknown".into(),
+                params: None,
+            })
+            .expect("message with id must receive a response");
+        assert_eq!(resp.id, json!(42));
+        assert_eq!(resp.error.unwrap()["code"], -32601);
+    }
+
+    #[test]
+    fn concurrency_guard_rejects_above_limit() {
+        let counter = Arc::new(AtomicUsize::new(MAX_CONCURRENT_TOOL_CALLS));
+        assert!(!try_acquire_call_slot(&counter, MAX_CONCURRENT_TOOL_CALLS));
+        {
+            let _g = ActiveCallGuard(Arc::clone(&counter));
+        }
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            MAX_CONCURRENT_TOOL_CALLS - 1
+        );
     }
 }

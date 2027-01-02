@@ -126,6 +126,12 @@ pub fn lookup_char(ch: char) -> Option<KeyPress> {
 }
 
 pub fn lookup_key(name: &str) -> Result<KeyPress> {
+    if name.chars().count() == 1
+        && let Some(ch) = name.chars().next()
+        && let Some(kp) = lookup_char(ch)
+    {
+        return Ok(kp);
+    }
     let trimmed = name.trim();
     if trimmed.chars().count() == 1
         && let Some(ch) = trimmed.chars().next()
@@ -278,20 +284,53 @@ pub fn parse_modifiers(names: &[String]) -> Result<Vec<u32>> {
 
 /// Parse a hotkey combo like `"ctrl+shift+c"` into `(modifier_evdevs, main_key)`.
 pub fn parse_combo(combo: &str) -> Result<(Vec<u32>, KeyPress)> {
-    let parts: Vec<&str> = combo
-        .split('+')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
+    if combo.is_empty() {
         return Err(Error::InvalidArgument("hotkey combo is empty".into()));
     }
-    let key = lookup_key(parts[parts.len() - 1])?;
+    if combo == "+" || combo.trim() == "+" {
+        return Ok((Vec::new(), lookup_key("+")?));
+    }
+    if combo.trim().is_empty() {
+        if combo.chars().count() == 1
+            && let Ok(kp) = lookup_key(combo)
+        {
+            return Ok((Vec::new(), kp));
+        }
+        return Err(Error::InvalidArgument("hotkey combo is empty".into()));
+    }
+
+    // Split into (modifier segment, main key), preserving a literal trailing
+    // '+' key (e.g. "ctrl++", "ctrl+shift++") and a single whitespace main key
+    // (e.g. "ctrl+ ").
+    let (mod_part, key_part): (Option<&str>, &str) = if let Some(prefix) = combo.strip_suffix('+') {
+        let trimmed_prefix = prefix.trim_end();
+        if let Some(before_sep) = trimmed_prefix.strip_suffix('+') {
+            (Some(before_sep), "+")
+        } else {
+            return Err(Error::InvalidArgument(format!(
+                "invalid hotkey combo '{combo}': missing key after '+'"
+            )));
+        }
+    } else if let Some((head, tail)) = combo.rsplit_once('+') {
+        (Some(head), tail)
+    } else {
+        (None, combo)
+    };
+
+    let key = lookup_key(key_part)?;
     let mut mods = Vec::new();
-    for &part in &parts[..parts.len() - 1] {
-        let m = modifier_evdev(part)?;
-        if m != key.evdev && !mods.contains(&m) {
-            mods.push(m);
+    if let Some(mod_str) = mod_part {
+        for raw_part in mod_str.split('+') {
+            let part = raw_part.trim();
+            if part.is_empty() {
+                return Err(Error::InvalidArgument(format!(
+                    "invalid hotkey combo '{combo}': empty modifier segment"
+                )));
+            }
+            let m = modifier_evdev(part)?;
+            if m != key.evdev && !mods.contains(&m) {
+                mods.push(m);
+            }
         }
     }
     Ok((mods, key))
@@ -364,5 +403,76 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parsed, vec![EVDEV_LEFTSHIFT, EVDEV_LEFTCTRL]);
+    }
+
+    #[test]
+    fn parses_plus_and_whitespace_keys_and_combos() {
+        assert_eq!(
+            lookup_key(" ").unwrap(),
+            KeyPress {
+                evdev: 57,
+                shift: false
+            }
+        );
+        assert_eq!(
+            lookup_key("\t").unwrap(),
+            KeyPress {
+                evdev: 15,
+                shift: false
+            }
+        );
+        assert_eq!(
+            lookup_key("\n").unwrap(),
+            KeyPress {
+                evdev: 28,
+                shift: false
+            }
+        );
+
+        let (mods, key) = parse_combo("+").unwrap();
+        assert!(mods.is_empty());
+        assert_eq!(
+            key,
+            KeyPress {
+                evdev: 13,
+                shift: true
+            }
+        );
+
+        let (mods, key) = parse_combo("ctrl++").unwrap();
+        assert_eq!(mods, vec![EVDEV_LEFTCTRL]);
+        assert_eq!(
+            key,
+            KeyPress {
+                evdev: 13,
+                shift: true
+            }
+        );
+
+        let (mods, key) = parse_combo("ctrl+shift++").unwrap();
+        assert_eq!(mods, vec![EVDEV_LEFTCTRL, EVDEV_LEFTSHIFT]);
+        assert_eq!(
+            key,
+            KeyPress {
+                evdev: 13,
+                shift: true
+            }
+        );
+
+        let (mods, key) = parse_combo("ctrl+ ").unwrap();
+        assert_eq!(mods, vec![EVDEV_LEFTCTRL]);
+        assert_eq!(
+            key,
+            KeyPress {
+                evdev: 57,
+                shift: false
+            }
+        );
+
+        assert!(parse_combo("ctrl+").is_err());
+        assert!(parse_combo("ctrl++a").is_err());
+        assert!(parse_combo("+a").is_err());
+        assert!(parse_combo("").is_err());
+        assert!(parse_combo("   ").is_err());
     }
 }

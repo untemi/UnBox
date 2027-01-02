@@ -193,19 +193,10 @@ impl SessionManager {
             ));
         }
 
-        // Case 2: backwards-compatible single unnamed attach (`fresh: false`) to
-        // this MCP server's own sole session.
-        if !fresh && clean_name.is_none() && inner.slots.len() == 1 {
-            let target = inner.slots[0].target();
-            return Ok(StartPlan::Attach {
-                target,
-                active_sessions: 1,
-            });
-        }
-
-        // Case 3: always allocate a brand-new isolated slot. Never reuse a base
-        // that currently hosts a live daemon (including one left running by an
-        // earlier process), and never collide on display `name`.
+        // Case 2: always allocate a brand-new isolated slot. Never silently
+        // attach to an existing or in-flight slot without an exact session_id,
+        // never reuse a base that currently hosts a live daemon, and never
+        // collide on display `name`.
         if !has_root_slot(&inner.slots) && !session::has_live_session(&inner.root_base) {
             let slot_id = alloc_slot_id(&mut inner);
             let slot = SessionSlot {
@@ -629,6 +620,56 @@ mod tests {
         assert_ne!(base2, base1);
         let st2 = write_live_fake_state(&base2, "s-222-2", None);
         assert_eq!(mgr.finish_start(slot2, true, Some(&st2)), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unnamed_non_fresh_start_never_attaches_to_inflight_or_existing_session() {
+        let root = temp_dir("unbox-multi-no-implicit-attach");
+        let mgr = SessionManager::new(root.clone());
+        mgr.acquire_root_lease();
+
+        // First unnamed start is still in-flight (starting: true).
+        let (slot1, base1) = match mgr.plan_start(None, None, false).unwrap() {
+            StartPlan::Start {
+                target, slot_id, ..
+            } => (slot_id, target.base),
+            StartPlan::Attach { .. } => panic!("expected Start for first caller"),
+        };
+
+        // Second concurrent unnamed start must NOT attach to the in-flight slot.
+        let (slot2, base2, iso2) = match mgr.plan_start(None, None, false).unwrap() {
+            StartPlan::Start {
+                target, slot_id, ..
+            } => (slot_id, target.base, target.isolated),
+            StartPlan::Attach { .. } => {
+                panic!("unnamed start must not attach to in-flight sibling session")
+            }
+        };
+        assert!(iso2);
+        assert_ne!(base2, base1);
+
+        let st1 = write_live_fake_state(&base1, "s-inflight-1", None);
+        assert_eq!(mgr.finish_start(slot1, true, Some(&st1)), 2);
+        let st2 = write_live_fake_state(&base2, "s-inflight-2", None);
+        assert_eq!(mgr.finish_start(slot2, true, Some(&st2)), 2);
+
+        // Even after a single session is fully started, omitting session/name/fresh
+        // starts a fresh isolated session instead of silently attaching.
+        let _ = fs::remove_file(base2.join("session.json"));
+        mgr.remove_slot(Some(slot2));
+        assert_eq!(mgr.active_count(), 1);
+        let (slot3, base3) = match mgr.plan_start(None, None, false).unwrap() {
+            StartPlan::Start {
+                target, slot_id, ..
+            } => (slot_id, target.base),
+            StartPlan::Attach { .. } => {
+                panic!("unnamed start must not implicitly attach to existing session")
+            }
+        };
+        assert_ne!(base3, base1);
+        mgr.finish_start(slot3, true, None);
 
         let _ = fs::remove_dir_all(&root);
     }

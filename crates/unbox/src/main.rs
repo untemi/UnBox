@@ -89,17 +89,48 @@ struct PolicyArgs {
     no_sandbox: bool,
 }
 
+fn parse_flag_mount(raw: &str, mode: MountMode) -> Result<MountSpec> {
+    let path_str = match raw.rsplit_once(':') {
+        Some((p, m)) => {
+            let lower = m.to_ascii_lowercase();
+            let parsed = match lower.as_str() {
+                "ro" | "read" => Some(MountMode::Ro),
+                "cow" | "tmpfs" | "overlay" => Some(MountMode::Cow),
+                "rw" | "write" => Some(MountMode::Rw),
+                _ => None,
+            };
+            match parsed {
+                Some(suffix_mode) if suffix_mode != mode => {
+                    let flag = match mode {
+                        MountMode::Ro => "--ro",
+                        MountMode::Cow => "--cow",
+                        MountMode::Rw => "--rw",
+                    };
+                    bail!(
+                        "mount flag {flag} conflicts with mode suffix ':{m}' in '{raw}'; use the matching flag instead"
+                    );
+                }
+                Some(_) => p,
+                None => raw,
+            }
+        }
+        None => raw,
+    };
+    let expanded = unbox_core::config::expand_tilde(path_str)?;
+    Ok(MountSpec::new(expanded, mode)?)
+}
+
 impl PolicyArgs {
     fn to_policy(&self) -> Result<SandboxPolicy> {
         let mut mounts = Vec::new();
         for p in &self.ro {
-            mounts.push(MountSpec::parse_cli(p, MountMode::Ro)?);
+            mounts.push(parse_flag_mount(p, MountMode::Ro)?);
         }
         for p in &self.cow {
-            mounts.push(MountSpec::parse_cli(p, MountMode::Cow)?);
+            mounts.push(parse_flag_mount(p, MountMode::Cow)?);
         }
         for p in &self.rw {
-            mounts.push(MountSpec::parse_cli(p, MountMode::Rw)?.with_guards(!self.no_write_guards));
+            mounts.push(parse_flag_mount(p, MountMode::Rw)?.with_guards(!self.no_write_guards));
         }
         let gpu = if self.no_gpu {
             false
@@ -275,9 +306,12 @@ fn main() -> Result<()> {
                 let extra = explicit_base.into_iter().collect::<Vec<_>>();
                 let live = session::discover_sessions(&extra);
                 let mut stopped_ids = Vec::new();
+                let mut errors = Vec::new();
                 for reg in live {
-                    if session::stop(&reg.state.paths.base).unwrap_or(false) {
-                        stopped_ids.push(reg.state.session_id);
+                    match session::stop(&reg.state.paths.base) {
+                        Ok(true) => stopped_ids.push(reg.state.session_id),
+                        Ok(false) => {}
+                        Err(e) => errors.push(format!("{}: {e}", reg.state.session_id)),
                     }
                 }
                 println!(
@@ -285,12 +319,20 @@ fn main() -> Result<()> {
                     serde_json::json!({
                         "stopped": stopped_ids.len(),
                         "sessions": stopped_ids,
+                        "errors": errors,
                     })
                 );
+                if !errors.is_empty() {
+                    bail!(
+                        "failed to stop {} session(s): {}",
+                        errors.len(),
+                        errors.join("; ")
+                    );
+                }
             } else if let Some(sel) = selector {
                 let extra = explicit_base.into_iter().collect::<Vec<_>>();
                 let live = session::discover_sessions(&extra);
-                if let Some(idx) = watch::select_session_index(&live, &sel) {
+                if let Some(idx) = watch::select_session_unique(&live, &sel)? {
                     let target = &live[idx].state;
                     let stopped = session::stop(&target.paths.base)?;
                     println!(
@@ -431,7 +473,12 @@ fn main() -> Result<()> {
             let policy = args.to_policy()?;
             let inline_images = if no_inline_images {
                 InlineImagePolicy::Disabled
-            } else if let Some(limit) = max_inline_bytes.filter(|&n| n > 0) {
+            } else if let Some(limit) = max_inline_bytes {
+                if limit == 0 {
+                    bail!(
+                        "--max-inline-bytes must be greater than 0 (use --no-inline-images to disable inline images)"
+                    );
+                }
                 InlineImagePolicy::MaxBytes(limit)
             } else {
                 InlineImagePolicy::Unlimited
@@ -552,12 +599,44 @@ fn run_doctor() -> Result<()> {
 }
 
 fn find_in_path(binary: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(binary);
-        if cand.is_file() {
+        if cand.is_file()
+            && cand
+                .metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        {
             return Some(cand);
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_flag_mount_rejects_conflicting_mode_suffixes() {
+        assert!(parse_flag_mount("/tmp/data:rw", MountMode::Ro).is_err());
+        assert!(parse_flag_mount("/tmp/data:RW", MountMode::Ro).is_err());
+        assert!(parse_flag_mount("/tmp/data:write", MountMode::Cow).is_err());
+        assert!(parse_flag_mount("/tmp/data:ro", MountMode::Rw).is_err());
+        assert!(parse_flag_mount("/tmp/data:overlay", MountMode::Ro).is_err());
+
+        let ro = parse_flag_mount("/tmp/data", MountMode::Ro).unwrap();
+        assert_eq!(ro.mode, MountMode::Ro);
+        assert_eq!(ro.source, PathBuf::from("/tmp/data"));
+
+        let ro_same = parse_flag_mount("/tmp/data:ro", MountMode::Ro).unwrap();
+        assert_eq!(ro_same.mode, MountMode::Ro);
+        assert_eq!(ro_same.source, PathBuf::from("/tmp/data"));
+
+        let colon_path = parse_flag_mount("/tmp/dir:2026", MountMode::Ro).unwrap();
+        assert_eq!(colon_path.mode, MountMode::Ro);
+        assert_eq!(colon_path.source, PathBuf::from("/tmp/dir:2026"));
+    }
 }

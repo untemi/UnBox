@@ -2,14 +2,18 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
 use smithay::backend::renderer::element::Kind;
@@ -22,8 +26,9 @@ use smithay::backend::renderer::{
 };
 use smithay::desktop::utils::{send_frames_surface_tree, under_from_surface_tree};
 use smithay::desktop::{
-    PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, Space, Window, WindowSurfaceType,
-    find_popup_root_surface, get_popup_toplevel_coords, space::space_render_elements,
+    PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Space,
+    Window, WindowSurfaceType, find_popup_root_surface, get_popup_toplevel_coords,
+    space::space_render_elements,
 };
 use smithay::input::keyboard::{
     FilterResult, KeyboardTarget, Keycode, KeysymHandle, ModifiersState, XkbConfig,
@@ -36,7 +41,7 @@ use smithay::input::pointer::{
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel};
-use smithay::reexports::calloop::{EventLoop, RegistrationToken};
+use smithay::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
@@ -460,6 +465,7 @@ pub struct UnboxCompositor {
     pub virtual_keyboard_state: VirtualKeyboardManagerState,
     pub xwayland_shell_state: XWaylandShellState,
     pub xwayland_loop: Option<EventLoop<'static, Self>>,
+    pub xwayland_handle: Option<LoopHandle<'static, Self>>,
     pub xwayland_token: Option<RegistrationToken>,
     pub x11_wm: Option<X11Wm>,
     pub xwayland_display: Option<u32>,
@@ -523,7 +529,10 @@ impl UnboxCompositor {
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
-        let virtual_keyboard_state = VirtualKeyboardManagerState::new::<Self, _>(&dh, |_| true);
+        // Restrict zwp_virtual_keyboard_manager_v1 so untrusted sandboxed Wayland
+        // clients cannot inject synthetic keystrokes across windows bypassing
+        // `pressed_evdev`, `mark_input`, and event auditing.
+        let virtual_keyboard_state = VirtualKeyboardManagerState::new::<Self, _>(&dh, |_| false);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "unbox-seat");
@@ -597,7 +606,7 @@ impl UnboxCompositor {
         };
 
         let effective_gpu = matches!(renderer, UnboxRenderer::Gles(_));
-        let center = Point::from((
+        let center: Point<f64, Logical> = Point::from((
             resolution.width as f64 / 2.0,
             resolution.height as f64 / 2.0,
         ));
@@ -619,6 +628,7 @@ impl UnboxCompositor {
             virtual_keyboard_state,
             xwayland_shell_state,
             xwayland_loop: None,
+            xwayland_handle: None,
             xwayland_token: None,
             x11_wm: None,
             xwayland_display: None,
@@ -751,7 +761,10 @@ impl UnboxCompositor {
                     eprintln!("unbox compositor: Xwayland exited unexpectedly");
                     state.xwayland_failed = true;
                     state.xwayland_ready = false;
-                    state.x11_wm = None;
+                    // Do not clear `state.x11_wm` here: `X11Wm`'s own calloop
+                    // source may still fire in the same dispatch batch and call
+                    // `XwmHandler::xwm_state` before `XwmHandler::disconnected`
+                    // runs and clears `state.x11_wm`.
                 }
             })
             .map_err(|err| Error::Protocol(format!("failed to register Xwayland source: {err}")))?;
@@ -759,6 +772,7 @@ impl UnboxCompositor {
         self.xwayland_ready = false;
         self.xwayland_failed = false;
         self.xwayland_token = Some(token);
+        self.xwayland_handle = Some(handle);
         self.xwayland_loop = Some(event_loop);
         Ok(display_num)
     }
@@ -786,6 +800,7 @@ impl UnboxCompositor {
             xloop.handle().remove(tok);
         }
         self.x11_wm = None;
+        self.xwayland_handle = None;
         self.xwayland_loop = None;
         self.xwayland_display = None;
         self.xwayland_ready = false;
@@ -806,10 +821,13 @@ impl UnboxCompositor {
         Point::from((pos.x.clamp(0.0, max_x), pos.y.clamp(0.0, max_y)))
     }
 
-    fn surface_bounds(
+    /// Returns `(wl_surface_origin, visible_geometry_rect)` in global logical
+    /// coordinates. `wl_surface_origin` accounts for CSD `geometry().loc` so
+    /// surface-local pointer constraint regions and cursor hints stay exact.
+    fn surface_origin_and_rect(
         &self,
         surface: &WlSurface,
-    ) -> Option<(Point<f64, Logical>, Size<f64, Logical>)> {
+    ) -> Option<(Point<f64, Logical>, Rectangle<f64, Logical>)> {
         for mw in self.windows.iter().rev() {
             let win_loc = self
                 .space
@@ -819,16 +837,20 @@ impl UnboxCompositor {
                 for (popup, offset) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
                     if popup.wl_surface() == surface {
                         let geom = popup.geometry();
-                        let popup_loc = win_loc + offset - geom.loc;
+                        let surf_origin = win_loc + offset - geom.loc;
+                        let vis_origin = win_loc + offset;
+                        let vis_size: Size<f64, Logical> =
+                            (geom.size.w.max(1) as f64, geom.size.h.max(1) as f64).into();
                         return Some((
-                            popup_loc.to_f64(),
-                            (geom.size.w.max(1) as f64, geom.size.h.max(1) as f64).into(),
+                            surf_origin.to_f64(),
+                            Rectangle::new(vis_origin.to_f64(), vis_size),
                         ));
                     }
                 }
             }
             if mw.window.wl_surface().as_deref() == Some(surface) {
                 let bbox = mw.window.geometry();
+                let surf_origin = win_loc - bbox.loc;
                 let w = if bbox.size.w > 0 {
                     bbox.size.w as f64
                 } else {
@@ -839,7 +861,10 @@ impl UnboxCompositor {
                 } else {
                     self.resolution.height as f64
                 };
-                return Some((win_loc.to_f64(), (w, h).into()));
+                return Some((
+                    surf_origin.to_f64(),
+                    Rectangle::new(win_loc.to_f64(), (w, h).into()),
+                ));
             }
         }
         self.surface_under(self.pointer_pos)
@@ -847,9 +872,20 @@ impl UnboxCompositor {
             .map(|(_, origin)| {
                 (
                     origin,
-                    (self.resolution.width as f64, self.resolution.height as f64).into(),
+                    Rectangle::new(
+                        origin,
+                        (self.resolution.width as f64, self.resolution.height as f64).into(),
+                    ),
                 )
             })
+    }
+
+    fn surface_bounds(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<(Point<f64, Logical>, Size<f64, Logical>)> {
+        self.surface_origin_and_rect(surface)
+            .map(|(origin, rect)| (origin, rect.size))
     }
 
     pub fn record_observed_frame(
@@ -957,16 +993,18 @@ impl UnboxCompositor {
         pointer: &PointerHandle<Self>,
         candidate: Point<f64, Logical>,
     ) -> Point<f64, Logical> {
-        let Some((origin, size)) = self.surface_bounds(surface) else {
+        let Some((origin, vis_rect)) = self.surface_origin_and_rect(surface) else {
             return self.clamp_to_output(candidate);
         };
         let clamped_surface = Point::from((
-            candidate
-                .x
-                .clamp(origin.x, origin.x + (size.w - 1.0).max(0.0)),
-            candidate
-                .y
-                .clamp(origin.y, origin.y + (size.h - 1.0).max(0.0)),
+            candidate.x.clamp(
+                vis_rect.loc.x,
+                vis_rect.loc.x + (vis_rect.size.w - 1.0).max(0.0),
+            ),
+            candidate.y.clamp(
+                vis_rect.loc.y,
+                vis_rect.loc.y + (vis_rect.size.h - 1.0).max(0.0),
+            ),
         ));
         let region_pos = with_pointer_constraint(surface, pointer, |constraint| {
             let c = constraint?;
@@ -986,7 +1024,7 @@ impl UnboxCompositor {
             let mut max_x = i32::MIN;
             let mut max_y = i32::MIN;
             for (kind, rect) in &region.rects {
-                if matches!(kind, RectangleKind::Add) {
+                if matches!(kind, RectangleKind::Add) && rect.size.w > 0 && rect.size.h > 0 {
                     min_x = min_x.min(rect.loc.x);
                     min_y = min_y.min(rect.loc.y);
                     max_x = max_x.max(rect.loc.x + rect.size.w - 1);
@@ -1051,7 +1089,9 @@ impl UnboxCompositor {
                 self.pointer_move_relative(dx, dy);
             }
             WatchInput::PointerButton { button, pressed } => {
-                if let Ok(code) = crate::keys::mouse_button_code(button as u8) {
+                if let Ok(btn_u8) = u8::try_from(button)
+                    && let Ok(code) = crate::keys::mouse_button_code(btn_u8)
+                {
                     self.pointer_button(code, pressed);
                 }
             }
@@ -1072,9 +1112,12 @@ impl UnboxCompositor {
                             newly_pressed.push(m);
                         }
                     }
-                    if kp.shift && !self.pressed_evdev.contains(&42) {
-                        self.send_evdev(42, true);
-                        newly_pressed.push(42);
+                    if kp.shift
+                        && !self.pressed_evdev.contains(&crate::keys::EVDEV_LEFTSHIFT)
+                        && !self.pressed_evdev.contains(&crate::keys::EVDEV_RIGHTSHIFT)
+                    {
+                        self.send_evdev(crate::keys::EVDEV_LEFTSHIFT, true);
+                        newly_pressed.push(crate::keys::EVDEV_LEFTSHIFT);
                     }
                     self.send_evdev(kp.evdev, true);
                     self.send_evdev(kp.evdev, false);
@@ -1091,7 +1134,7 @@ impl UnboxCompositor {
     }
 
     pub fn flush_watchers(&mut self) -> bool {
-        if !self.watch.has_subscribers() {
+        if !self.watch.has_subscribers() && !self.watch.has_pending_release() {
             return false;
         }
         let polled = self.watch.poll_and_drain();
@@ -1213,11 +1256,70 @@ impl UnboxCompositor {
             Some((0, 0).into()),
         );
         self.output.set_preferred(mode);
-        self.pointer_pos = Point::from((
+
+        // Reconfigure maximized windows so they match the resized output.
+        let maximized_wins: Vec<Window> = self
+            .windows
+            .iter()
+            .filter(|mw| mw.maximized)
+            .map(|mw| {
+                if let Some(toplevel) = mw.window.toplevel() {
+                    toplevel.with_pending_state(|s| {
+                        s.states.set(xdg_toplevel::State::Maximized);
+                        s.size = Some((resolution.width as i32, resolution.height as i32).into());
+                    });
+                    toplevel.send_configure();
+                } else if let Some(x11) = mw.window.x11_surface() {
+                    let _ = x11.set_maximized(true);
+                    let _ = x11.configure(Rectangle::new(
+                        (0, 0).into(),
+                        (resolution.width as i32, resolution.height as i32).into(),
+                    ));
+                }
+                mw.window.clone()
+            })
+            .collect();
+        for win in maximized_wins {
+            self.space.map_element(win, (0, 0), false);
+        }
+
+        let center: Point<f64, Logical> = Point::from((
             resolution.width as f64 / 2.0,
             resolution.height as f64 / 2.0,
         ));
+        let has_pointer_grab = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
+        if self.pointer_constraint_kind().is_none() && !has_pointer_grab {
+            self.pointer_move_inner(center.x, center.y, false);
+        } else {
+            let clamped = self.clamp_to_output(self.pointer_pos);
+            self.pointer_pos = clamped;
+            if let Some(pointer) = self.seat.get_pointer() {
+                pointer.set_location(clamped);
+            }
+        }
         self.bump_frame_gen();
+    }
+
+    fn clear_focus_when_no_windows(&mut self) {
+        self.deactivate_pointer_constraint_if_other(None);
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_focus(self, None, serial);
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            let pos = self.pointer_pos;
+            let time = self.now_ms();
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: pos,
+                    serial,
+                    time,
+                },
+            );
+            pointer.frame(self);
+        }
     }
 
     pub fn prune_dead_windows(&mut self) {
@@ -1246,7 +1348,11 @@ impl UnboxCompositor {
                 self.focused_window_id = self.windows.last().map(|w| w.id);
                 if let Some(new_id) = self.focused_window_id {
                     let _ = self.focus_window_by_id(new_id);
+                } else {
+                    self.clear_focus_when_no_windows();
                 }
+            } else if self.windows.is_empty() {
+                self.clear_focus_when_no_windows();
             }
         }
         self.space.refresh();
@@ -1330,8 +1436,8 @@ impl UnboxCompositor {
                 }
                 out.push(PopupInfo {
                     parent_window_id: mw.id,
-                    x: win_loc.x + offset.x + geom.loc.x,
-                    y: win_loc.y + offset.y + geom.loc.y,
+                    x: win_loc.x + offset.x,
+                    y: win_loc.y + offset.y,
                     width: geom.size.w as u32,
                     height: geom.size.h as u32,
                 });
@@ -1448,7 +1554,7 @@ impl UnboxCompositor {
         let has_pointer_grab = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
         if !has_pointer_grab {
             let pos = self.pointer_pos;
-            self.pointer_move(pos.x, pos.y);
+            self.pointer_move_inner(pos.x, pos.y, false);
         }
         self.resolve_window(Some(id), None)
     }
@@ -1676,12 +1782,35 @@ impl UnboxCompositor {
             let info = self.resolve_window(Some(id), None)?;
             let w = info.width.max(1);
             let h = info.height.max(1);
-            let surface = self
+            let (surface, win_geom_loc, toplevel_surface) = self
                 .windows
                 .iter()
                 .find(|m| m.id == id)
-                .and_then(|m| m.window.wl_surface().map(Cow::into_owned))
+                .and_then(|m| {
+                    let surf = m.window.wl_surface().map(Cow::into_owned)?;
+                    let geom_loc = m.window.geometry().loc;
+                    let tl_surf = m.window.toplevel().map(|t| t.wl_surface().clone());
+                    Some((surf, geom_loc, tl_surf))
+                })
                 .ok_or_else(|| Error::WindowNotFound(format!("window id {id}")))?;
+            let render_origin = (-win_geom_loc.x, -win_geom_loc.y);
+            let popup_trees: Vec<(WlSurface, (i32, i32))> = toplevel_surface
+                .as_ref()
+                .map(|tl| {
+                    let mut list: Vec<_> = PopupManager::popups_for_surface(tl)
+                        .map(|(popup, offset)| {
+                            let pg = popup.geometry();
+                            (
+                                popup.wl_surface().clone(),
+                                (offset.x - pg.loc.x, offset.y - pg.loc.y),
+                            )
+                        })
+                        .collect();
+                    // Front-to-back order: topmost popups first before toplevel.
+                    list.reverse();
+                    list
+                })
+                .unwrap_or_default();
 
             let buf_size: Size<i32, BufferCoords> = (w as i32, h as i32).into();
             let phys_size: Size<i32, Physical> = (w as i32, h as i32).into();
@@ -1692,18 +1821,29 @@ impl UnboxCompositor {
                     let mut buffer: GlesTexture = gles
                         .create_buffer(format, buf_size)
                         .map_err(|err| Error::Protocol(format!("create_buffer failed: {err}")))?;
-                    let elements: Vec<
+                    let mut elements: Vec<
                         smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
                             GlesRenderer,
                         >,
-                    > = render_elements_from_surface_tree(
+                    > = Vec::new();
+                    for (psurf, ploc) in &popup_trees {
+                        elements.extend(render_elements_from_surface_tree(
+                            gles.as_mut(),
+                            psurf,
+                            *ploc,
+                            Scale::from(1.0),
+                            1.0,
+                            Kind::Unspecified,
+                        ));
+                    }
+                    elements.extend(render_elements_from_surface_tree(
                         gles.as_mut(),
                         &surface,
-                        (0, 0),
+                        render_origin,
                         Scale::from(1.0),
                         1.0,
                         Kind::Unspecified,
-                    );
+                    ));
                     let mut target = gles.bind(&mut buffer).map_err(|err| {
                         Error::Protocol(format!("bind framebuffer failed: {err}"))
                     })?;
@@ -1737,18 +1877,29 @@ impl UnboxCompositor {
                     let mut buffer = pix
                         .create_buffer(format, buf_size)
                         .map_err(|err| Error::Protocol(format!("create_buffer failed: {err}")))?;
-                    let elements: Vec<
+                    let mut elements: Vec<
                         smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
                             PixmanRenderer,
                         >,
-                    > = render_elements_from_surface_tree(
+                    > = Vec::new();
+                    for (psurf, ploc) in &popup_trees {
+                        elements.extend(render_elements_from_surface_tree(
+                            pix,
+                            psurf,
+                            *ploc,
+                            Scale::from(1.0),
+                            1.0,
+                            Kind::Unspecified,
+                        ));
+                    }
+                    elements.extend(render_elements_from_surface_tree(
                         pix,
                         &surface,
-                        (0, 0),
+                        render_origin,
                         Scale::from(1.0),
                         1.0,
                         Kind::Unspecified,
-                    );
+                    ));
                     let mut target = pix.bind(&mut buffer).map_err(|err| {
                         Error::Protocol(format!("bind framebuffer failed: {err}"))
                     })?;
@@ -1826,9 +1977,17 @@ impl UnboxCompositor {
     }
 
     pub fn pointer_move(&mut self, x: f64, y: f64) {
+        self.pointer_move_inner(x, y, true);
+    }
+
+    fn pointer_move_inner(&mut self, x: f64, y: f64, record_input: bool) {
+        if record_input {
+            self.mark_input();
+        }
         let old_pos = self.pointer_pos;
-        let target = Point::from((x, y));
-        let delta = Point::from((target.x - old_pos.x, target.y - old_pos.y));
+        let raw_target = Point::from((x, y));
+        let delta = Point::from((raw_target.x - old_pos.x, raw_target.y - old_pos.y));
+        let target = self.clamp_to_output(raw_target);
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.now_ms();
         let utime = self.now_us();
@@ -1867,7 +2026,7 @@ impl UnboxCompositor {
                         }
                         return;
                     }
-                    let confined_pos = self.clamp_confined_pos(&focused, &pointer, target);
+                    let confined_pos = self.clamp_confined_pos(&focused, &pointer, raw_target);
                     self.pointer_pos = confined_pos;
                     let origin = self
                         .surface_bounds(&focused)
@@ -2077,25 +2236,57 @@ impl UnboxCompositor {
         });
     }
 
+    fn popup_owner_window_id_under(&self, pos: Point<f64, Logical>) -> Option<u64> {
+        for mw in self.windows.iter().rev() {
+            let Some(toplevel) = mw.window.toplevel() else {
+                continue;
+            };
+            let win_loc = self
+                .space
+                .element_location(&mw.window)
+                .unwrap_or((0, 0).into());
+            let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
+            for (popup, offset) in popups.into_iter().rev() {
+                let popup_loc = win_loc + offset - popup.geometry().loc;
+                if under_from_surface_tree(
+                    popup.wl_surface(),
+                    pos - popup_loc.to_f64(),
+                    (0, 0),
+                    WindowSurfaceType::ALL,
+                )
+                .is_some()
+                {
+                    return Some(mw.id);
+                }
+            }
+        }
+        None
+    }
+
     pub fn pointer_button(&mut self, button_code: u32, pressed: bool) {
         self.mark_input();
         let has_pointer_grab = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
-        if pressed && !has_pointer_grab {
-            // Focus window under pointer on press only if not already focused
-            // and no popup grab is active, avoiding redundant configure calls
-            // that disrupt open popups and letting PopupPointerGrab dismiss
-            // outside clicks cleanly.
-            if let Some((window, _)) = self.space.element_under(self.pointer_pos) {
-                let win_id = self
-                    .windows
-                    .iter()
-                    .find(|mw| &mw.window == window)
-                    .map(|mw| mw.id);
-                if let Some(id) = win_id
-                    && self.focused_window_id != Some(id)
-                {
-                    let _ = self.focus_window_by_id(id);
-                }
+        if pressed && !has_pointer_grab && self.pointer_constraint_kind().is_none() {
+            // Focus window under pointer on press only if not already focused,
+            // no popup grab is active, and no pointer constraint is active.
+            // Resolve overhanging popups to their parent window first so clicks
+            // on non-grabbing popups never raise an underlying window.
+            let win_id = self
+                .popup_owner_window_id_under(self.pointer_pos)
+                .or_else(|| {
+                    self.space
+                        .element_under(self.pointer_pos)
+                        .and_then(|(window, _)| {
+                            self.windows
+                                .iter()
+                                .find(|mw| &mw.window == window)
+                                .map(|mw| mw.id)
+                        })
+                });
+            if let Some(id) = win_id
+                && self.focused_window_id != Some(id)
+            {
+                let _ = self.focus_window_by_id(id);
             }
         }
         if pressed {
@@ -2521,7 +2712,7 @@ impl XdgShellHandler for UnboxCompositor {
             return;
         };
         let seat = self.seat.clone();
-        if let Ok(grab) =
+        if let Ok(mut grab) =
             self.popups
                 .grab_popup(KeyboardFocusTarget::Wayland(root), kind, &seat, serial)
         {
@@ -2530,6 +2721,7 @@ impl XdgShellHandler for UnboxCompositor {
                     && !(keyboard.has_grab(serial)
                         || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
                 {
+                    grab.ungrab(PopupUngrabStrategy::All);
                     return;
                 }
                 keyboard.set_focus(self, grab.current_grab(), serial);
@@ -2562,6 +2754,11 @@ impl XdgShellHandler for UnboxCompositor {
 
     fn toplevel_destroyed(&mut self, _surface: ToplevelSurface) {
         self.prune_dead_windows();
+        self.bump_frame_gen();
+    }
+
+    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.popups.cleanup();
         self.bump_frame_gen();
     }
 }
@@ -2631,9 +2828,16 @@ impl SelectionHandler for UnboxCompositor {
                     }
                 }
                 None => {
+                    let was_client = self.client_owns_clipboard;
                     self.client_owns_clipboard = false;
                     if !self.x11_owns_clipboard {
                         self.client_clipboard_mimes.clear();
+                        if was_client
+                            && self.clipboard_entries.is_empty()
+                            && let Some(ref mut wm) = self.x11_wm
+                        {
+                            let _ = wm.new_selection(SelectionTarget::Clipboard, None);
+                        }
                     }
                 }
             }
@@ -2648,11 +2852,17 @@ impl SelectionHandler for UnboxCompositor {
         _seat: Seat<Self>,
         _user_data: &Self::SelectionUserData,
     ) {
-        if ty == SelectionTarget::Clipboard
-            && let Some((_, bytes)) = self.lookup_compositor_clipboard(Some(&mime_type))
-        {
-            let mut file = std::fs::File::from(fd);
-            let _ = file.write_all(bytes);
+        if ty != SelectionTarget::Clipboard {
+            return;
+        }
+        if self.x11_owns_clipboard {
+            if let (Some(wm), Some(handle)) = (self.x11_wm.as_mut(), self.xwayland_handle.as_ref())
+            {
+                let _ =
+                    wm.send_selection(SelectionTarget::Clipboard, mime_type, fd, handle.clone());
+            }
+        } else if let Some((_, bytes)) = self.lookup_compositor_clipboard(Some(&mime_type)) {
+            spawn_clipboard_pipe_writer(fd, bytes.to_vec());
         }
     }
 }
@@ -2790,7 +3000,11 @@ impl XwmHandler for UnboxCompositor {
             self.focused_window_id = self.windows.last().map(|w| w.id);
             if let Some(new_id) = self.focused_window_id {
                 let _ = self.focus_window_by_id(new_id);
+            } else {
+                self.clear_focus_when_no_windows();
             }
+        } else if self.windows.is_empty() {
+            self.clear_focus_when_no_windows();
         }
         self.bump_frame_gen();
     }
@@ -2948,8 +3162,7 @@ impl XwmHandler for UnboxCompositor {
         if self.client_owns_clipboard {
             let _ = request_data_device_client_selection(&self.seat, mime_type, fd);
         } else if let Some((_, bytes)) = self.lookup_compositor_clipboard(Some(&mime_type)) {
-            let mut file = std::fs::File::from(fd);
-            let _ = file.write_all(bytes);
+            spawn_clipboard_pipe_writer(fd, bytes.to_vec());
         }
     }
 
@@ -2963,16 +3176,29 @@ impl XwmHandler for UnboxCompositor {
             mime_types.truncate(MAX_CLIPBOARD_MIMES);
             self.x11_owns_clipboard = true;
             self.client_owns_clipboard = false;
-            self.client_clipboard_mimes = mime_types;
+            self.client_clipboard_mimes = mime_types.clone();
             self.clipboard_entries.clear();
+            let dh = self.dh.clone();
+            let seat = self.seat.clone();
+            if mime_types.is_empty() {
+                clear_data_device_selection(&dh, &seat);
+            } else {
+                set_data_device_selection(&dh, &seat, mime_types, ());
+            }
         }
     }
 
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
         if selection == SelectionTarget::Clipboard {
+            let was_x11 = self.x11_owns_clipboard;
             self.x11_owns_clipboard = false;
             if !self.client_owns_clipboard {
                 self.client_clipboard_mimes.clear();
+                if was_x11 && self.clipboard_entries.is_empty() {
+                    let dh = self.dh.clone();
+                    let seat = self.seat.clone();
+                    clear_data_device_selection(&dh, &seat);
+                }
             }
         }
     }
@@ -3034,6 +3260,83 @@ delegate_relative_pointer!(UnboxCompositor);
 delegate_pointer_constraints!(UnboxCompositor);
 delegate_virtual_keyboard_manager!(UnboxCompositor);
 delegate_xwayland_shell!(UnboxCompositor);
+
+const MAX_CLIPBOARD_WRITERS: usize = 8;
+const CLIPBOARD_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+static ACTIVE_CLIPBOARD_WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct ClipboardWriterGuard;
+
+impl Drop for ClipboardWriterGuard {
+    fn drop(&mut self) {
+        ACTIVE_CLIPBOARD_WRITERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn spawn_clipboard_pipe_writer(fd: OwnedFd, bytes: Vec<u8>) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut cur = ACTIVE_CLIPBOARD_WRITERS.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CLIPBOARD_WRITERS {
+            return;
+        }
+        match ACTIVE_CLIPBOARD_WRITERS.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+    let guard = ClipboardWriterGuard;
+    if let Ok(flags) = fcntl_getfl(&fd) {
+        let _ = fcntl_setfl(&fd, flags | OFlags::NONBLOCK);
+    }
+    let _ = thread::Builder::new()
+        .name("unbox-clip-write".into())
+        .spawn(move || {
+            let _guard = guard;
+            let mut file = std::fs::File::from(fd);
+            let deadline = Instant::now() + CLIPBOARD_WRITE_TIMEOUT;
+            let mut written = 0usize;
+            while written < bytes.len() {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                match file.write(&bytes[written..]) {
+                    Ok(0) => break,
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        let ts = Timespec {
+                            tv_sec: rem.as_secs() as _,
+                            tv_nsec: rem.subsec_nanos() as _,
+                        };
+                        let mut fds = [PollFd::new(&file, PollFlags::OUT)];
+                        match poll(&mut fds, Some(&ts)) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let rev = fds[0].revents();
+                                if rev.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+}
 
 pub fn new_client_data() -> Arc<ClientState> {
     Arc::new(ClientState::default())
@@ -3387,5 +3690,72 @@ mod tests {
             dy: 20.0,
         });
         assert_eq!(state.pointer_xy(), [150, 140]);
+
+        // Out-of-range WatchInput::PointerButton must not truncate 257 -> 1 (BTN_LEFT).
+        state.apply_watch_input(unbox_core::WatchInput::PointerButton {
+            button: 257,
+            pressed: true,
+        });
+        assert!(state.pressed_buttons.is_empty());
+
+        // WatchInput::Combo with RightShift already held must not double-press LeftShift.
+        state.send_evdev(crate::keys::EVDEV_RIGHTSHIFT, true);
+        state.apply_watch_input(unbox_core::WatchInput::Combo { combo: "A".into() });
+        assert_eq!(state.pressed_evdev, vec![crate::keys::EVDEV_RIGHTSHIFT]);
+        state.release_all_keys();
+    }
+
+    #[test]
+    fn async_clipboard_pipe_writer_does_not_block_and_delivers_large_payload() {
+        let (read_fd, write_fd) = rustix::pipe::pipe().unwrap();
+        // 256 KiB exceeds the 64 KiB Linux pipe buffer, so a synchronous write
+        // would deadlock if called before the reader drains the pipe.
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let started = Instant::now();
+        spawn_clipboard_pipe_writer(write_fd, payload.clone());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "spawn_clipboard_pipe_writer must return immediately without blocking"
+        );
+
+        let mut reader = std::fs::File::from(read_fd);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn virtual_keyboard_is_not_exposed_and_pointer_move_clamps_and_marks_input() {
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let mut dh = display.handle();
+        let mut state =
+            UnboxCompositor::new(dh.clone(), Resolution::new(640, 480).unwrap(), false).unwrap();
+
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        client_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        client_sock.set_nonblocking(true).unwrap();
+        dh.insert_client(server_sock, new_client_data()).unwrap();
+
+        client_sock.write_all(&wl_msg(1, 1, &[2])).unwrap();
+        pump_display(&mut display, &mut state);
+        let globals: Vec<String> = drain_events(&mut client_sock)
+            .into_iter()
+            .filter(|(obj, op, _)| *obj == 2 && *op == 0)
+            .map(|(_, _, payload)| parse_wl_global(&payload).1)
+            .collect();
+        assert!(
+            !globals
+                .iter()
+                .any(|g| g == "zwp_virtual_keyboard_manager_v1"),
+            "virtual keyboard global must not be exposed to untrusted clients"
+        );
+
+        // pointer_move marks input and clamps coordinates to output bounds.
+        assert!(!state.input_since_last_shot);
+        state.pointer_move(-50.0, 9999.0);
+        assert!(state.input_since_last_shot);
+        assert_eq!(state.pointer_xy(), [0, 479]);
     }
 }

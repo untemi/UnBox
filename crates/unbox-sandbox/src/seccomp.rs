@@ -48,10 +48,13 @@ const DENIED_SYSCALLS_X86_64: &[u32] = &[
     432, // fsmount
     433, // fspick
     442, // mount_setattr
+    443, // quotactl_fd
+    467, // open_tree_attr
 ];
 
 const DENIED_SYSCALLS_I386: &[u32] = &[
     21,  // mount
+    22,  // umount
     26,  // ptrace
     51,  // acct
     52,  // umount2
@@ -84,6 +87,8 @@ const DENIED_SYSCALLS_I386: &[u32] = &[
     432, // fsmount
     433, // fspick
     442, // mount_setattr
+    443, // quotactl_fd
+    467, // open_tree_attr
 ];
 
 const BPF_LD_W_ABS: u16 = 0x20;
@@ -92,12 +97,21 @@ const BPF_JMP_JSET_K: u16 = 0x45;
 const BPF_RET_K: u16 = 0x06;
 const SECCOMP_DATA_NR_OFFSET: u32 = 0;
 const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+const SECCOMP_DATA_ARG0_OFFSET: u32 = 16;
 const SECCOMP_DATA_ARG1_OFFSET: u32 = 24;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+const CLONE_NR_X86_64: u32 = 56;
+const CLONE_NR_I386: u32 = 120;
+const CLONE3_NR: u32 = 435;
+// CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC |
+// CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET
+const CLONE_NS_FLAGS: u32 = 0x7E02_0000;
 const IOCTL_NR_X86_64: u32 = 16;
 const IOCTL_NR_I386: u32 = 54;
 const TIOCSTI: u32 = unbox_sys::TIOCSTI_IOCTL;
+const TIOCLINUX: u32 = 0x541C;
 const DENY_EPERM: u32 = SECCOMP_RET_ERRNO | 1;
+const DENY_ENOSYS: u32 = SECCOMP_RET_ERRNO | 38;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ins {
@@ -130,6 +144,11 @@ fn x86_64_block() -> Vec<Ins> {
         block.push(ins(BPF_JMP_JEQ_K, 0, 1, nr));
         block.push(ins(BPF_RET_K, 0, 0, DENY_EPERM));
     }
+    // Return ENOSYS for clone3 so libc transparently falls back to clone(2),
+    // where namespace flags can be inspected by cBPF.
+    block.push(ins(BPF_JMP_JEQ_K, 0, 1, CLONE3_NR));
+    block.push(ins(BPF_RET_K, 0, 0, DENY_ENOSYS));
+    clone_block(&mut block, CLONE_NR_X86_64);
     ioctl_block(&mut block, IOCTL_NR_X86_64);
     block.push(ins(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
     block
@@ -141,16 +160,29 @@ fn i386_block() -> Vec<Ins> {
         block.push(ins(BPF_JMP_JEQ_K, 0, 1, nr));
         block.push(ins(BPF_RET_K, 0, 0, DENY_EPERM));
     }
+    block.push(ins(BPF_JMP_JEQ_K, 0, 1, CLONE3_NR));
+    block.push(ins(BPF_RET_K, 0, 0, DENY_ENOSYS));
+    clone_block(&mut block, CLONE_NR_I386);
     ioctl_block(&mut block, IOCTL_NR_I386);
     block.push(ins(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
     block
 }
 
-fn ioctl_block(block: &mut Vec<Ins>, ioctl_nr: u32) {
-    block.push(ins(BPF_JMP_JEQ_K, 0, 3, ioctl_nr));
-    block.push(ins(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARG1_OFFSET));
-    block.push(ins(BPF_JMP_JEQ_K, 0, 1, TIOCSTI));
+fn clone_block(block: &mut Vec<Ins>, clone_nr: u32) {
+    block.push(ins(BPF_JMP_JEQ_K, 0, 4, clone_nr));
+    block.push(ins(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARG0_OFFSET));
+    block.push(ins(BPF_JMP_JSET_K, 0, 1, CLONE_NS_FLAGS));
     block.push(ins(BPF_RET_K, 0, 0, DENY_EPERM));
+    block.push(ins(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
+}
+
+fn ioctl_block(block: &mut Vec<Ins>, ioctl_nr: u32) {
+    block.push(ins(BPF_JMP_JEQ_K, 0, 5, ioctl_nr));
+    block.push(ins(BPF_LD_W_ABS, 0, 0, SECCOMP_DATA_ARG1_OFFSET));
+    block.push(ins(BPF_JMP_JEQ_K, 1, 0, TIOCSTI));
+    block.push(ins(BPF_JMP_JEQ_K, 0, 1, TIOCLINUX));
+    block.push(ins(BPF_RET_K, 0, 0, DENY_EPERM));
+    block.push(ins(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW));
 }
 
 fn program(allow_32bit: bool) -> Result<Vec<Ins>> {
@@ -217,8 +249,124 @@ mod tests {
 
     #[test]
     fn blocks_ptrace_mount_unshare_io_uring() {
-        for nr in [101, 165, 272, 308, 425, 426, 427] {
+        for nr in [101, 165, 272, 308, 425, 426, 427, 443, 467] {
             assert!(DENIED_SYSCALLS_X86_64.contains(&nr));
         }
+        assert!(DENIED_SYSCALLS_I386.contains(&22));
+    }
+
+    fn eval_bpf(prog: &[Ins], arch: u32, nr: u32, arg0: u64, arg1: u64) -> u32 {
+        let mut data = [0u8; 64];
+        data[0..4].copy_from_slice(&nr.to_le_bytes());
+        data[4..8].copy_from_slice(&arch.to_le_bytes());
+        data[16..24].copy_from_slice(&arg0.to_le_bytes());
+        data[24..32].copy_from_slice(&arg1.to_le_bytes());
+        let mut pc = 0usize;
+        let mut acc = 0u32;
+        while pc < prog.len() {
+            let i = prog[pc];
+            match i.code {
+                BPF_LD_W_ABS => {
+                    let off = i.k as usize;
+                    acc = u32::from_le_bytes([
+                        data[off],
+                        data[off + 1],
+                        data[off + 2],
+                        data[off + 3],
+                    ]);
+                    pc += 1;
+                }
+                BPF_JMP_JEQ_K => {
+                    let jump = if acc == i.k { i.jt } else { i.jf } as usize;
+                    pc += 1 + jump;
+                }
+                BPF_JMP_JSET_K => {
+                    let jump = if (acc & i.k) != 0 { i.jt } else { i.jf } as usize;
+                    pc += 1 + jump;
+                }
+                BPF_RET_K => return i.k,
+                other => panic!("unexpected BPF opcode {other:#x}"),
+            }
+        }
+        panic!("BPF program terminated without RET");
+    }
+
+    #[test]
+    fn filters_clone_namespaces_clone3_and_ioctls_on_x86_64_and_i386() {
+        let p64 = program(false).unwrap();
+        let p32 = program(true).unwrap();
+
+        // x86_64 clone with CLONE_NEWUSER or CLONE_NEWNS denied; plain thread clone allowed.
+        assert_eq!(
+            eval_bpf(&p64, AUDIT_ARCH_X86_64, CLONE_NR_X86_64, 0x1000_0000, 0),
+            DENY_EPERM
+        );
+        assert_eq!(
+            eval_bpf(&p64, AUDIT_ARCH_X86_64, CLONE_NR_X86_64, 0x0002_0000, 0),
+            DENY_EPERM
+        );
+        assert_eq!(
+            eval_bpf(&p64, AUDIT_ARCH_X86_64, CLONE_NR_X86_64, 0x0001_0100, 0),
+            SECCOMP_RET_ALLOW
+        );
+        // clone3 returns ENOSYS so libc falls back to clone.
+        assert_eq!(
+            eval_bpf(&p64, AUDIT_ARCH_X86_64, CLONE3_NR, 0, 0),
+            DENY_ENOSYS
+        );
+        // TIOCSTI and TIOCLINUX denied; benign ioctl allowed.
+        assert_eq!(
+            eval_bpf(
+                &p64,
+                AUDIT_ARCH_X86_64,
+                IOCTL_NR_X86_64,
+                0,
+                u64::from(TIOCSTI)
+            ),
+            DENY_EPERM
+        );
+        assert_eq!(
+            eval_bpf(
+                &p64,
+                AUDIT_ARCH_X86_64,
+                IOCTL_NR_X86_64,
+                0,
+                u64::from(TIOCLINUX)
+            ),
+            DENY_EPERM
+        );
+        assert_eq!(
+            eval_bpf(&p64, AUDIT_ARCH_X86_64, IOCTL_NR_X86_64, 0, 0x541B),
+            SECCOMP_RET_ALLOW
+        );
+        // X32 killed, i386 killed when allow_32bit=false.
+        assert_eq!(
+            eval_bpf(&p64, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | 1, 0, 0),
+            SECCOMP_RET_KILL_PROCESS
+        );
+        assert_eq!(
+            eval_bpf(&p64, AUDIT_ARCH_I386, 3, 0, 0),
+            SECCOMP_RET_KILL_PROCESS
+        );
+
+        // allow_32bit=true: i386 umount(22), clone(CLONE_NEWUSER), clone3, TIOCSTI blocked.
+        assert_eq!(eval_bpf(&p32, AUDIT_ARCH_I386, 22, 0, 0), DENY_EPERM);
+        assert_eq!(
+            eval_bpf(&p32, AUDIT_ARCH_I386, CLONE_NR_I386, 0x1000_0000, 0),
+            DENY_EPERM
+        );
+        assert_eq!(
+            eval_bpf(&p32, AUDIT_ARCH_I386, CLONE_NR_I386, 0x0001_0100, 0),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_bpf(&p32, AUDIT_ARCH_I386, CLONE3_NR, 0, 0),
+            DENY_ENOSYS
+        );
+        assert_eq!(
+            eval_bpf(&p32, AUDIT_ARCH_I386, IOCTL_NR_I386, 0, u64::from(TIOCSTI)),
+            DENY_EPERM
+        );
+        assert_eq!(eval_bpf(&p32, AUDIT_ARCH_I386, 3, 0, 0), SECCOMP_RET_ALLOW);
     }
 }
