@@ -157,6 +157,14 @@ fn build_status_response(state: &mut UnboxCompositor, config: &DaemonConfig) -> 
     DaemonResponse::Ok { data }
 }
 
+fn build_window_list_response(state: &mut UnboxCompositor) -> DaemonResponse {
+    let windows = state.list_windows();
+    let popups = state.list_popups();
+    DaemonResponse::Ok {
+        data: json!({"windows": windows, "popups": popups}),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_subscribe_request(
     mut stream: UnixStream,
@@ -401,6 +409,24 @@ fn service_ctl_during_wait(
                 let _ = entry.stream.set_nonblocking(false);
                 let _ = entry.stream.set_write_timeout(Some(Duration::from_secs(2)));
                 let resp = build_status_response(state, config);
+                if write_resp(&mut entry.stream, &resp)
+                    && !leftover.is_empty()
+                    && entry.stream.set_nonblocking(true).is_ok()
+                {
+                    ctrl.pending_accepts.push(PendingAccept {
+                        stream: entry.stream,
+                        buf: leftover,
+                        accepted_at: Instant::now(),
+                    });
+                }
+            }
+            DaemonRequest::WindowAction {
+                action: WindowOp::List,
+                ..
+            } => {
+                let _ = entry.stream.set_nonblocking(false);
+                let _ = entry.stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let resp = build_window_list_response(state);
                 if write_resp(&mut entry.stream, &resp)
                     && !leftover.is_empty()
                     && entry.stream.set_nonblocking(true).is_ok()
@@ -2917,11 +2943,7 @@ fn handle_window_action(
     last_frame_tick: &mut Instant,
 ) -> DaemonResponse {
     if action == WindowOp::List {
-        let windows = state.list_windows();
-        let popups = state.list_popups();
-        return DaemonResponse::Ok {
-            data: json!({"windows": windows, "popups": popups}),
-        };
+        return build_window_list_response(state);
     }
     let resolved = match state.resolve_window(window_id, query) {
         Ok(w) => w,
@@ -3034,6 +3056,8 @@ fn apply_relative_move(
     steps: Option<u32>,
     duration_ms: Option<u64>,
     pace: InputPace,
+    config: &DaemonConfig,
+    ctrl: &mut DaemonControl<'_>,
     display: &mut Display<UnboxCompositor>,
     wl_listener: &ListeningSocket,
     state: &mut UnboxCompositor,
@@ -3052,7 +3076,11 @@ fn apply_relative_move(
 
     let mut prev_x = 0.0_f64;
     let mut prev_y = 0.0_f64;
+    let mut completed = 0u32;
     for i in 1..=step_count {
+        if ctrl.shutdown_requested {
+            break;
+        }
         let (cum_x, cum_y) = if i == step_count {
             (total_dx as f64, total_dy as f64)
         } else {
@@ -3064,13 +3092,26 @@ fn apply_relative_move(
         prev_x = cum_x;
         prev_y = cum_y;
         state.pointer_move_relative(step_dx, step_dy);
+        completed = i;
         if let Some(delay) = step_delay {
-            pump_for(delay, display, wl_listener, state, last_frame_tick);
+            pump_for_with_ctl(
+                delay,
+                ctrl,
+                config,
+                display,
+                wl_listener,
+                state,
+                last_frame_tick,
+            );
         } else {
             pump_wayland(display, wl_listener, state, last_frame_tick);
+            service_ctl_during_wait(ctrl, state, config);
+        }
+        if ctrl.shutdown_requested {
+            break;
         }
     }
-    step_count
+    completed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3382,6 +3423,8 @@ fn handle_pointer(
                     steps,
                     duration_ms,
                     pace,
+                    config,
+                    ctrl,
                     display,
                     wl_listener,
                     state,
@@ -3462,6 +3505,8 @@ fn handle_pointer(
                     steps,
                     duration_ms,
                     pace,
+                    config,
+                    ctrl,
                     display,
                     wl_listener,
                     state,
@@ -3614,14 +3659,18 @@ fn handle_pointer(
                     drag_steps,
                     drag_dur,
                     pace,
+                    config,
+                    ctrl,
                     display,
                     wl_listener,
                     state,
                     last_frame_tick,
                 );
-                if end_dwell_ms > 0 {
-                    pump_for(
+                if !ctrl.shutdown_requested && end_dwell_ms > 0 {
+                    pump_for_with_ctl(
                         Duration::from_millis(end_dwell_ms),
+                        ctrl,
+                        config,
                         display,
                         wl_listener,
                         state,
@@ -3642,6 +3691,9 @@ fn handle_pointer(
                     state,
                     last_frame_tick,
                 );
+                if ctrl.shutdown_requested {
+                    return Err(Error::Protocol("daemon shutting down during drag".into()));
+                }
                 let constraint = state.pointer_constraint_kind();
                 let mut res = json!({
                     "ok": true,
@@ -3710,15 +3762,31 @@ fn handle_pointer(
             let drag_steps = (drag_dur_ms / 10).clamp(4, 100) as usize;
             let step_delay = Duration::from_millis((drag_dur_ms / drag_steps as u64).max(2));
             for step in 1..=drag_steps {
+                if ctrl.shutdown_requested {
+                    break;
+                }
                 let t = step as f64 / drag_steps as f64;
                 let px = sx as f64 + (ex - sx) as f64 * t;
                 let py = sy as f64 + (ey - sy) as f64 * t;
                 state.pointer_move(px, py);
-                pump_for(step_delay, display, wl_listener, state, last_frame_tick);
+                pump_for_with_ctl(
+                    step_delay,
+                    ctrl,
+                    config,
+                    display,
+                    wl_listener,
+                    state,
+                    last_frame_tick,
+                );
+                if ctrl.shutdown_requested {
+                    break;
+                }
             }
-            if end_dwell_ms > 0 {
-                pump_for(
+            if !ctrl.shutdown_requested && end_dwell_ms > 0 {
+                pump_for_with_ctl(
                     Duration::from_millis(end_dwell_ms),
+                    ctrl,
+                    config,
                     display,
                     wl_listener,
                     state,
@@ -3738,6 +3806,9 @@ fn handle_pointer(
                 state,
                 last_frame_tick,
             );
+            if ctrl.shutdown_requested {
+                return Err(Error::Protocol("daemon shutting down during drag".into()));
+            }
             Ok(json!({"ok": true, "from": [sx, sy], "to": [ex, ey], "button": button}))
         }
         PointerOp::DragPath => {
@@ -3830,21 +3901,37 @@ fn handle_pointer(
                 let step_delay =
                     Duration::from_millis((drag_dur_ms / actual_steps.max(1) as u64).max(2));
 
-                for (seg_idx, w) in pts.windows(2).enumerate() {
+                'drag_path: for (seg_idx, w) in pts.windows(2).enumerate() {
                     let a = w[0];
                     let b = w[1];
                     let n = seg_steps[seg_idx];
                     for s in 1..=n {
+                        if ctrl.shutdown_requested {
+                            break 'drag_path;
+                        }
                         let t = s as f64 / n as f64;
                         let px = a[0] as f64 + (b[0] - a[0]) as f64 * t;
                         let py = a[1] as f64 + (b[1] - a[1]) as f64 * t;
                         state.pointer_move(px, py);
-                        pump_for(step_delay, display, wl_listener, state, last_frame_tick);
+                        pump_for_with_ctl(
+                            step_delay,
+                            ctrl,
+                            config,
+                            display,
+                            wl_listener,
+                            state,
+                            last_frame_tick,
+                        );
+                        if ctrl.shutdown_requested {
+                            break 'drag_path;
+                        }
                     }
                 }
-                if end_dwell_ms > 0 {
-                    pump_for(
+                if !ctrl.shutdown_requested && end_dwell_ms > 0 {
+                    pump_for_with_ctl(
                         Duration::from_millis(end_dwell_ms),
+                        ctrl,
+                        config,
                         display,
                         wl_listener,
                         state,
@@ -3865,6 +3952,11 @@ fn handle_pointer(
                 state,
                 last_frame_tick,
             );
+            if ctrl.shutdown_requested {
+                return Err(Error::Protocol(
+                    "daemon shutting down during drag_path".into(),
+                ));
+            }
             Ok(
                 json!({"ok": true, "from": first, "to": last, "points": pts.len(), "button": button}),
             )
@@ -3886,6 +3978,8 @@ fn handle_pointer(
                     steps,
                     duration_ms,
                     pace,
+                    config,
+                    ctrl,
                     display,
                     wl_listener,
                     state,
@@ -4199,6 +4293,10 @@ fn finish_with_change_check(
             let mut seen_popups = state.list_popups().len();
             while Instant::now() < grace_deadline && !ctrl.shutdown_requested {
                 pump_wayland(display, wl_listener, state, last_frame_tick);
+                service_ctl_during_wait(ctrl, state, config);
+                if ctrl.shutdown_requested {
+                    break;
+                }
                 let cur_popups = state.list_popups().len();
                 if state.has_screen_changed_since(seen_gen) || cur_popups != seen_popups {
                     seen_gen = state.frame_gen;
@@ -4221,6 +4319,7 @@ fn finish_with_change_check(
                     last_frame_tick,
                     !state.windows.is_empty(),
                 );
+                service_ctl_during_wait(ctrl, state, config);
             }
             if let Ok(settled_after) = state.render_screen_cached()
                 && let Some(settled_stats) = compute_diff(settled_after)
@@ -8839,5 +8938,140 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_change_services_status_window_list_and_shutdown_concurrently() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "unbox-wait-ctl-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let paths = SessionPaths::for_session(&base, "s-wait-ctl");
+        fs::create_dir_all(&paths.work).unwrap();
+        fs::create_dir_all(&paths.shots).unwrap();
+
+        let mut display: Display<UnboxCompositor> = Display::new().unwrap();
+        let dh = display.handle();
+        let res = Resolution::new(320, 240).unwrap();
+        let mut state = UnboxCompositor::new(dh, res, false).unwrap();
+        let wl_listener = ListeningSocket::bind_absolute(paths.wayland_sock.clone()).unwrap();
+        let ctl_listener = UnixListener::bind(&paths.ctl_sock).unwrap();
+        ctl_listener.set_nonblocking(true).unwrap();
+
+        let config = DaemonConfig {
+            session_id: "s-wait-ctl".into(),
+            host_home: base.clone(),
+            resolution: res,
+            policy: SandboxPolicy::default(),
+            paths: paths.clone(),
+        };
+        let mut last_frame_tick = Instant::now();
+        let mut ctrl = DaemonControl::new(&ctl_listener, None);
+
+        let ctl_path = paths.ctl_sock.clone();
+        let client_thread = thread::spawn(move || {
+            // Wait until handle_wait has entered its WaitKind::Change loop.
+            thread::sleep(Duration::from_millis(60));
+
+            let t0 = Instant::now();
+            let status_resp =
+                crate::session::send_to_socket(&ctl_path, &DaemonRequest::Status).unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "Status blocked during wait: {:?}",
+                t0.elapsed()
+            );
+            match status_resp {
+                DaemonResponse::Ok { data } => {
+                    assert_eq!(data["running"], true);
+                    assert_eq!(data["session_id"], "s-wait-ctl");
+                }
+                other => panic!("expected Ok Status response, got {other:?}"),
+            }
+
+            let t1 = Instant::now();
+            let list_resp = crate::session::send_to_socket(
+                &ctl_path,
+                &DaemonRequest::WindowAction {
+                    action: WindowOp::List,
+                    window_id: None,
+                    query: None,
+                    x: None,
+                    y: None,
+                    width: None,
+                    height: None,
+                },
+            )
+            .unwrap();
+            assert!(
+                t1.elapsed() < Duration::from_secs(2),
+                "WindowOp::List blocked during wait: {:?}",
+                t1.elapsed()
+            );
+            match list_resp {
+                DaemonResponse::Ok { data } => {
+                    assert!(data["windows"].is_array());
+                    assert!(data["popups"].is_array());
+                }
+                other => panic!("expected Ok WindowOp::List response, got {other:?}"),
+            }
+
+            let t2 = Instant::now();
+            let shut_resp =
+                crate::session::send_to_socket(&ctl_path, &DaemonRequest::Shutdown).unwrap();
+            assert!(
+                t2.elapsed() < Duration::from_secs(2),
+                "Shutdown blocked during wait: {:?}",
+                t2.elapsed()
+            );
+            match shut_resp {
+                DaemonResponse::Ok { data } => {
+                    assert_eq!(data["stopping"], true);
+                }
+                other => panic!("expected Ok Shutdown response, got {other:?}"),
+            }
+        });
+
+        let wait_started = Instant::now();
+        let wait_resp = handle_wait(
+            WaitKind::Change,
+            None,
+            None,
+            None,
+            10_000,
+            300,
+            0,
+            Some(5.0),
+            None,
+            Some(false),
+            0,
+            AfterAction::None,
+            24,
+            0,
+            &config,
+            &mut ctrl,
+            &mut display,
+            &wl_listener,
+            &mut state,
+            &mut last_frame_tick,
+        );
+        client_thread.join().unwrap();
+
+        assert!(
+            wait_started.elapsed() < Duration::from_secs(3),
+            "handle_wait did not abort promptly on Shutdown (elapsed: {:?})",
+            wait_started.elapsed()
+        );
+        assert!(ctrl.shutdown_requested);
+        assert!(
+            matches!(wait_resp, DaemonResponse::Err { ref code, .. } if code == "protocol_error"),
+            "expected protocol_error on shutdown-aborted wait, got {wait_resp:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

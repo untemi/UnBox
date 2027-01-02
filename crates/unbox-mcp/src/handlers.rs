@@ -201,33 +201,30 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
             StatusPlan::Single {
                 target,
                 active_sessions,
-            } => {
-                let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
-                match session::load(&target.base).map_err(|e| e.to_string())? {
-                    Some(state) if session::is_alive(&state) => {
-                        let mut out = send_daemon(&target.base, &DaemonRequest::Status)?;
-                        if let Some(obj) = out.text.as_object_mut() {
-                            if let Some(ref name) = state.name {
-                                obj.insert("name".into(), json!(name));
-                            }
-                            obj.insert("base".into(), json!(target.base.display().to_string()));
-                            obj.insert("isolated".into(), json!(target.isolated));
-                            obj.insert("active_sessions".into(), json!(active_sessions));
-                            obj.insert(
-                                "stop_command".into(),
-                                json!(format!("unbox stop {}", state.session_id)),
-                            );
+            } => match session::load(&target.base).map_err(|e| e.to_string())? {
+                Some(state) if session::is_alive(&state) => {
+                    let mut out = send_daemon(&target.base, &DaemonRequest::Status)?;
+                    if let Some(obj) = out.text.as_object_mut() {
+                        if let Some(ref name) = state.name {
+                            obj.insert("name".into(), json!(name));
                         }
-                        Ok(out)
+                        obj.insert("base".into(), json!(target.base.display().to_string()));
+                        obj.insert("isolated".into(), json!(target.isolated));
+                        obj.insert("active_sessions".into(), json!(active_sessions));
+                        obj.insert(
+                            "stop_command".into(),
+                            json!(format!("unbox stop {}", state.session_id)),
+                        );
                     }
-                    _ => Ok(ToolOutput::ok(json!({
-                        "running": false,
-                        "base": target.base.display().to_string(),
-                        "isolated": target.isolated,
-                        "policy": ctx.default_policy,
-                    }))),
+                    Ok(out)
                 }
-            }
+                _ => Ok(ToolOutput::ok(json!({
+                    "running": false,
+                    "base": target.base.display().to_string(),
+                    "isolated": target.isolated,
+                    "policy": ctx.default_policy,
+                }))),
+            },
         },
         "start" => {
             let fresh = opt_bool(args, "fresh")?.unwrap_or(false);
@@ -241,7 +238,6 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
                     target,
                     active_sessions,
                 } => {
-                    let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let state = session::load(&target.base).map_err(|e| e.to_string())?;
                     let mut out = send_daemon(&target.base, &DaemonRequest::Status)?;
                     if let Some(obj) = out.text.as_object_mut() {
@@ -358,7 +354,6 @@ fn handle_session(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolErr
             let Some(target) = ctx.sessions.resolve_stop(selector)? else {
                 return Ok(ToolOutput::ok(json!({"ok": true, "stopped": false})));
             };
-            let _guard = target.op_lock.lock().unwrap_or_else(|e| e.into_inner());
             let stopped = session::stop(&target.base).map_err(|e| e.to_string())?;
             ctx.sessions.remove_slot(target.slot_id);
             Ok(ToolOutput::ok(json!({"ok": true, "stopped": stopped})))
@@ -499,6 +494,16 @@ fn build_windows_request(args: &Value) -> Result<DaemonRequest, String> {
 
 fn handle_windows(ctx: &Context<'_>, args: &Value) -> Result<ToolOutput, ToolError> {
     let req = build_windows_request(args)?;
+    if matches!(
+        req,
+        DaemonRequest::WindowAction {
+            action: WindowOp::List,
+            ..
+        }
+    ) {
+        let target = ctx.sessions.resolve(parse_session_selector(args))?;
+        return send_daemon(&target.base, &req);
+    }
     send_for_session(ctx, args, &req)
 }
 
@@ -3598,5 +3603,179 @@ mod tests {
             build_clipboard_request(&json!({"action": "write", "html": big, "text": big}), None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn status_window_list_and_stop_do_not_block_on_op_lock() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        use unbox_core::{SessionPaths, SessionState};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("unbox-mcp-oplock-{}-{nanos}", std::process::id()));
+        let sid = "s-test-oplock-nonblock";
+        let sessions = SessionManager::new(base.clone());
+        let (slot_id, is_new_slot, target_base, op_lock) =
+            match sessions.plan_start(None, None, true).unwrap() {
+                StartPlan::Start {
+                    target,
+                    slot_id,
+                    is_new_slot,
+                    ..
+                } => (slot_id, is_new_slot, target.base, target.op_lock),
+                StartPlan::Attach { .. } => panic!("expected Start"),
+            };
+        let paths = SessionPaths::for_session(&target_base, sid);
+        fs::create_dir_all(&paths.work).unwrap();
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep dummy daemon");
+        let pid = child.id();
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let daemon_start: u64 = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let state = SessionState {
+            session_id: sid.to_string(),
+            name: Some("test-oplock".to_string()),
+            boot_id,
+            daemon_pid: pid,
+            daemon_start,
+            resolution: Resolution::DEFAULT,
+            policy: SandboxPolicy::default(),
+            paths: paths.clone(),
+        };
+        fs::write(
+            target_base.join("session.json"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+
+        let listener = UnixListener::bind(&paths.ctl_sock).unwrap();
+        let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let mut got_shutdown = false;
+            while !got_shutdown {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.trim().is_empty() {
+                        line.clear();
+                        continue;
+                    }
+                    let req: DaemonRequest = serde_json::from_str(&line).unwrap();
+                    line.clear();
+                    let resp = match req {
+                        DaemonRequest::Status => DaemonResponse::Ok {
+                            data: json!({"running": true, "session_id": sid}),
+                        },
+                        DaemonRequest::WindowAction {
+                            action: WindowOp::List,
+                            ..
+                        } => DaemonResponse::Ok {
+                            data: json!({"windows": [], "popups": []}),
+                        },
+                        DaemonRequest::Shutdown => {
+                            got_shutdown = true;
+                            let _ = shutdown_tx.send(());
+                            DaemonResponse::Ok {
+                                data: json!({"ok": true, "stopping": true}),
+                            }
+                        }
+                        other => panic!("unexpected mock daemon request: {other:?}"),
+                    };
+                    let mut buf = serde_json::to_vec(&resp).unwrap();
+                    buf.push(b'\n');
+                    let _ = stream.write_all(&buf);
+                    let _ = stream.flush();
+                    if got_shutdown {
+                        break;
+                    }
+                }
+            }
+        });
+
+        assert_eq!(sessions.finish_start(slot_id, is_new_slot, Some(&state)), 1);
+
+        // Hold target.op_lock on another thread to simulate an in-flight blocking op.
+        let (locked_tx, locked_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let lock_holder = std::thread::spawn(move || {
+            let _guard = op_lock.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let policy = SandboxPolicy::default();
+        let ctx = Context {
+            sessions: &sessions,
+            default_resolution: Resolution::DEFAULT,
+            default_policy: &policy,
+        };
+
+        let t0 = Instant::now();
+        let status_out = handle_session(&ctx, &json!({"action": "status"})).unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "session status blocked on op_lock: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(status_out.text["running"], json!(true));
+        assert_eq!(status_out.text["session_id"], json!(sid));
+
+        let t1 = Instant::now();
+        let win_out = handle_windows(&ctx, &json!({"action": "list"})).unwrap();
+        assert!(
+            t1.elapsed() < Duration::from_millis(500),
+            "windows list blocked on op_lock: {:?}",
+            t1.elapsed()
+        );
+        assert_eq!(win_out.text["windows"], json!([]));
+
+        // Terminate the dummy child as soon as the mock daemon receives Shutdown.
+        let reaper = std::thread::spawn(move || {
+            let _ = shutdown_rx.recv_timeout(Duration::from_secs(2));
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+
+        let t2 = Instant::now();
+        let stop_out = handle_session(&ctx, &json!({"action": "stop"})).unwrap();
+        assert!(
+            t2.elapsed() < Duration::from_millis(500),
+            "session stop blocked on op_lock: {:?}",
+            t2.elapsed()
+        );
+        assert_eq!(stop_out.text["stopped"], json!(true));
+
+        let _ = release_tx.send(());
+        lock_holder.join().unwrap();
+        reaper.join().unwrap();
+        server_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 }
